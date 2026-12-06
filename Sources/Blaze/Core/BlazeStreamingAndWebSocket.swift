@@ -1,0 +1,385 @@
+import Foundation
+
+// MARK: - Server-Sent Events (SSE)
+
+/// A parsed Server-Sent Event frame (`text/event-stream`).
+public struct BlazeSSEEvent: Sendable, Equatable {
+    public let id: String?
+    public let event: String?
+    public let data: String
+    public let retryMs: Int?
+
+    public init(id: String? = nil, event: String? = nil, data: String, retryMs: Int? = nil) {
+        self.id = id
+        self.event = event
+        self.data = data
+        self.retryMs = retryMs
+    }
+}
+
+/// Incremental parser converting UTF-8 byte chunks or lines into `BlazeSSEEvent` records.
+internal struct BlazeSSEParser: Sendable {
+    private var buffer = ""
+    private var currentID: String?
+    private var currentEvent: String?
+    private var dataLines: [String] = []
+    private var currentRetryMs: Int?
+
+    mutating func feed(_ chunk: Data) -> [BlazeSSEEvent] {
+        guard let text = String(data: chunk, encoding: .utf8), !text.isEmpty else {
+            return []
+        }
+        buffer += text.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
+
+        var events: [BlazeSSEEvent] = []
+        while let newlineIndex = buffer.firstIndex(of: "\n") {
+            let line = String(buffer[..<newlineIndex])
+            buffer.removeSubrange(...newlineIndex)
+            if let event = processLine(line) {
+                events.append(event)
+            }
+        }
+        return events
+    }
+
+    mutating func finish() -> [BlazeSSEEvent] {
+        var events: [BlazeSSEEvent] = []
+        if !buffer.isEmpty {
+            let tail = buffer
+            buffer.removeAll()
+            if let event = processLine(tail) {
+                events.append(event)
+            }
+        }
+        if let finalEvent = flushEvent() {
+            events.append(finalEvent)
+        }
+        return events
+    }
+
+    private mutating func processLine(_ line: String) -> BlazeSSEEvent? {
+        if line.isEmpty {
+            return flushEvent()
+        }
+        if line.hasPrefix(":") {
+            return nil // Comment / keep-alive line
+        }
+        let field: String
+        let value: String
+        if let colonIndex = line.firstIndex(of: ":") {
+            field = String(line[..<colonIndex])
+            var rawValue = String(line[line.index(after: colonIndex)...])
+            if rawValue.hasPrefix(" ") {
+                rawValue.removeFirst()
+            }
+            value = rawValue
+        } else {
+            field = line
+            value = ""
+        }
+
+        switch field {
+        case "data":
+            dataLines.append(value)
+        case "event":
+            currentEvent = value
+        case "id":
+            if !value.contains("\0") {
+                currentID = value
+            }
+        case "retry":
+            if let ms = Int(value) {
+                currentRetryMs = ms
+            }
+        default:
+            break
+        }
+        return nil
+    }
+
+    private mutating func flushEvent() -> BlazeSSEEvent? {
+        guard !dataLines.isEmpty || currentEvent != nil || currentID != nil else {
+            currentRetryMs = nil
+            return nil
+        }
+        let payload = dataLines.joined(separator: "\n")
+        let event = BlazeSSEEvent(
+            id: currentID,
+            event: currentEvent,
+            data: payload,
+            retryMs: currentRetryMs
+        )
+        currentEvent = nil
+        dataLines.removeAll()
+        currentRetryMs = nil
+        return event
+    }
+}
+
+// MARK: - WebSockets
+
+/// Message sent or received over a `BlazeWebSocketClient`.
+public enum BlazeWebSocketMessage: Sendable, Equatable {
+    case text(String)
+    case data(Data)
+}
+
+/// Configuration for `BlazeWebSocketClient`.
+public struct BlazeWebSocketConfiguration: Sendable {
+    public var url: URL
+    public var headers: BlazeHeaders
+    public var subprotocols: [String]
+    public var pingInterval: TimeInterval?
+    public var autoReconnect: Bool
+    public var maxReconnectAttempts: Int
+    public var reconnectBaseDelay: TimeInterval
+    public var maximumMessageSize: Int
+    public var enableGlobalUserAgent: Bool
+    public var userAgentConfiguration: BlazeUserAgentConfiguration
+    public var protocolClasses: [AnyClass]?
+
+    public init(
+        url: URL,
+        headers: BlazeHeaders = BlazeHeaders(),
+        subprotocols: [String] = [],
+        pingInterval: TimeInterval? = 20.0,
+        autoReconnect: Bool = true,
+        maxReconnectAttempts: Int = 5,
+        reconnectBaseDelay: TimeInterval = 1.0,
+        maximumMessageSize: Int = 16 * 1024 * 1024,
+        enableGlobalUserAgent: Bool = true,
+        userAgentConfiguration: BlazeUserAgentConfiguration = .default,
+        protocolClasses: [AnyClass]? = nil
+    ) {
+        self.url = url
+        self.headers = headers
+        self.subprotocols = subprotocols
+        self.pingInterval = pingInterval
+        self.autoReconnect = autoReconnect
+        self.maxReconnectAttempts = max(0, maxReconnectAttempts)
+        self.reconnectBaseDelay = max(0.05, reconnectBaseDelay)
+        self.maximumMessageSize = max(1024, maximumMessageSize)
+        self.enableGlobalUserAgent = enableGlobalUserAgent
+        self.userAgentConfiguration = userAgentConfiguration
+        self.protocolClasses = protocolClasses
+    }
+}
+
+/// Structured-concurrency WebSocket client built on `URLSessionWebSocketTask` with heartbeat pings
+/// and automatic exponential reconnect backoff.
+public actor BlazeWebSocketClient {
+    public let configuration: BlazeWebSocketConfiguration
+    private let userAgentProvider: BlazeUserAgentProvider
+    private let session: URLSession
+    private var webSocketTask: URLSessionWebSocketTask?
+    private var receiveLoopTask: Task<Void, Never>?
+    private var pingLoopTask: Task<Void, Never>?
+    private var isManuallyDisconnected = false
+    private var subscribers: [UUID: AsyncThrowingStream<BlazeWebSocketMessage, Error>.Continuation] = [:]
+
+    public init(
+        configuration: BlazeWebSocketConfiguration,
+        userAgentProvider: BlazeUserAgentProvider? = nil,
+        startNetworkMonitor: Bool = false
+    ) {
+        self.configuration = configuration
+        self.userAgentProvider = userAgentProvider ?? BlazeUserAgentProvider(
+            configuration: configuration.userAgentConfiguration,
+            startMonitoring: startNetworkMonitor
+        )
+        let sessionConfig = URLSessionConfiguration.ephemeral
+        sessionConfig.httpAdditionalHeaders = nil
+        if let protocolClasses = configuration.protocolClasses {
+            sessionConfig.protocolClasses = protocolClasses
+        }
+        self.session = URLSession(configuration: sessionConfig)
+    }
+
+    deinit {
+        receiveLoopTask?.cancel()
+        pingLoopTask?.cancel()
+        webSocketTask?.cancel(with: .goingAway, reason: nil)
+        session.invalidateAndCancel()
+    }
+
+    /// Connects (or ensures active connection) and starts receiving messages + heartbeat pings.
+    public func connect() {
+        isManuallyDisconnected = false
+        if webSocketTask != nil { return }
+        startSocketTask()
+    }
+
+    /// Cleanly closes the WebSocket connection without auto-reconnecting.
+    public func disconnect(
+        code: URLSessionWebSocketTask.CloseCode = .normalClosure,
+        reason: Data? = nil
+    ) {
+        isManuallyDisconnected = true
+        receiveLoopTask?.cancel()
+        receiveLoopTask = nil
+        pingLoopTask?.cancel()
+        pingLoopTask = nil
+        webSocketTask?.cancel(with: code, reason: reason)
+        webSocketTask = nil
+
+        let active = subscribers
+        subscribers.removeAll()
+        for continuation in active.values {
+            continuation.finish()
+        }
+    }
+
+    /// Sends a UTF-8 text message.
+    public func send(text: String) async throws {
+        guard let task = webSocketTask else {
+            throw BlazeError.networkFailure(URLError(.notConnectedToInternet))
+        }
+        try await task.send(.string(text))
+    }
+
+    /// Sends a binary message.
+    public func send(data: Data) async throws {
+        guard let task = webSocketTask else {
+            throw BlazeError.networkFailure(URLError(.notConnectedToInternet))
+        }
+        try await task.send(.data(data))
+    }
+
+    /// Encodes and sends a JSON `Encodable` payload as a WebSocket text frame.
+    public func sendJSON<T: Encodable>(_ payload: T, encoder: JSONEncoder = JSONEncoder()) async throws {
+        let data = try encoder.encode(payload)
+        guard let jsonString = String(data: data, encoding: .utf8) else {
+            throw BlazeError.encodingFailed("Failed to convert JSON WebSocket payload to UTF-8.")
+        }
+        try await send(text: jsonString)
+    }
+
+    /// Subscribes to inbound `BlazeWebSocketMessage` frames.
+    public func messages() -> AsyncThrowingStream<BlazeWebSocketMessage, Error> {
+        let id = UUID()
+        return AsyncThrowingStream { continuation in
+            self.subscribers[id] = continuation
+            continuation.onTermination = { _ in
+                Task { await self.removeSubscriber(id: id) }
+            }
+        }
+    }
+
+    private func startSocketTask() {
+        var request = URLRequest(url: configuration.url)
+        var headers = configuration.headers
+        if configuration.enableGlobalUserAgent, headers["User-Agent"] == nil {
+            headers.set("User-Agent", value: userAgentProvider.userAgentString())
+        }
+        if !configuration.subprotocols.isEmpty, headers["Sec-WebSocket-Protocol"] == nil {
+            headers.set("Sec-WebSocket-Protocol", value: configuration.subprotocols.joined(separator: ", "))
+        }
+        headers.apply(to: &request)
+
+        let task = session.webSocketTask(with: request)
+        task.maximumMessageSize = configuration.maximumMessageSize
+        webSocketTask = task
+        task.resume()
+
+        startPingLoop(for: task)
+        startReceiveLoop(for: task)
+    }
+
+    private func startPingLoop(for task: URLSessionWebSocketTask) {
+        pingLoopTask?.cancel()
+        guard let pingInterval = configuration.pingInterval, pingInterval > 0 else {
+            pingLoopTask = nil
+            return
+        }
+        pingLoopTask = Task {
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(pingInterval))
+                if Task.isCancelled { break }
+                let failed: Bool = await withCheckedContinuation { continuation in
+                    task.sendPing { error in
+                        continuation.resume(returning: error != nil)
+                    }
+                }
+                if failed { break }
+            }
+        }
+    }
+
+    private func startReceiveLoop(for task: URLSessionWebSocketTask) {
+        receiveLoopTask?.cancel()
+        receiveLoopTask = Task {
+            var reconnectAttempt = 0
+            var currentTask = task
+
+            while !Task.isCancelled {
+                do {
+                    let message = try await currentTask.receive()
+                    reconnectAttempt = 0
+                    let wrapped: BlazeWebSocketMessage
+                    switch message {
+                    case .string(let text):
+                        wrapped = .text(text)
+                    case .data(let data):
+                        wrapped = .data(data)
+                    @unknown default:
+                        continue
+                    }
+                    yieldMessage(wrapped)
+                } catch {
+                    if isManuallyDisconnected || Task.isCancelled {
+                        break
+                    }
+                    guard configuration.autoReconnect,
+                          reconnectAttempt < configuration.maxReconnectAttempts else {
+                        failSubscribers(with: BlazeError.classify(error))
+                        break
+                    }
+                    let delay = configuration.reconnectBaseDelay * pow(2.0, Double(reconnectAttempt))
+                    reconnectAttempt += 1
+                    try? await Task.sleep(for: .seconds(delay))
+                    if isManuallyDisconnected || Task.isCancelled {
+                        break
+                    }
+                    currentTask = rebuildTask()
+                }
+            }
+        }
+    }
+
+    private func rebuildTask() -> URLSessionWebSocketTask {
+        webSocketTask?.cancel(with: .goingAway, reason: nil)
+        pingLoopTask?.cancel()
+
+        var request = URLRequest(url: configuration.url)
+        var headers = configuration.headers
+        if configuration.enableGlobalUserAgent, headers["User-Agent"] == nil {
+            headers.set("User-Agent", value: userAgentProvider.userAgentString())
+        }
+        headers.apply(to: &request)
+
+        let task = session.webSocketTask(with: request)
+        task.maximumMessageSize = configuration.maximumMessageSize
+        webSocketTask = task
+        task.resume()
+        startPingLoop(for: task)
+        return task
+    }
+
+    private func yieldMessage(_ message: BlazeWebSocketMessage) {
+        for continuation in subscribers.values {
+            continuation.yield(message)
+        }
+    }
+
+    private func failSubscribers(with error: Error) {
+        let active = subscribers
+        subscribers.removeAll()
+        for continuation in active.values {
+            continuation.finish(throwing: error)
+        }
+    }
+
+    private func removeSubscriber(id: UUID) {
+        subscribers.removeValue(forKey: id)
+    }
+}

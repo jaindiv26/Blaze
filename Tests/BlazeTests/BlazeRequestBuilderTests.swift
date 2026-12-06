@@ -47,21 +47,24 @@ private struct SamplePostRequest: BlazeRequest {
 
 @Suite("Blaze Request Builder, Methods, Headers & Content Types")
 struct BlazeRequestBuilderTests {
-    @Test("Supports GET, POST, PATCH, DELETE methods and HTTP/3 with zero SSL pinning")
+    @Test("Supports GET, POST, PUT, PATCH, DELETE, HEAD, OPTIONS methods and HTTP/3 with zero SSL pinning")
     func httpMethodsAndProtocolFlags() async throws {
         let host = "methods-\(UUID().uuidString).blaze.test"
         defer { MockURLProtocol.unregister(host: host) }
 
         MockURLProtocol.register(host: host) { req in
-            let payload = try JSONEncoder().encode(
-                EchoPayload(ok: true, method: req.httpMethod ?? "NONE")
-            )
             let response = HTTPURLResponse(
                 url: req.url!,
                 statusCode: 200,
                 httpVersion: "HTTP/3",
                 headerFields: ["Content-Type": "application/json"]
             )!
+            if req.httpMethod == "HEAD" {
+                return (response, Data())
+            }
+            let payload = try JSONEncoder().encode(
+                EchoPayload(ok: true, method: req.httpMethod ?? "NONE")
+            )
             return (response, payload)
         }
 
@@ -76,15 +79,21 @@ struct BlazeRequestBuilderTests {
         let client = BlazeClient(configuration: config, startNetworkMonitor: false)
 
         for method in BlazeHTTPMethod.allCases {
-            let req = AnyBlazeRequest<EchoPayload>(method: method, path: "/resource")
-            let res = try await client.send(req)
-            #expect(res.value.ok == true)
-            #expect(res.value.method == method.rawValue)
+            if method == .head {
+                let req = AnyBlazeRequest<BlazeEmptyResponse>(method: .head, path: "/resource")
+                let res = try await client.send(req)
+                #expect(res.statusCode == 200)
+            } else {
+                let req = AnyBlazeRequest<EchoPayload>(method: method, path: "/resource")
+                let res = try await client.send(req)
+                #expect(res.value.ok == true)
+                #expect(res.value.method == method.rawValue)
+            }
         }
 
         let recorded = MockURLProtocol.recordedRequests(for: host)
-        #expect(recorded.count == 4)
-        #expect(recorded.map(\.method) == ["GET", "POST", "PATCH", "DELETE"])
+        #expect(recorded.count == 7)
+        #expect(recorded.map(\.method) == ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"])
         #expect(recorded.allSatisfy { $0.assumesHTTP3Capable == true })
     }
 
@@ -215,10 +224,14 @@ struct BlazeRequestBuilderTests {
         #expect(builtXML.value(forHTTPHeaderField: "Content-Type") == "application/xml; charset=utf-8")
         #expect(String(data: builtXML.httpBody ?? Data(), encoding: .utf8) == "<payload>blaze</payload>")
 
-        // Reject GET with non-nil body
+        // Reject GET/HEAD with non-nil body
         let invalidGet = AnyBlazeRequest<EchoPayload>(method: .get, path: "/invalid", body: .text("bad"))
         #expect(throws: BlazeError.self) {
             _ = try client.buildURLRequest(invalidGet)
+        }
+        let invalidHead = AnyBlazeRequest<BlazeEmptyResponse>(method: .head, path: "/invalid", body: .text("bad"))
+        #expect(throws: BlazeError.self) {
+            _ = try client.buildURLRequest(invalidHead)
         }
     }
 

@@ -8,6 +8,8 @@ public struct BlazeConfiguration: Sendable {
     public var commonHeaders: BlazeHeaders
     /// Toggles Brotli (`br`) response decompression and `Accept-Encoding: br, gzip, deflate`.
     public var enableBrotliCompression: Bool
+    /// Toggles Brotli compression on outbound request payloads (`Content-Encoding: br`).
+    public var enableRequestBodyCompression: Bool
     /// Toggles high-speed `ZippyJSONDecoder` vs standard `Foundation.JSONDecoder`.
     public var enableZippyJSON: Bool
     /// JSON key & date decoding options.
@@ -36,6 +38,23 @@ public struct BlazeConfiguration: Sendable {
     public var enableRequestCoalescing: Bool
     /// Default debounce duration used when `sendDebounced` is called without an explicit interval.
     public var defaultDebounceInterval: Duration
+    /// Default API response caching policy (`networkOnly`, `returnCacheDataElseLoad`, `revalidateETag`).
+    public var defaultCachePolicy: BlazeAPICachePolicy
+    /// Maximum size of in-memory API response cache (`0` disables in-memory caching).
+    public var responseCacheMemoryLimitBytes: Int
+    /// Automatically purge all in-memory API caches when an OS memory / OOM warning fires.
+    public var enableAutomaticMemoryWarningPurge: Bool
+    /// HTTP redirect policy (`followAll`, `followSameHostOnly`, `deny`).
+    public var redirectPolicy: BlazeRedirectPolicy
+    /// Optional per-host circuit breaker policy.
+    public var circuitBreakerPolicy: BlazeCircuitBreakerPolicy?
+    /// Optional per-host concurrency and rate limiter policy.
+    public var rateLimiterPolicy: BlazeRateLimiterPolicy?
+    /// Optional background `URLSession` identifier (plus shared App Group container identifier).
+    public var backgroundSessionIdentifier: String?
+    public var sharedContainerIdentifier: String?
+    /// When `true`, non-2xx body bytes are attached to `BlazeError.backendFailure` for caller decoding (still never logged).
+    public var captureBackendErrorBody: Bool
     /// Default execution priority (background queue & `URLSessionTask.priority`).
     public var defaultPriority: BlazeExecutionPriority
     /// Per-request timeout interval in seconds.
@@ -62,6 +81,7 @@ public struct BlazeConfiguration: Sendable {
         baseURL: URL,
         commonHeaders: BlazeHeaders = BlazeHeaders(),
         enableBrotliCompression: Bool = true,
+        enableRequestBodyCompression: Bool = false,
         enableZippyJSON: Bool = true,
         jsonDecodingOptions: BlazeJSONDecodingOptions = .default,
         enableMetricsTracking: Bool = true,
@@ -76,6 +96,15 @@ public struct BlazeConfiguration: Sendable {
         enableHTTP3: Bool = true,
         enableRequestCoalescing: Bool = false,
         defaultDebounceInterval: Duration = .milliseconds(300),
+        defaultCachePolicy: BlazeAPICachePolicy = .networkOnly,
+        responseCacheMemoryLimitBytes: Int = 16 * 1024 * 1024,
+        enableAutomaticMemoryWarningPurge: Bool = true,
+        redirectPolicy: BlazeRedirectPolicy = .followAll,
+        circuitBreakerPolicy: BlazeCircuitBreakerPolicy? = nil,
+        rateLimiterPolicy: BlazeRateLimiterPolicy? = nil,
+        backgroundSessionIdentifier: String? = nil,
+        sharedContainerIdentifier: String? = nil,
+        captureBackendErrorBody: Bool = true,
         defaultPriority: BlazeExecutionPriority = .utility,
         requestTimeout: TimeInterval = 30,
         resourceTimeout: TimeInterval = 60,
@@ -89,6 +118,7 @@ public struct BlazeConfiguration: Sendable {
         self.baseURL = baseURL
         self.commonHeaders = commonHeaders
         self.enableBrotliCompression = enableBrotliCompression
+        self.enableRequestBodyCompression = enableRequestBodyCompression
         self.enableZippyJSON = enableZippyJSON
         self.jsonDecodingOptions = jsonDecodingOptions
         self.enableMetricsTracking = enableMetricsTracking
@@ -103,6 +133,15 @@ public struct BlazeConfiguration: Sendable {
         self.enableHTTP3 = enableHTTP3
         self.enableRequestCoalescing = enableRequestCoalescing
         self.defaultDebounceInterval = defaultDebounceInterval
+        self.defaultCachePolicy = defaultCachePolicy
+        self.responseCacheMemoryLimitBytes = max(0, responseCacheMemoryLimitBytes)
+        self.enableAutomaticMemoryWarningPurge = enableAutomaticMemoryWarningPurge
+        self.redirectPolicy = redirectPolicy
+        self.circuitBreakerPolicy = circuitBreakerPolicy
+        self.rateLimiterPolicy = rateLimiterPolicy
+        self.backgroundSessionIdentifier = backgroundSessionIdentifier
+        self.sharedContainerIdentifier = sharedContainerIdentifier
+        self.captureBackendErrorBody = captureBackendErrorBody
         self.defaultPriority = defaultPriority
         self.requestTimeout = requestTimeout
         self.resourceTimeout = resourceTimeout

@@ -10,13 +10,16 @@ public enum BlazeErrorType: String, Sendable, Equatable, Codable {
     case invalidURL = "INVALID_URL"
     case cancelled = "CANCELLED"
     case invalidResponse = "INVALID_RESPONSE"
+    case circuitBreakerOpen = "CIRCUIT_BREAKER_OPEN"
     case unknown = "UNKNOWN"
 }
 
 /// Comprehensive typed error emitted by Blaze API and CDN operations.
 public enum BlazeError: Error, Sendable, Equatable {
-    /// Server responded with a non-2xx HTTP status code. Response body is intentionally excluded from descriptions/logs.
-    case backendFailure(statusCode: Int, headers: BlazeHeaders)
+    /// Server responded with a non-2xx HTTP status code.
+    /// `bodyData` is excluded from error descriptions and interceptor logs so sensitive data is never logged,
+    /// while remaining decodable by callers via `decodeBackendError(as:)`.
+    case backendFailure(statusCode: Int, headers: BlazeHeaders, bodyData: Data? = nil)
     /// Underlying transport / OS network error.
     case networkFailure(URLError)
     /// JSON or media decoding failed.
@@ -31,6 +34,8 @@ public enum BlazeError: Error, Sendable, Equatable {
     case cancelled
     /// Response was not an HTTPURLResponse.
     case invalidResponse
+    /// Per-host circuit breaker is open due to sustained upstream failures.
+    case circuitBreakerOpen(host: String)
     /// Catch-all unexpected failure.
     case underlying(String)
 
@@ -53,16 +58,39 @@ public enum BlazeError: Error, Sendable, Equatable {
             return .cancelled
         case .invalidResponse:
             return .invalidResponse
+        case .circuitBreakerOpen:
+            return .circuitBreakerOpen
         case .underlying:
             return .unknown
         }
     }
 
     public var statusCode: Int? {
-        if case .backendFailure(let code, _) = self {
+        if case .backendFailure(let code, _, _) = self {
             return code
         }
         return nil
+    }
+
+    /// Raw error response payload (if captured and `encodeBackendErrorBody` is enabled). Never logged.
+    public var backendErrorData: Data? {
+        if case .backendFailure(_, _, let bodyData) = self {
+            return bodyData
+        }
+        return nil
+    }
+
+    /// Decodes a structured backend JSON error envelope (e.g. `{"code":"...","message":"..."}`) when available.
+    public func decodeBackendError<T: Decodable>(
+        as type: T.Type,
+        using parser: BlazeJSONParser = BlazeJSONParser()
+    ) -> T? {
+        guard case .backendFailure(_, _, let bodyData) = self,
+              let bodyData,
+              !bodyData.isEmpty else {
+            return nil
+        }
+        return try? parser.decode(T.self, from: bodyData)
     }
 
     /// Classifies any Swift `Error` into a `BlazeError`.
@@ -94,7 +122,7 @@ public enum BlazeError: Error, Sendable, Equatable {
 extension BlazeError: LocalizedError {
     public var errorDescription: String? {
         switch self {
-        case .backendFailure(let statusCode, _):
+        case .backendFailure(let statusCode, _, _):
             return "Backend HTTP failure with status code \(statusCode)"
         case .networkFailure(let urlError):
             return "Network failure (\(urlError.code.rawValue)): \(urlError.localizedDescription)"
@@ -110,6 +138,8 @@ extension BlazeError: LocalizedError {
             return "Request cancelled"
         case .invalidResponse:
             return "Invalid non-HTTP response"
+        case .circuitBreakerOpen(let host):
+            return "Circuit breaker open for host: \(host)"
         case .underlying(let detail):
             return "Unexpected network error: \(detail)"
         }

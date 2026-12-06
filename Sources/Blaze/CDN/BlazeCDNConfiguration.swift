@@ -104,6 +104,19 @@ public struct BlazeCDNConfiguration: Sendable {
     public var diskCacheSizeLimitBytes: Int
     public var maxConcurrentPrefetches: Int
     public var defaultExecutionPriority: BlazeExecutionPriority
+    /// Automatically purge all in-memory CDN assets when OS memory / OOM warnings fire.
+    public var enableAutomaticMemoryWarningPurge: Bool
+    /// Retry toggles & policies for CDN downloads (`Nuke` images/GIFs, `MP4`, `MP3`, `PDF`).
+    public var enableExponentialBackoffRetry: Bool
+    public var exponentialBackoffPolicy: BlazeExponentialBackoffPolicy
+    public var enableNetworkAutoRetry: Bool
+    public var networkRetryPolicy: BlazeNetworkRetryPolicy
+    /// Optional CDN request adapters (e.g. signed CDN query/cookie injection) & single-flight refresh.
+    public var requestAdapters: [any BlazeRequestAdapter]
+    public var authRefreshHandler: (any BlazeAuthRefreshHandler)?
+    /// Optional CDN telemetry tracking.
+    public var enableMetricsTracking: Bool
+    public var metricSinks: [any BlazeMetricSink]
     /// Video codec query parameter name & value enforcing H.264 (`avc1`) on MP4 streams/downloads.
     public var mp4CodecQueryKey: String
     public var mp4CodecQueryValue: String
@@ -128,6 +141,15 @@ public struct BlazeCDNConfiguration: Sendable {
         diskCacheSizeLimitBytes: Int = 250 * 1024 * 1024,
         maxConcurrentPrefetches: Int = 4,
         defaultExecutionPriority: BlazeExecutionPriority = .utility,
+        enableAutomaticMemoryWarningPurge: Bool = true,
+        enableExponentialBackoffRetry: Bool = true,
+        exponentialBackoffPolicy: BlazeExponentialBackoffPolicy = .default,
+        enableNetworkAutoRetry: Bool = true,
+        networkRetryPolicy: BlazeNetworkRetryPolicy = .default,
+        requestAdapters: [any BlazeRequestAdapter] = [],
+        authRefreshHandler: (any BlazeAuthRefreshHandler)? = nil,
+        enableMetricsTracking: Bool = true,
+        metricSinks: [any BlazeMetricSink] = [],
         mp4CodecQueryKey: String = "codec",
         mp4CodecQueryValue: String = "h264",
         protocolClasses: [AnyClass]? = nil
@@ -146,6 +168,15 @@ public struct BlazeCDNConfiguration: Sendable {
         self.diskCacheSizeLimitBytes = diskCacheSizeLimitBytes
         self.maxConcurrentPrefetches = max(1, maxConcurrentPrefetches)
         self.defaultExecutionPriority = defaultExecutionPriority
+        self.enableAutomaticMemoryWarningPurge = enableAutomaticMemoryWarningPurge
+        self.enableExponentialBackoffRetry = enableExponentialBackoffRetry
+        self.exponentialBackoffPolicy = exponentialBackoffPolicy
+        self.enableNetworkAutoRetry = enableNetworkAutoRetry
+        self.networkRetryPolicy = networkRetryPolicy
+        self.requestAdapters = requestAdapters
+        self.authRefreshHandler = authRefreshHandler
+        self.enableMetricsTracking = enableMetricsTracking
+        self.metricSinks = metricSinks
         self.mp4CodecQueryKey = mp4CodecQueryKey
         self.mp4CodecQueryValue = mp4CodecQueryValue
         self.protocolClasses = protocolClasses

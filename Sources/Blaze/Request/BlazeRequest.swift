@@ -27,9 +27,19 @@ public enum BlazeExecutionPriority: Sendable, Equatable, CaseIterable {
     }
 }
 
-/// Sentinel response type for endpoints that return empty bodies (e.g., `204 No Content`).
+/// Sentinel response type for endpoints that return empty bodies (e.g., `204 No Content`, `HEAD`).
 public struct BlazeEmptyResponse: Decodable, Sendable, Equatable {
     public init() {}
+}
+
+/// Cache policy for JSON API responses in `BlazeClient`.
+public enum BlazeAPICachePolicy: Sendable, Equatable {
+    /// Always fetch from the network (default).
+    case networkOnly
+    /// Return in-memory cached payload if younger than `maxAge` (or indefinitely when `nil`), otherwise fetch.
+    case returnCacheDataElseLoad(maxAge: TimeInterval? = nil)
+    /// Attach `If-None-Match` (`ETag`) / `If-Modified-Since` and reuse cached payload on `304 Not Modified`.
+    case revalidateETag
 }
 
 /// Handle representing an active or scheduled request returned by `BlazeClient.enqueue(_:)`,
@@ -77,10 +87,87 @@ public final class BlazeRequestHandle<Response: Sendable>: Sendable {
     }
 }
 
+/// Result of a streaming disk download via `BlazeClient.download(_:to:resumeData:)`.
+public struct BlazeDownloadResult: Sendable, Equatable {
+    public let requestID: UUID
+    public let fileURL: URL
+    public let statusCode: Int
+    public let headers: BlazeHeaders
+    public let sourceURL: URL?
+
+    public init(
+        requestID: UUID,
+        fileURL: URL,
+        statusCode: Int,
+        headers: BlazeHeaders,
+        sourceURL: URL?
+    ) {
+        self.requestID = requestID
+        self.fileURL = fileURL
+        self.statusCode = statusCode
+        self.headers = headers
+        self.sourceURL = sourceURL
+    }
+}
+
+/// Cancellable, resumable handle returned by `BlazeClient.download(_:to:resumeData:)`.
+public final class BlazeDownloadHandle: Sendable {
+    public let requestID: UUID
+    public let cancellationKey: String?
+    public let progress: AsyncStream<BlazeTransferProgress>
+    private let task: Task<BlazeDownloadResult, Error>
+    private let onCancel: @Sendable () -> Void
+    private let onCancelProducingResumeData: @Sendable () async -> Data?
+
+    internal init(
+        requestID: UUID,
+        cancellationKey: String?,
+        progress: AsyncStream<BlazeTransferProgress>,
+        task: Task<BlazeDownloadResult, Error>,
+        onCancel: @escaping @Sendable () -> Void,
+        onCancelProducingResumeData: @escaping @Sendable () async -> Data?
+    ) {
+        self.requestID = requestID
+        self.cancellationKey = cancellationKey
+        self.progress = progress
+        self.task = task
+        self.onCancel = onCancel
+        self.onCancelProducingResumeData = onCancelProducingResumeData
+    }
+
+    public var value: BlazeDownloadResult {
+        get async throws {
+            do {
+                return try await task.value
+            } catch {
+                throw BlazeError.classify(error)
+            }
+        }
+    }
+
+    public func cancel() {
+        task.cancel()
+        onCancel()
+    }
+
+    /// Cancels the active `URLSessionDownloadTask` and returns opaque `resumeData` when available
+    /// so the download can be resumed later via `resumeData:`.
+    public func cancelProducingResumeData() async -> Data? {
+        let resumeData = await onCancelProducingResumeData()
+        task.cancel()
+        return resumeData
+    }
+
+    public var isCancelled: Bool {
+        task.isCancelled
+    }
+}
+
 /// Protocol defining a strongly-typed API request in Blaze.
 ///
 /// Conforming types define isolated per-request headers, content-type encoding,
-/// fluent query builders, optional host overrides, cancellation keys, debounce windows, and priority.
+/// fluent query builders, optional host overrides, cancellation keys, debounce windows,
+/// idempotency keys, caching policy, outbound compression, and execution priority.
 public protocol BlazeRequest: Sendable {
     associatedtype Response: Decodable & Sendable
 
@@ -97,6 +184,9 @@ public protocol BlazeRequest: Sendable {
     var allowsRetry: Bool { get }
     var cancellationKey: String? { get }
     var debounceInterval: Duration? { get }
+    var cachePolicy: BlazeAPICachePolicy? { get }
+    var compressBody: Bool? { get }
+    var idempotencyKey: String? { get }
 }
 
 public extension BlazeRequest {
@@ -108,9 +198,16 @@ public extension BlazeRequest {
     var body: BlazeRequestBody? { nil }
     var executionPriority: BlazeExecutionPriority? { nil }
     var timeoutInterval: TimeInterval? { nil }
-    var allowsRetry: Bool { true }
+    /// Safe by default: retries idempotent methods (`GET`, `HEAD`, `PUT`, `DELETE`, `OPTIONS`)
+    /// or non-idempotent requests carrying an explicit `Idempotency-Key`.
+    var allowsRetry: Bool {
+        method.isIdempotent || idempotencyKey != nil || headers["Idempotency-Key"] != nil
+    }
     var cancellationKey: String? { nil }
     var debounceInterval: Duration? { nil }
+    var cachePolicy: BlazeAPICachePolicy? { nil }
+    var compressBody: Bool? { nil }
+    var idempotencyKey: String? { nil }
 }
 
 /// Concrete convenience implementation of `BlazeRequest` for ad-hoc or builder-style calls.
@@ -128,6 +225,9 @@ public struct AnyBlazeRequest<Response: Decodable & Sendable>: BlazeRequest {
     public let allowsRetry: Bool
     public let cancellationKey: String?
     public let debounceInterval: Duration?
+    public let cachePolicy: BlazeAPICachePolicy?
+    public let compressBody: Bool?
+    public let idempotencyKey: String?
 
     public init(
         method: BlazeHTTPMethod = .get,
@@ -140,9 +240,12 @@ public struct AnyBlazeRequest<Response: Decodable & Sendable>: BlazeRequest {
         body: BlazeRequestBody? = nil,
         executionPriority: BlazeExecutionPriority? = nil,
         timeoutInterval: TimeInterval? = nil,
-        allowsRetry: Bool = true,
+        allowsRetry: Bool? = nil,
         cancellationKey: String? = nil,
-        debounceInterval: Duration? = nil
+        debounceInterval: Duration? = nil,
+        cachePolicy: BlazeAPICachePolicy? = nil,
+        compressBody: Bool? = nil,
+        idempotencyKey: String? = nil
     ) {
         self.method = method
         self.path = path
@@ -154,8 +257,11 @@ public struct AnyBlazeRequest<Response: Decodable & Sendable>: BlazeRequest {
         self.body = body
         self.executionPriority = executionPriority
         self.timeoutInterval = timeoutInterval
-        self.allowsRetry = allowsRetry
+        self.allowsRetry = allowsRetry ?? (method.isIdempotent || idempotencyKey != nil || headers["Idempotency-Key"] != nil)
         self.cancellationKey = cancellationKey
         self.debounceInterval = debounceInterval
+        self.cachePolicy = cachePolicy
+        self.compressBody = compressBody
+        self.idempotencyKey = idempotencyKey
     }
 }

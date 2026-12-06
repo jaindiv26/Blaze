@@ -1,0 +1,141 @@
+#if canImport(SwiftUI)
+import Nuke
+import SwiftUI
+
+/// SwiftUI CDN image view powered by `BlazeCDNClient` and Nuke:
+/// - Automatically computes pixel size from layout geometry * `@Environment(\.displayScale)`
+/// - Snaps dimensions into deterministic CDN buckets (`BlazeImageBucketPolicy`)
+/// - Selects AVIF on iOS 18+ and WebP below iOS 18 with sorted query parameters & isolated CDN headers
+/// - Automatically drops offscreen in-memory bitmaps on `BlazeCDNClient.didPurgeMemoryNotification` (OOM warnings)
+public struct BlazeImage<Placeholder: View>: View {
+    private let client: BlazeCDNClient
+    private let path: String
+    private let formatOverride: BlazeImageFormat?
+    private let qualityOverride: Int?
+    private let query: BlazeQueryBuilder
+    private let headers: BlazeHeaders
+    private let hostOverride: String?
+    private let priority: BlazeExecutionPriority?
+    private let contentMode: ContentMode
+    private let placeholder: () -> Placeholder
+
+    @Environment(\.displayScale) private var displayScale
+    @State private var loadedImage: PlatformImage?
+    @State private var isVisible = false
+
+    public init(
+        client: BlazeCDNClient,
+        path: String,
+        formatOverride: BlazeImageFormat? = nil,
+        qualityOverride: Int? = nil,
+        query: BlazeQueryBuilder = BlazeQueryBuilder(),
+        headers: BlazeHeaders = BlazeHeaders(),
+        hostOverride: String? = nil,
+        priority: BlazeExecutionPriority? = nil,
+        contentMode: ContentMode = .fill,
+        @ViewBuilder placeholder: @escaping () -> Placeholder
+    ) {
+        self.client = client
+        self.path = path
+        self.formatOverride = formatOverride
+        self.qualityOverride = qualityOverride
+        self.query = query
+        self.headers = headers
+        self.hostOverride = hostOverride
+        self.priority = priority
+        self.contentMode = contentMode
+        self.placeholder = placeholder
+    }
+
+    public var body: some View {
+        GeometryReader { proxy in
+            let pixelSize = CGSize(
+                width: max(0, proxy.size.width * displayScale),
+                height: max(0, proxy.size.height * displayScale)
+            )
+            let loadKey = "\(path)|\(Int(pixelSize.width))x\(Int(pixelSize.height))"
+
+            ZStack {
+                if let loadedImage {
+                    platformImageView(loadedImage)
+                        .resizable()
+                        .aspectRatio(contentMode: contentMode)
+                } else {
+                    placeholder()
+                }
+            }
+            .frame(width: proxy.size.width, height: proxy.size.height)
+            .clipped()
+            .onAppear {
+                isVisible = true
+            }
+            .onDisappear {
+                isVisible = false
+            }
+            .onReceive(
+                NotificationCenter.default.publisher(
+                    for: BlazeCDNClient.didPurgeMemoryNotification,
+                    object: client
+                )
+            ) { _ in
+                if !isVisible {
+                    loadedImage = nil
+                }
+            }
+            .task(id: loadKey) {
+                let targetSize: CGSize? = (pixelSize.width > 0 && pixelSize.height > 0) ? pixelSize : nil
+                let request = BlazeCDNImageRequest(
+                    path: path,
+                    targetPixelSize: targetSize,
+                    formatOverride: formatOverride,
+                    qualityOverride: qualityOverride,
+                    query: query,
+                    headers: headers,
+                    hostOverride: hostOverride,
+                    priority: priority
+                )
+                if let result = try? await client.loadImage(request) {
+                    if !Task.isCancelled {
+                        loadedImage = result.image
+                    }
+                }
+            }
+        }
+    }
+
+    private func platformImageView(_ image: PlatformImage) -> Image {
+        #if canImport(UIKit)
+        Image(uiImage: image)
+        #elseif canImport(AppKit)
+        Image(nsImage: image)
+        #endif
+    }
+}
+
+public extension BlazeImage where Placeholder == Color {
+    init(
+        client: BlazeCDNClient,
+        path: String,
+        formatOverride: BlazeImageFormat? = nil,
+        qualityOverride: Int? = nil,
+        query: BlazeQueryBuilder = BlazeQueryBuilder(),
+        headers: BlazeHeaders = BlazeHeaders(),
+        hostOverride: String? = nil,
+        priority: BlazeExecutionPriority? = nil,
+        contentMode: ContentMode = .fill
+    ) {
+        self.init(
+            client: client,
+            path: path,
+            formatOverride: formatOverride,
+            qualityOverride: qualityOverride,
+            query: query,
+            headers: headers,
+            hostOverride: hostOverride,
+            priority: priority,
+            contentMode: contentMode,
+            placeholder: { Color.gray.opacity(0.15) }
+        )
+    }
+}
+#endif

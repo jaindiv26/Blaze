@@ -41,6 +41,7 @@ public enum BlazeRequestBody: Sendable {
     case multipartParts([BlazeMultipartPart])
     case text(String)
     case data(Data)
+    case fileURL(URL)
 }
 
 /// Sendable JSON value tree for untyped dictionary payloads.
@@ -179,6 +180,8 @@ public struct BlazeJSONBodyEncoder: BlazeBodyEncoder {
             return data
         case .data(let raw):
             return raw
+        case .fileURL(let url):
+            return try Data(contentsOf: url, options: [.mappedIfSafe])
         case .multipartParts:
             throw BlazeError.encodingFailed("Multipart parts cannot be encoded with JSON encoder.")
         }
@@ -236,6 +239,8 @@ public struct BlazeFormURLEncodedBodyEncoder: BlazeBodyEncoder {
             return Data(string.utf8)
         case .data(let raw):
             return raw
+        case .fileURL(let url):
+            return try Data(contentsOf: url, options: [.mappedIfSafe])
         case .multipartParts:
             throw BlazeError.encodingFailed("Multipart parts cannot be encoded as form-urlencoded.")
         }
@@ -266,46 +271,106 @@ public struct BlazeMultipartBodyEncoder: BlazeBodyEncoder {
     }
 
     public func encode(_ body: BlazeRequestBody) throws -> Data {
-        let parts: [BlazeMultipartPart]
-        switch body {
-        case .multipartParts(let array):
-            parts = array
-        case .formFields(let fields):
-            parts = fields.map { BlazeMultipartPart(name: $0.name, data: Data($0.value.utf8)) }
-        default:
-            throw BlazeError.encodingFailed("Multipart encoder requires `.multipartParts` or `.formFields`.")
-        }
-
+        let parts = try extractParts(from: body)
         var output = Data()
         let lineBreak = "\r\n"
         for part in parts {
-            let partBytes: Data
+            output.append(headerData(for: part))
             switch part.source {
             case .data(let raw):
-                partBytes = raw
+                output.append(raw)
             case .fileURL(let url):
                 do {
-                    partBytes = try Data(contentsOf: url, options: [.mappedIfSafe])
+                    output.append(try Data(contentsOf: url, options: [.mappedIfSafe]))
                 } catch {
                     throw BlazeError.encodingFailed("Failed to read multipart file '\(url.lastPathComponent)': \(error.localizedDescription)")
                 }
             }
-
-            output.append(Data("--\(boundary)\(lineBreak)".utf8))
-            var disposition = "Content-Disposition: form-data; name=\"\(part.name)\""
-            if let filename = part.filename {
-                disposition += "; filename=\"\(filename)\""
-            }
-            output.append(Data("\(disposition)\(lineBreak)".utf8))
-            if let mimeType = part.mimeType {
-                output.append(Data("Content-Type: \(mimeType)\(lineBreak)".utf8))
-            }
-            output.append(Data(lineBreak.utf8))
-            output.append(partBytes)
             output.append(Data(lineBreak.utf8))
         }
         output.append(Data("--\(boundary)--\(lineBreak)".utf8))
         return output
+    }
+
+    /// Streams multipart sections and `.fileURL` contents in 64 KB chunks directly to a temporary file
+    /// for memory-safe `URLSession.uploadTask(with:fromFile:)` uploads.
+    public func encodeToTemporaryFile(_ body: BlazeRequestBody) throws -> URL {
+        let parts = try extractParts(from: body)
+        let tempURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("blaze-upload-\(UUID().uuidString).multipart")
+        FileManager.default.createFile(atPath: tempURL.path, contents: nil)
+        let handle = try FileHandle(forWritingTo: tempURL)
+        defer { try? handle.close() }
+
+        let lineBreakData = Data("\r\n".utf8)
+        for part in parts {
+            try handle.write(contentsOf: headerData(for: part))
+            switch part.source {
+            case .data(let raw):
+                try handle.write(contentsOf: raw)
+            case .fileURL(let url):
+                guard let stream = InputStream(url: url) else {
+                    throw BlazeError.encodingFailed("Unable to open stream for multipart file '\(url.lastPathComponent)'.")
+                }
+                stream.open()
+                defer { stream.close() }
+                let chunkSize = 64 * 1024
+                var buffer = [UInt8](repeating: 0, count: chunkSize)
+                while stream.hasBytesAvailable {
+                    let readCount = stream.read(&buffer, maxLength: chunkSize)
+                    if readCount < 0 {
+                        throw BlazeError.encodingFailed("Error streaming multipart file '\(url.lastPathComponent)'.")
+                    }
+                    if readCount == 0 {
+                        break
+                    }
+                    try handle.write(contentsOf: Data(buffer[0..<readCount]))
+                }
+            }
+            try handle.write(contentsOf: lineBreakData)
+        }
+        try handle.write(contentsOf: Data("--\(boundary)--\r\n".utf8))
+        return tempURL
+    }
+
+    private func extractParts(from body: BlazeRequestBody) throws -> [BlazeMultipartPart] {
+        switch body {
+        case .multipartParts(let array):
+            return array
+        case .formFields(let fields):
+            return fields.map { BlazeMultipartPart(name: $0.name, data: Data($0.value.utf8)) }
+        case .fileURL(let url):
+            return [BlazeMultipartPart(name: "file", fileURL: url)]
+        default:
+            throw BlazeError.encodingFailed("Multipart encoder requires `.multipartParts`, `.formFields`, or `.fileURL`.")
+        }
+    }
+
+    private func headerData(for part: BlazeMultipartPart) -> Data {
+        let lineBreak = "\r\n"
+        var result = Data("--\(boundary)\(lineBreak)".utf8)
+        let safeName = Self.sanitizeHeaderParam(part.name)
+        var disposition = "Content-Disposition: form-data; name=\"\(safeName)\""
+        if let filename = part.filename {
+            disposition += "; filename=\"\(Self.sanitizeHeaderParam(filename))\""
+        }
+        result.append(Data("\(disposition)\(lineBreak)".utf8))
+        if let mimeType = part.mimeType {
+            let safeMime = mimeType
+                .replacingOccurrences(of: "\r", with: "")
+                .replacingOccurrences(of: "\n", with: "")
+            result.append(Data("Content-Type: \(safeMime)\(lineBreak)".utf8))
+        }
+        result.append(Data(lineBreak.utf8))
+        return result
+    }
+
+    private static func sanitizeHeaderParam(_ value: String) -> String {
+        value
+            .replacingOccurrences(of: "\r", with: "")
+            .replacingOccurrences(of: "\n", with: "")
+            .replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "\"", with: "\\\"")
     }
 }
 
@@ -320,8 +385,10 @@ public struct BlazePlainTextBodyEncoder: BlazeBodyEncoder {
             return Data(string.utf8)
         case .data(let raw):
             return raw
+        case .fileURL(let url):
+            return try Data(contentsOf: url, options: [.mappedIfSafe])
         default:
-            throw BlazeError.encodingFailed("Plain text encoder requires `.text` or `.data`.")
+            throw BlazeError.encodingFailed("Plain text encoder requires `.text`, `.data`, or `.fileURL`.")
         }
     }
 }
@@ -337,8 +404,10 @@ public struct BlazeRawDataBodyEncoder: BlazeBodyEncoder {
             return raw
         case .text(let string):
             return Data(string.utf8)
+        case .fileURL(let url):
+            return try Data(contentsOf: url, options: [.mappedIfSafe])
         default:
-            throw BlazeError.encodingFailed("Raw data encoder requires `.data` or `.text`.")
+            throw BlazeError.encodingFailed("Raw data encoder requires `.data`, `.text`, or `.fileURL`.")
         }
     }
 }
