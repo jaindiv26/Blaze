@@ -40,6 +40,15 @@ public enum BlazeBrotliCodec: Sendable {
 
     private static func process(_ source: Data, operation: FilterOperation) throws -> Data {
         var output = Data()
+        switch operation {
+        case .compress:
+            output.reserveCapacity(max(64, source.count / 2))
+        case .decompress:
+            output.reserveCapacity(max(128, source.count * 2))
+        @unknown default:
+            break
+        }
+
         let filter: OutputFilter
         do {
             filter = try OutputFilter(operation, using: .brotli, bufferCapacity: chunkSize) { chunk in
@@ -52,12 +61,20 @@ public enum BlazeBrotliCodec: Sendable {
         }
 
         do {
-            var offset = 0
-            while offset < source.count {
-                let end = min(offset + chunkSize, source.count)
-                let slice = source.subdata(in: offset..<end)
-                try filter.write(slice)
-                offset = end
+            try source.withUnsafeBytes { rawBuffer in
+                guard let baseAddress = rawBuffer.baseAddress else { return }
+                let totalCount = rawBuffer.count
+                var offset = 0
+                while offset < totalCount {
+                    let count = min(chunkSize, totalCount - offset)
+                    let zeroCopySlice = Data(
+                        bytesNoCopy: UnsafeMutableRawPointer(mutating: baseAddress.advanced(by: offset)),
+                        count: count,
+                        deallocator: .none
+                    )
+                    try filter.write(zeroCopySlice)
+                    offset += count
+                }
             }
             try filter.finalize()
         } catch {

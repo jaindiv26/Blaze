@@ -257,7 +257,7 @@ struct BlazeV12FeaturesTests {
             #expect(error.statusCode == 422)
             #expect(!(error.errorDescription ?? "").contains(secretPhrase))
 
-            let decoded = try error.decodeBackendError(as: BackendValidationError.self)
+            let decoded = error.decodeBackendError(as: BackendValidationError.self)
             #expect(decoded?.code == "INVALID_INPUT")
             #expect(decoded?.message == secretPhrase)
 

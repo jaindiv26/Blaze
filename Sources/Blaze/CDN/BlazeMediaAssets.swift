@@ -80,6 +80,8 @@ public struct BlazeMP4AssetRequest: Sendable, Equatable {
     public let codec: BlazeVideoCodec
     public let cachePolicy: BlazeCDNCachePolicy?
     public let priority: BlazeExecutionPriority?
+    /// When `false`, skips mapping/loading the file into memory (`result.data == nil`) for zero-RAM video playback via `localURL`/`avAsset`.
+    public let loadDataIntoMemory: Bool
 
     public init(
         path: String,
@@ -88,7 +90,8 @@ public struct BlazeMP4AssetRequest: Sendable, Equatable {
         hostOverride: String? = nil,
         codec: BlazeVideoCodec = .h264Latest,
         cachePolicy: BlazeCDNCachePolicy? = nil,
-        priority: BlazeExecutionPriority? = nil
+        priority: BlazeExecutionPriority? = nil,
+        loadDataIntoMemory: Bool = true
     ) {
         self.path = path
         self.query = query
@@ -97,6 +100,7 @@ public struct BlazeMP4AssetRequest: Sendable, Equatable {
         self.codec = codec
         self.cachePolicy = cachePolicy
         self.priority = priority
+        self.loadDataIntoMemory = loadDataIntoMemory
     }
 }
 
@@ -153,6 +157,8 @@ public struct BlazeMP3AssetRequest: Sendable, Equatable {
     public let hostOverride: String?
     public let cachePolicy: BlazeCDNCachePolicy?
     public let priority: BlazeExecutionPriority?
+    /// When `false`, skips reading file bytes into memory (`result.data` is empty) so callers stream via `localURL`/`avAsset`.
+    public let loadDataIntoMemory: Bool
 
     public init(
         path: String,
@@ -160,7 +166,8 @@ public struct BlazeMP3AssetRequest: Sendable, Equatable {
         headers: BlazeHeaders = BlazeHeaders(),
         hostOverride: String? = nil,
         cachePolicy: BlazeCDNCachePolicy? = nil,
-        priority: BlazeExecutionPriority? = nil
+        priority: BlazeExecutionPriority? = nil,
+        loadDataIntoMemory: Bool = true
     ) {
         self.path = path
         self.query = query
@@ -168,10 +175,11 @@ public struct BlazeMP3AssetRequest: Sendable, Equatable {
         self.hostOverride = hostOverride
         self.cachePolicy = cachePolicy
         self.priority = priority
+        self.loadDataIntoMemory = loadDataIntoMemory
     }
 }
 
-/// Loaded MP3 audio result with cached file URL and raw audio bytes.
+/// Loaded MP3 audio result with cached file URL and optional memory-mapped audio bytes.
 public struct BlazeMP3AssetResult: @unchecked Sendable {
     public let resolvedURL: URL
     public let localURL: URL
@@ -203,6 +211,8 @@ public struct BlazeDocumentRequest: Sendable, Equatable {
     public let hostOverride: String?
     public let cachePolicy: BlazeCDNCachePolicy?
     public let priority: BlazeExecutionPriority?
+    /// When `false`, skips reading file bytes into memory (`result.data` is empty) so viewers read directly from `localURL`.
+    public let loadDataIntoMemory: Bool
 
     public init(
         path: String,
@@ -211,7 +221,8 @@ public struct BlazeDocumentRequest: Sendable, Equatable {
         headers: BlazeHeaders = BlazeHeaders(),
         hostOverride: String? = nil,
         cachePolicy: BlazeCDNCachePolicy? = nil,
-        priority: BlazeExecutionPriority? = nil
+        priority: BlazeExecutionPriority? = nil,
+        loadDataIntoMemory: Bool = true
     ) {
         self.path = path
         self.documentType = documentType
@@ -220,6 +231,7 @@ public struct BlazeDocumentRequest: Sendable, Equatable {
         self.hostOverride = hostOverride
         self.cachePolicy = cachePolicy
         self.priority = priority
+        self.loadDataIntoMemory = loadDataIntoMemory
     }
 }
 

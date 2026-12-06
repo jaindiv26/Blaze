@@ -1,29 +1,24 @@
 import Foundation
+import os
 
-/// Lightweight iOS 17+ compatible `Sendable` lock wrapper for synchronous critical sections.
+/// Ultra-lightweight `Sendable` lock wrapper backed by `OSAllocatedUnfairLock` (iOS 17+)
+/// eliminating Objective-C `NSLock` heap allocations for hot-path critical sections.
 internal final class BlazeLock<State>: @unchecked Sendable {
-    private var state: State
-    private let lock = NSLock()
+    private let unfairLock: OSAllocatedUnfairLock<State>
 
     init(_ initialState: State) {
-        self.state = initialState
+        self.unfairLock = OSAllocatedUnfairLock(uncheckedState: initialState)
     }
 
     func withLock<Result>(_ body: (inout State) throws -> Result) rethrows -> Result {
-        lock.lock()
-        defer { lock.unlock() }
-        return try body(&state)
+        try unfairLock.withLockUnchecked(body)
     }
 
     var value: State {
-        lock.lock()
-        defer { lock.unlock() }
-        return state
+        unfairLock.withLockUnchecked { $0 }
     }
 
     func setValue(_ newValue: State) {
-        lock.lock()
-        defer { lock.unlock() }
-        state = newValue
+        unfairLock.withLockUnchecked { $0 = newValue }
     }
 }

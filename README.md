@@ -63,6 +63,6 @@ Add `Blaze` via Swift Package Manager (`Package.swift`):
 
 ```swift
 dependencies: [
-    .package(url: "https://github.com/jaindiv26/Blaze.git", from: "1.2.0")
+    .package(url: "https://github.com/jaindiv26/Blaze.git", from: "1.3.0")
 ]
 ```

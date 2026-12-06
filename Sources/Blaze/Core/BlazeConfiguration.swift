@@ -42,6 +42,12 @@ public struct BlazeConfiguration: Sendable {
     public var defaultCachePolicy: BlazeAPICachePolicy
     /// Maximum size of in-memory API response cache (`0` disables in-memory caching).
     public var responseCacheMemoryLimitBytes: Int
+    /// Persists cacheable API responses to disk so they survive OOM RAM purges and cold launches.
+    public var enablePersistentResponseCache: Bool
+    /// Maximum size of the persistent disk API response cache (`0` disables disk caching).
+    public var responseCacheDiskLimitBytes: Int
+    /// Disk namespace separating API response caches across environments/tenants.
+    public var responseCacheNamespace: String
     /// Automatically purge all in-memory API caches when an OS memory / OOM warning fires.
     public var enableAutomaticMemoryWarningPurge: Bool
     /// HTTP redirect policy (`followAll`, `followSameHostOnly`, `deny`).
@@ -98,6 +104,9 @@ public struct BlazeConfiguration: Sendable {
         defaultDebounceInterval: Duration = .milliseconds(300),
         defaultCachePolicy: BlazeAPICachePolicy = .networkOnly,
         responseCacheMemoryLimitBytes: Int = 16 * 1024 * 1024,
+        enablePersistentResponseCache: Bool = false,
+        responseCacheDiskLimitBytes: Int = 50 * 1024 * 1024,
+        responseCacheNamespace: String = "default",
         enableAutomaticMemoryWarningPurge: Bool = true,
         redirectPolicy: BlazeRedirectPolicy = .followAll,
         circuitBreakerPolicy: BlazeCircuitBreakerPolicy? = nil,
@@ -135,6 +144,9 @@ public struct BlazeConfiguration: Sendable {
         self.defaultDebounceInterval = defaultDebounceInterval
         self.defaultCachePolicy = defaultCachePolicy
         self.responseCacheMemoryLimitBytes = max(0, responseCacheMemoryLimitBytes)
+        self.enablePersistentResponseCache = enablePersistentResponseCache
+        self.responseCacheDiskLimitBytes = max(0, responseCacheDiskLimitBytes)
+        self.responseCacheNamespace = responseCacheNamespace
         self.enableAutomaticMemoryWarningPurge = enableAutomaticMemoryWarningPurge
         self.redirectPolicy = redirectPolicy
         self.circuitBreakerPolicy = circuitBreakerPolicy

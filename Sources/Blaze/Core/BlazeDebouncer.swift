@@ -195,13 +195,14 @@ internal actor BlazeInFlightCoalescer {
 
     func run<T: Sendable>(
         key: String,
+        priority: TaskPriority = .utility,
         operation: @escaping @Sendable () async throws -> BlazeResponse<T>
     ) async throws -> BlazeResponse<T> {
         if let existingTask = inFlight[key] as? Task<BlazeResponse<T>, Error> {
             return try await existingTask.value
         }
 
-        let task = Task<BlazeResponse<T>, Error> {
+        let task = Task.detached(priority: priority) {
             try await operation()
         }
         inFlight[key] = task

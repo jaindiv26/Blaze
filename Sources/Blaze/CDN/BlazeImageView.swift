@@ -6,7 +6,8 @@ import SwiftUI
 /// - Automatically computes pixel size from layout geometry * `@Environment(\.displayScale)`
 /// - Snaps dimensions into deterministic CDN buckets (`BlazeImageBucketPolicy`)
 /// - Selects AVIF on iOS 18+ and WebP below iOS 18 with sorted query parameters & isolated CDN headers
-/// - Automatically drops offscreen in-memory bitmaps on `BlazeCDNClient.didPurgeMemoryNotification` (OOM warnings)
+/// - Releases offscreen in-memory bitmaps on `BlazeCDNClient.didPurgeMemoryNotification` (OOM warnings)
+///   and seamlessly reloads from disk cache when returning on screen
 public struct BlazeImage<Placeholder: View>: View {
     private let client: BlazeCDNClient
     private let path: String
@@ -22,6 +23,7 @@ public struct BlazeImage<Placeholder: View>: View {
     @Environment(\.displayScale) private var displayScale
     @State private var loadedImage: PlatformImage?
     @State private var isVisible = false
+    @State private var reloadToken = 0
 
     public init(
         client: BlazeCDNClient,
@@ -53,7 +55,7 @@ public struct BlazeImage<Placeholder: View>: View {
                 width: max(0, proxy.size.width * displayScale),
                 height: max(0, proxy.size.height * displayScale)
             )
-            let loadKey = "\(path)|\(Int(pixelSize.width))x\(Int(pixelSize.height))"
+            let loadKey = "\(path)|\(Int(pixelSize.width))x\(Int(pixelSize.height))|\(reloadToken)"
 
             ZStack {
                 if let loadedImage {
@@ -68,6 +70,9 @@ public struct BlazeImage<Placeholder: View>: View {
             .clipped()
             .onAppear {
                 isVisible = true
+                if loadedImage == nil {
+                    reloadToken &+= 1
+                }
             }
             .onDisappear {
                 isVisible = false

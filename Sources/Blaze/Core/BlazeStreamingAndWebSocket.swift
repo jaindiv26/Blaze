@@ -133,9 +133,14 @@ public struct BlazeWebSocketConfiguration: Sendable {
     public var autoReconnect: Bool
     public var maxReconnectAttempts: Int
     public var reconnectBaseDelay: TimeInterval
+    public var waitForConnectivityBeforeReconnect: Bool
+    public var connectivityWaitTimeout: TimeInterval
     public var maximumMessageSize: Int
+    public var executionPriority: BlazeExecutionPriority
     public var enableGlobalUserAgent: Bool
     public var userAgentConfiguration: BlazeUserAgentConfiguration
+    public var requestAdapters: [any BlazeRequestAdapter]
+    public var authRefreshHandler: (any BlazeAuthRefreshHandler)?
     public var protocolClasses: [AnyClass]?
 
     public init(
@@ -146,9 +151,14 @@ public struct BlazeWebSocketConfiguration: Sendable {
         autoReconnect: Bool = true,
         maxReconnectAttempts: Int = 5,
         reconnectBaseDelay: TimeInterval = 1.0,
+        waitForConnectivityBeforeReconnect: Bool = true,
+        connectivityWaitTimeout: TimeInterval = 15.0,
         maximumMessageSize: Int = 16 * 1024 * 1024,
+        executionPriority: BlazeExecutionPriority = .userInitiated,
         enableGlobalUserAgent: Bool = true,
         userAgentConfiguration: BlazeUserAgentConfiguration = .default,
+        requestAdapters: [any BlazeRequestAdapter] = [],
+        authRefreshHandler: (any BlazeAuthRefreshHandler)? = nil,
         protocolClasses: [AnyClass]? = nil
     ) {
         self.url = url
@@ -158,19 +168,25 @@ public struct BlazeWebSocketConfiguration: Sendable {
         self.autoReconnect = autoReconnect
         self.maxReconnectAttempts = max(0, maxReconnectAttempts)
         self.reconnectBaseDelay = max(0.05, reconnectBaseDelay)
+        self.waitForConnectivityBeforeReconnect = waitForConnectivityBeforeReconnect
+        self.connectivityWaitTimeout = max(0.2, connectivityWaitTimeout)
         self.maximumMessageSize = max(1024, maximumMessageSize)
+        self.executionPriority = executionPriority
         self.enableGlobalUserAgent = enableGlobalUserAgent
         self.userAgentConfiguration = userAgentConfiguration
+        self.requestAdapters = requestAdapters
+        self.authRefreshHandler = authRefreshHandler
         self.protocolClasses = protocolClasses
     }
 }
 
-/// Structured-concurrency WebSocket client built on `URLSessionWebSocketTask` with heartbeat pings
-/// and automatic exponential reconnect backoff.
+/// Structured-concurrency WebSocket client built on `URLSessionWebSocketTask` with heartbeat pings,
+/// per-reconnect `BlazeRequestAdapter` middleware, optional auth refresh, and connectivity-aware reconnect backoff.
 public actor BlazeWebSocketClient {
     public let configuration: BlazeWebSocketConfiguration
     private let userAgentProvider: BlazeUserAgentProvider
     private let session: URLSession
+    private let authCoordinator = BlazeAuthRefreshCoordinator()
     private var webSocketTask: URLSessionWebSocketTask?
     private var receiveLoopTask: Task<Void, Never>?
     private var pingLoopTask: Task<Void, Never>?
@@ -192,7 +208,11 @@ public actor BlazeWebSocketClient {
         if let protocolClasses = configuration.protocolClasses {
             sessionConfig.protocolClasses = protocolClasses
         }
-        self.session = URLSession(configuration: sessionConfig)
+        let delegateQueue = OperationQueue()
+        delegateQueue.name = "com.blaze.websocket.urlsession"
+        delegateQueue.qualityOfService = .utility
+        delegateQueue.maxConcurrentOperationCount = 2
+        self.session = URLSession(configuration: sessionConfig, delegate: nil, delegateQueue: delegateQueue)
     }
 
     deinit {
@@ -203,10 +223,10 @@ public actor BlazeWebSocketClient {
     }
 
     /// Connects (or ensures active connection) and starts receiving messages + heartbeat pings.
-    public func connect() {
+    public func connect() async {
         isManuallyDisconnected = false
         if webSocketTask != nil { return }
-        startSocketTask()
+        await startSocketTask(attempt: 0)
     }
 
     /// Cleanly closes the WebSocket connection without auto-reconnecting.
@@ -265,7 +285,7 @@ public actor BlazeWebSocketClient {
         }
     }
 
-    private func startSocketTask() {
+    private func buildAdaptedRequest(attempt: Int) async throws -> URLRequest {
         var request = URLRequest(url: configuration.url)
         var headers = configuration.headers
         if configuration.enableGlobalUserAgent, headers["User-Agent"] == nil {
@@ -276,13 +296,28 @@ public actor BlazeWebSocketClient {
         }
         headers.apply(to: &request)
 
-        let task = session.webSocketTask(with: request)
-        task.maximumMessageSize = configuration.maximumMessageSize
-        webSocketTask = task
-        task.resume()
+        let context = BlazeAdapterContext(requestID: UUID(), method: .get, attempt: attempt)
+        for adapter in configuration.requestAdapters {
+            request = try await adapter.adapt(request, context: context)
+        }
+        return request
+    }
 
-        startPingLoop(for: task)
-        startReceiveLoop(for: task)
+    private func startSocketTask(attempt: Int) async {
+        do {
+            let request = try await buildAdaptedRequest(attempt: attempt)
+            if isManuallyDisconnected { return }
+            let task = session.webSocketTask(with: request)
+            task.maximumMessageSize = configuration.maximumMessageSize
+            task.priority = configuration.executionPriority.urlSessionTaskPriority
+            webSocketTask = task
+            task.resume()
+
+            startPingLoop(for: task)
+            startReceiveLoop(for: task)
+        } catch {
+            failSubscribers(with: BlazeError.classify(error))
+        }
     }
 
     private func startPingLoop(for task: URLSessionWebSocketTask) {
@@ -291,7 +326,8 @@ public actor BlazeWebSocketClient {
             pingLoopTask = nil
             return
         }
-        pingLoopTask = Task {
+        let priority = configuration.executionPriority.taskPriority
+        pingLoopTask = Task(priority: priority) { [weak self] in
             while !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(pingInterval))
                 if Task.isCancelled { break }
@@ -302,12 +338,14 @@ public actor BlazeWebSocketClient {
                 }
                 if failed { break }
             }
+            _ = self
         }
     }
 
     private func startReceiveLoop(for task: URLSessionWebSocketTask) {
         receiveLoopTask?.cancel()
-        receiveLoopTask = Task {
+        let priority = configuration.executionPriority.taskPriority
+        receiveLoopTask = Task(priority: priority) {
             var reconnectAttempt = 0
             var currentTask = task
 
@@ -334,31 +372,45 @@ public actor BlazeWebSocketClient {
                         failSubscribers(with: BlazeError.classify(error))
                         break
                     }
-                    let delay = configuration.reconnectBaseDelay * pow(2.0, Double(reconnectAttempt))
+
+                    let classified = BlazeError.classify(error)
+                    if case .networkFailure(let urlError) = classified,
+                       urlError.code == .notConnectedToInternet,
+                       configuration.waitForConnectivityBeforeReconnect {
+                        try? await BlazeConnectivityWaiter.waitUntilReachable(
+                            timeout: configuration.connectivityWaitTimeout
+                        )
+                    } else {
+                        if let authHandler = configuration.authRefreshHandler {
+                            try? await authCoordinator.refreshIfNeeded(using: authHandler)
+                        }
+                        let delay = configuration.reconnectBaseDelay * pow(2.0, Double(reconnectAttempt))
+                        try? await Task.sleep(for: .seconds(delay))
+                    }
+
                     reconnectAttempt += 1
-                    try? await Task.sleep(for: .seconds(delay))
                     if isManuallyDisconnected || Task.isCancelled {
                         break
                     }
-                    currentTask = rebuildTask()
+                    if let nextTask = try? await rebuildTask(attempt: reconnectAttempt) {
+                        currentTask = nextTask
+                    } else {
+                        failSubscribers(with: classified)
+                        break
+                    }
                 }
             }
         }
     }
 
-    private func rebuildTask() -> URLSessionWebSocketTask {
+    private func rebuildTask(attempt: Int) async throws -> URLSessionWebSocketTask {
         webSocketTask?.cancel(with: .goingAway, reason: nil)
         pingLoopTask?.cancel()
 
-        var request = URLRequest(url: configuration.url)
-        var headers = configuration.headers
-        if configuration.enableGlobalUserAgent, headers["User-Agent"] == nil {
-            headers.set("User-Agent", value: userAgentProvider.userAgentString())
-        }
-        headers.apply(to: &request)
-
+        let request = try await buildAdaptedRequest(attempt: attempt)
         let task = session.webSocketTask(with: request)
         task.maximumMessageSize = configuration.maximumMessageSize
+        task.priority = configuration.executionPriority.urlSessionTaskPriority
         webSocketTask = task
         task.resume()
         startPingLoop(for: task)

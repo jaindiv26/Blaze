@@ -3,10 +3,10 @@ import Foundation
 /// Case-insensitive HTTP header collection supporting both single-value replacement (`set`)
 /// and repeated multi-value headers (`add`, e.g. `Set-Cookie`, `Link`), designed for strict
 /// per-request isolation without cross-request header bleed.
-public struct BlazeHeaders: Sendable, Equatable, ExpressibleByDictionaryLiteral {
+public struct BlazeHeaders: Sendable, Equatable, Codable, ExpressibleByDictionaryLiteral {
     private var storage: [String: [Entry]]
 
-    private struct Entry: Sendable, Equatable {
+    private struct Entry: Sendable, Equatable, Codable {
         let originalName: String
         var value: String
     }
