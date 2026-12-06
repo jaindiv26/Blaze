@@ -1,0 +1,176 @@
+import Foundation
+
+/// Detailed lifecycle timings and outcome metrics for an API request.
+///
+/// Notice: Request bodies and response bodies are never stored or exposed in metrics.
+public struct BlazeAPIMetric: Sendable, Equatable, Codable, Identifiable {
+    public enum Outcome: Sendable, Equatable, Codable {
+        case success
+        case failure(BlazeErrorType)
+    }
+
+    public var id: UUID { requestID }
+    public let requestID: UUID
+    public let method: BlazeHTTPMethod
+    public let host: String
+    public let path: String
+    public let statusCode: Int?
+    public let outcome: Outcome
+    /// Time spent constructing the URL, isolating headers, and encoding the request body.
+    public let initTimeMs: Double
+    /// Network round-trip latency across attempts (including retries and decompression).
+    public let networkTimeMs: Double
+    /// Time spent decoding/parsing the payload (`ZippyJSONDecoder` or `JSONDecoder`).
+    public let parsingTimeMs: Double
+    /// Time spent rendering the parsed data in the UI (populated via `recordRenderingTime` when tracked).
+    public var renderingTimeMs: Double?
+    /// Total time (`init + network + parsing + (rendering ?? 0)`).
+    public var totalTimeMs: Double {
+        initTimeMs + networkTimeMs + parsingTimeMs + (renderingTimeMs ?? 0)
+    }
+    public let retryCount: Int
+    public let timestamp: Date
+
+    public init(
+        requestID: UUID,
+        method: BlazeHTTPMethod,
+        host: String,
+        path: String,
+        statusCode: Int?,
+        outcome: Outcome,
+        initTimeMs: Double,
+        networkTimeMs: Double,
+        parsingTimeMs: Double,
+        renderingTimeMs: Double? = nil,
+        retryCount: Int,
+        timestamp: Date = Date()
+    ) {
+        self.requestID = requestID
+        self.method = method
+        self.host = host
+        self.path = path
+        self.statusCode = statusCode
+        self.outcome = outcome
+        self.initTimeMs = initTimeMs
+        self.networkTimeMs = networkTimeMs
+        self.parsingTimeMs = parsingTimeMs
+        self.renderingTimeMs = renderingTimeMs
+        self.retryCount = retryCount
+        self.timestamp = timestamp
+    }
+}
+
+/// Sink protocol for observing completed API metrics (and render completions).
+public protocol BlazeMetricSink: Sendable {
+    func didRecordMetric(_ metric: BlazeAPIMetric) async
+}
+
+/// Thread-safe metric tracker collecting API init, network, parsing, and rendering metrics
+/// and streaming them to subscribers when `isEnabled` is `true`.
+public actor BlazeMetricTracker {
+    public let isEnabled: Bool
+    private let sinks: [any BlazeMetricSink]
+    private var recordedByID: [UUID: BlazeAPIMetric] = [:]
+    private var orderedIDs: [UUID] = []
+    private let maxStoredMetrics: Int
+    private var continuations: [UUID: AsyncStream<BlazeAPIMetric>.Continuation] = [:]
+
+    public init(
+        isEnabled: Bool,
+        sinks: [any BlazeMetricSink] = [],
+        maxStoredMetrics: Int = 500
+    ) {
+        self.isEnabled = isEnabled
+        self.sinks = sinks
+        self.maxStoredMetrics = max(1, maxStoredMetrics)
+    }
+
+    /// Creates an `AsyncStream` delivering recorded and render-updated metrics.
+    public func metricsStream() -> AsyncStream<BlazeAPIMetric> {
+        let id = UUID()
+        return AsyncStream { continuation in
+            self.registerContinuation(id: id, continuation: continuation)
+            continuation.onTermination = { _ in
+                Task { await self.removeContinuation(id: id) }
+            }
+        }
+    }
+
+    public func record(_ metric: BlazeAPIMetric) async {
+        guard isEnabled else { return }
+        store(metric)
+        await broadcast(metric)
+    }
+
+    /// Attaches rendering duration (in milliseconds) to a previously recorded metric and re-emits it.
+    @discardableResult
+    public func recordRenderingTime(requestID: UUID, durationMs: Double) async -> BlazeAPIMetric? {
+        guard isEnabled else { return nil }
+        guard var metric = recordedByID[requestID] else { return nil }
+        metric.renderingTimeMs = max(0, durationMs)
+        recordedByID[requestID] = metric
+        await broadcast(metric)
+        return metric
+    }
+
+    /// Measures synchronous view/layout work on caller's isolation and attaches `renderingTimeMs` to `requestID`.
+    @discardableResult
+    nonisolated public func measureRender<T>(requestID: UUID, work: () throws -> T) async rethrows -> T {
+        let start = ContinuousClock.now
+        let value = try work()
+        let ms = start.duration(to: .now).milliseconds
+        _ = await recordRenderingTime(requestID: requestID, durationMs: ms)
+        return value
+    }
+
+    public func metric(for requestID: UUID) -> BlazeAPIMetric? {
+        recordedByID[requestID]
+    }
+
+    public func allMetrics() -> [BlazeAPIMetric] {
+        orderedIDs.compactMap { recordedByID[$0] }
+    }
+
+    public func clear() {
+        recordedByID.removeAll()
+        orderedIDs.removeAll()
+    }
+
+    private func store(_ metric: BlazeAPIMetric) {
+        if recordedByID[metric.requestID] == nil {
+            orderedIDs.append(metric.requestID)
+        }
+        recordedByID[metric.requestID] = metric
+        while orderedIDs.count > maxStoredMetrics {
+            let evicted = orderedIDs.removeFirst()
+            recordedByID.removeValue(forKey: evicted)
+        }
+    }
+
+    private func broadcast(_ metric: BlazeAPIMetric) async {
+        for continuation in continuations.values {
+            continuation.yield(metric)
+        }
+        for sink in sinks {
+            await sink.didRecordMetric(metric)
+        }
+    }
+
+    private func registerContinuation(
+        id: UUID,
+        continuation: AsyncStream<BlazeAPIMetric>.Continuation
+    ) {
+        continuations[id] = continuation
+    }
+
+    private func removeContinuation(id: UUID) {
+        continuations.removeValue(forKey: id)
+    }
+}
+
+internal extension Duration {
+    var milliseconds: Double {
+        let components = self.components
+        return Double(components.seconds) * 1000.0 + Double(components.attoseconds) / 1e15
+    }
+}

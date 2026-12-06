@@ -1,0 +1,137 @@
+import Foundation
+
+/// Preferred image format selected by Blaze CDN Image Layer based on OS capabilities.
+public enum BlazeImageFormat: String, Sendable, Equatable, CaseIterable {
+    case avif
+    case webp
+
+    /// Returns `.avif` on iOS 18+ and `.webp` on iOS versions below 18.
+    public static var preferredForCurrentOS: BlazeImageFormat {
+        if #available(iOS 18.0, *) {
+            return .avif
+        } else {
+            return .webp
+        }
+    }
+
+    /// Deterministic OS major version selector (`>= 18` -> `.avif`, `< 18` -> `.webp`).
+    public static func preferred(forMajorOSVersion majorVersion: Int) -> BlazeImageFormat {
+        majorVersion >= 18 ? .avif : .webp
+    }
+
+    public var acceptHeader: String {
+        switch self {
+        case .avif:
+            return "image/avif,image/webp,image/png,image/jpeg,image/*;q=0.8"
+        case .webp:
+            return "image/webp,image/png,image/jpeg,image/*;q=0.8"
+        }
+    }
+
+    public var queryValue: String {
+        rawValue
+    }
+}
+
+/// CDN bucketing policy that snaps arbitrary view dimensions into deterministic bucket sizes
+/// so CDN edge servers and local Nuke caches achieve maximum cache hit ratios.
+public struct BlazeImageBucketPolicy: Sendable, Equatable {
+    public var enabled: Bool
+    /// Sorted ascending bucket widths/dimensions (in pixels or scaled points).
+    public var buckets: [Int]
+    public var widthQueryKey: String
+    public var heightQueryKey: String
+    public var formatQueryKey: String
+    public var qualityQueryKey: String
+    public var defaultQuality: Int
+
+    public init(
+        enabled: Bool = true,
+        buckets: [Int] = [120, 240, 360, 480, 720, 1080, 1440],
+        widthQueryKey: String = "w",
+        heightQueryKey: String = "h",
+        formatQueryKey: String = "fmt",
+        qualityQueryKey: String = "q",
+        defaultQuality: Int = 82
+    ) {
+        self.enabled = enabled
+        self.buckets = buckets.filter { $0 > 0 }.sorted()
+        self.widthQueryKey = widthQueryKey
+        self.heightQueryKey = heightQueryKey
+        self.formatQueryKey = formatQueryKey
+        self.qualityQueryKey = qualityQueryKey
+        self.defaultQuality = min(max(1, defaultQuality), 100)
+    }
+
+    public static let `default` = BlazeImageBucketPolicy()
+
+    /// Snaps a target pixel dimension up to the nearest bucket (or largest bucket if exceeding all).
+    public func bucketedDimension(for targetPixels: CGFloat) -> Int? {
+        guard enabled, targetPixels > 0, !buckets.isEmpty else {
+            return targetPixels > 0 ? Int(ceil(targetPixels)) : nil
+        }
+        let target = Int(ceil(targetPixels))
+        return buckets.first(where: { $0 >= target }) ?? buckets.last
+    }
+}
+
+/// Configuration for Blaze's separate CDN network layer (`BlazeCDNClient`).
+///
+/// Strictly isolated from API `BlazeClient` configuration and headers.
+public struct BlazeCDNConfiguration: Sendable {
+    public var baseURL: URL
+    /// Headers dedicated exclusively to CDN asset traffic (never shared with API `BlazeClient`).
+    public var headers: BlazeHeaders
+    public var bucketPolicy: BlazeImageBucketPolicy
+    public var enableHTTP3: Bool
+    public var enableGlobalUserAgent: Bool
+    public var userAgentConfiguration: BlazeUserAgentConfiguration
+    public var requestTimeout: TimeInterval
+    public var resourceTimeout: TimeInterval
+    public var memoryCacheSizeLimitBytes: Int
+    public var diskCacheSizeLimitBytes: Int
+    public var maxConcurrentPrefetches: Int
+    public var defaultExecutionPriority: BlazeExecutionPriority
+    /// Video codec query parameter name & value enforcing H.264 (`avc1`) on MP4 streams/downloads.
+    public var mp4CodecQueryKey: String
+    public var mp4CodecQueryValue: String
+    /// Custom `URLProtocol` classes for CDN tests/mocking.
+    public var protocolClasses: [AnyClass]?
+
+    /// Guarantees no SSL pinning is enforced by Blaze CDN layer.
+    public let sslPinningEnabled: Bool = false
+
+    public init(
+        baseURL: URL,
+        headers: BlazeHeaders = BlazeHeaders(),
+        bucketPolicy: BlazeImageBucketPolicy = .default,
+        enableHTTP3: Bool = true,
+        enableGlobalUserAgent: Bool = true,
+        userAgentConfiguration: BlazeUserAgentConfiguration = .default,
+        requestTimeout: TimeInterval = 30,
+        resourceTimeout: TimeInterval = 120,
+        memoryCacheSizeLimitBytes: Int = 64 * 1024 * 1024,
+        diskCacheSizeLimitBytes: Int = 250 * 1024 * 1024,
+        maxConcurrentPrefetches: Int = 4,
+        defaultExecutionPriority: BlazeExecutionPriority = .utility,
+        mp4CodecQueryKey: String = "codec",
+        mp4CodecQueryValue: String = "h264",
+        protocolClasses: [AnyClass]? = nil
+    ) {
+        self.baseURL = baseURL
+        self.headers = headers
+        self.bucketPolicy = bucketPolicy
+        self.enableHTTP3 = enableHTTP3
+        self.enableGlobalUserAgent = enableGlobalUserAgent
+        self.userAgentConfiguration = userAgentConfiguration
+        self.requestTimeout = requestTimeout
+        self.resourceTimeout = resourceTimeout
+        self.memoryCacheSizeLimitBytes = memoryCacheSizeLimitBytes
+        self.diskCacheSizeLimitBytes = diskCacheSizeLimitBytes
+        self.maxConcurrentPrefetches = max(1, maxConcurrentPrefetches)
+        self.defaultExecutionPriority = defaultExecutionPriority
+        self.mp4CodecQueryKey = mp4CodecQueryKey
+        self.mp4CodecQueryValue = mp4CodecQueryValue
+        self.protocolClasses = protocolClasses
+    }
+}

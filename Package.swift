@@ -1,0 +1,38 @@
+// swift-tools-version: 6.0
+import PackageDescription
+
+let package = Package(
+    name: "Blaze",
+    platforms: [
+        .iOS(.v17)
+    ],
+    products: [
+        .library(
+            name: "Blaze",
+            targets: ["Blaze"]
+        )
+    ],
+    dependencies: [
+        .package(url: "https://github.com/kean/Nuke.git", from: "13.2.0"),
+        .package(url: "https://github.com/michaeleisel/ZippyJSON.git", from: "1.2.15")
+    ],
+    targets: [
+        .target(
+            name: "Blaze",
+            dependencies: [
+                .product(name: "Nuke", package: "Nuke"),
+                .product(name: "ZippyJSON", package: "ZippyJSON")
+            ],
+            swiftSettings: [
+                .swiftLanguageMode(.v6)
+            ]
+        ),
+        .testTarget(
+            name: "BlazeTests",
+            dependencies: ["Blaze"],
+            swiftSettings: [
+                .swiftLanguageMode(.v6)
+            ]
+        )
+    ]
+)

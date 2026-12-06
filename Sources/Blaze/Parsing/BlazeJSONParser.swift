@@ -1,0 +1,136 @@
+import Foundation
+@preconcurrency import ZippyJSON
+
+/// Sendable key decoding strategy bridged cleanly to both `ZippyJSONDecoder` and `Foundation.JSONDecoder`.
+public enum BlazeKeyDecodingStrategy: Sendable {
+    case useDefaultKeys
+    case convertFromSnakeCase
+    case custom(@Sendable ([any CodingKey]) -> any CodingKey)
+}
+
+/// Sendable date decoding strategy bridged cleanly to both `ZippyJSONDecoder` and `Foundation.JSONDecoder`.
+public enum BlazeDateDecodingStrategy: Sendable {
+    case deferredToDate
+    case secondsSince1970
+    case millisecondsSince1970
+    case iso8601
+    case formatted(DateFormatter)
+    case custom(@Sendable (any Decoder) throws -> Date)
+}
+
+/// Strategy configuration for JSON decoding in Blaze.
+public struct BlazeJSONDecodingOptions: Sendable {
+    public var keyDecodingStrategy: BlazeKeyDecodingStrategy
+    public var dateDecodingStrategy: BlazeDateDecodingStrategy
+
+    public init(
+        keyDecodingStrategy: BlazeKeyDecodingStrategy = .useDefaultKeys,
+        dateDecodingStrategy: BlazeDateDecodingStrategy = .iso8601
+    ) {
+        self.keyDecodingStrategy = keyDecodingStrategy
+        self.dateDecodingStrategy = dateDecodingStrategy
+    }
+
+    public static let `default` = BlazeJSONDecodingOptions()
+}
+
+/// Toggleable JSON decoder choosing between high-performance `ZippyJSONDecoder`
+/// and standard `Foundation.JSONDecoder`.
+public struct BlazeJSONParser: Sendable {
+    public let useZippyJSON: Bool
+    public let options: BlazeJSONDecodingOptions
+
+    public init(useZippyJSON: Bool = true, options: BlazeJSONDecodingOptions = .default) {
+        self.useZippyJSON = useZippyJSON
+        self.options = options
+    }
+
+    public func decode<T: Decodable>(_ type: T.Type, from data: Data) throws -> T {
+        if type == BlazeEmptyResponse.self && data.isEmpty {
+            return BlazeEmptyResponse() as! T
+        }
+        if type == Data.self {
+            return data as! T
+        }
+
+        do {
+            if useZippyJSON {
+                let decoder = ZippyJSONDecoder()
+                decoder.keyDecodingStrategy = Self.zippyKeyStrategy(options.keyDecodingStrategy)
+                decoder.dateDecodingStrategy = Self.zippyDateStrategy(options.dateDecodingStrategy)
+                return try decoder.decode(type, from: data)
+            } else {
+                let decoder = JSONDecoder()
+                decoder.keyDecodingStrategy = Self.standardKeyStrategy(options.keyDecodingStrategy)
+                decoder.dateDecodingStrategy = Self.standardDateStrategy(options.dateDecodingStrategy)
+                return try decoder.decode(type, from: data)
+            }
+        } catch {
+            throw BlazeError.decodingFailed(error.localizedDescription)
+        }
+    }
+
+    private static func zippyKeyStrategy(
+        _ strategy: BlazeKeyDecodingStrategy
+    ) -> ZippyJSONDecoder.KeyDecodingStrategy {
+        switch strategy {
+        case .useDefaultKeys:
+            return .useDefaultKeys
+        case .convertFromSnakeCase:
+            return .convertFromSnakeCase
+        case .custom(let converter):
+            return .custom(converter)
+        }
+    }
+
+    private static func zippyDateStrategy(
+        _ strategy: BlazeDateDecodingStrategy
+    ) -> ZippyJSONDecoder.DateDecodingStrategy {
+        switch strategy {
+        case .deferredToDate:
+            return .deferredToDate
+        case .secondsSince1970:
+            return .secondsSince1970
+        case .millisecondsSince1970:
+            return .millisecondsSince1970
+        case .iso8601:
+            return .iso8601
+        case .formatted(let formatter):
+            return .formatted(formatter)
+        case .custom(let block):
+            return .custom(block)
+        }
+    }
+
+    private static func standardKeyStrategy(
+        _ strategy: BlazeKeyDecodingStrategy
+    ) -> JSONDecoder.KeyDecodingStrategy {
+        switch strategy {
+        case .useDefaultKeys:
+            return .useDefaultKeys
+        case .convertFromSnakeCase:
+            return .convertFromSnakeCase
+        case .custom(let converter):
+            return .custom(converter)
+        }
+    }
+
+    private static func standardDateStrategy(
+        _ strategy: BlazeDateDecodingStrategy
+    ) -> JSONDecoder.DateDecodingStrategy {
+        switch strategy {
+        case .deferredToDate:
+            return .deferredToDate
+        case .secondsSince1970:
+            return .secondsSince1970
+        case .millisecondsSince1970:
+            return .millisecondsSince1970
+        case .iso8601:
+            return .iso8601
+        case .formatted(let formatter):
+            return .formatted(formatter)
+        case .custom(let block):
+            return .custom(block)
+        }
+    }
+}

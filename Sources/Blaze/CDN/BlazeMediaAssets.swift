@@ -1,0 +1,238 @@
+import AVFoundation
+import CoreMedia
+import Foundation
+
+/// Supported CDN document formats for `.pdf` and other office/text/archive documents.
+public enum BlazeDocumentType: Sendable, Hashable {
+    case pdf
+    case txt
+    case csv
+    case json
+    case doc
+    case docx
+    case xls
+    case xlsx
+    case ppt
+    case pptx
+    case zip
+    case custom(fileExtension: String, mimeType: String)
+
+    public var fileExtension: String {
+        switch self {
+        case .pdf: return "pdf"
+        case .txt: return "txt"
+        case .csv: return "csv"
+        case .json: return "json"
+        case .doc: return "doc"
+        case .docx: return "docx"
+        case .xls: return "xls"
+        case .xlsx: return "xlsx"
+        case .ppt: return "ppt"
+        case .pptx: return "pptx"
+        case .zip: return "zip"
+        case .custom(let ext, _): return ext.trimmingCharacters(in: CharacterSet(charactersIn: "."))
+        }
+    }
+
+    public var mimeType: String {
+        switch self {
+        case .pdf: return "application/pdf"
+        case .txt: return "text/plain"
+        case .csv: return "text/csv"
+        case .json: return "application/json"
+        case .doc: return "application/msword"
+        case .docx: return "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+        case .xls: return "application/vnd.ms-excel"
+        case .xlsx: return "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+        case .ppt: return "application/vnd.ms-powerpoint"
+        case .pptx: return "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+        case .zip: return "application/zip"
+        case .custom(_, let mime): return mime
+        }
+    }
+}
+
+/// Video codec specification for CDN MP4 delivery. Default uses latest H.264 High Profile (`avc1`).
+public struct BlazeVideoCodec: Sendable, Equatable {
+    public let queryValue: String
+    public let profileLevel: String
+    public let avCodecTypeRawValue: String
+
+    public static let h264Latest = BlazeVideoCodec(
+        queryValue: "h264",
+        profileLevel: AVVideoProfileLevelH264HighAutoLevel,
+        avCodecTypeRawValue: AVVideoCodecType.h264.rawValue
+    )
+
+    public init(queryValue: String, profileLevel: String, avCodecTypeRawValue: String) {
+        self.queryValue = queryValue
+        self.profileLevel = profileLevel
+        self.avCodecTypeRawValue = avCodecTypeRawValue
+    }
+}
+
+/// MP4 CDN request configured to use the latest H.264 (`avc1`) codec profile.
+public struct BlazeMP4AssetRequest: Sendable, Equatable {
+    public let path: String
+    public let query: BlazeQueryBuilder
+    public let headers: BlazeHeaders
+    public let hostOverride: String?
+    public let codec: BlazeVideoCodec
+    public let priority: BlazeExecutionPriority?
+
+    public init(
+        path: String,
+        query: BlazeQueryBuilder = BlazeQueryBuilder(),
+        headers: BlazeHeaders = BlazeHeaders(),
+        hostOverride: String? = nil,
+        codec: BlazeVideoCodec = .h264Latest,
+        priority: BlazeExecutionPriority? = nil
+    ) {
+        self.path = path
+        self.query = query
+        self.headers = headers
+        self.hostOverride = hostOverride
+        self.codec = codec
+        self.priority = priority
+    }
+}
+
+/// Loaded MP4 video asset with resolved URL, H.264 (`avc1`) codec verification helper, and `AVURLAsset`.
+public struct BlazeMP4AssetResult: @unchecked Sendable {
+    public let resolvedURL: URL
+    public let localURL: URL?
+    public let avAsset: AVURLAsset
+    public let usesH264Codec: Bool
+    public let data: Data?
+    public let isCacheHit: Bool
+
+    public init(
+        resolvedURL: URL,
+        localURL: URL?,
+        avAsset: AVURLAsset,
+        usesH264Codec: Bool,
+        data: Data?,
+        isCacheHit: Bool
+    ) {
+        self.resolvedURL = resolvedURL
+        self.localURL = localURL
+        self.avAsset = avAsset
+        self.usesH264Codec = usesH264Codec
+        self.data = data
+        self.isCacheHit = isCacheHit
+    }
+
+    /// Validates that an `AVAsset` carries an H.264 (`kCMVideoCodecType_H264` / `avc1`) video track.
+    public static func inspectH264Codec(in asset: AVAsset) async -> Bool {
+        guard let tracks = try? await asset.loadTracks(withMediaType: .video), !tracks.isEmpty else {
+            return false
+        }
+        for track in tracks {
+            guard let descriptions = try? await track.load(.formatDescriptions) else {
+                continue
+            }
+            for desc in descriptions {
+                let subType = CMFormatDescriptionGetMediaSubType(desc)
+                if subType == kCMVideoCodecType_H264 {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+}
+
+/// MP3 audio asset request.
+public struct BlazeMP3AssetRequest: Sendable, Equatable {
+    public let path: String
+    public let query: BlazeQueryBuilder
+    public let headers: BlazeHeaders
+    public let hostOverride: String?
+    public let priority: BlazeExecutionPriority?
+
+    public init(
+        path: String,
+        query: BlazeQueryBuilder = BlazeQueryBuilder(),
+        headers: BlazeHeaders = BlazeHeaders(),
+        hostOverride: String? = nil,
+        priority: BlazeExecutionPriority? = nil
+    ) {
+        self.path = path
+        self.query = query
+        self.headers = headers
+        self.hostOverride = hostOverride
+        self.priority = priority
+    }
+}
+
+/// Loaded MP3 audio result with cached file URL and raw audio bytes.
+public struct BlazeMP3AssetResult: @unchecked Sendable {
+    public let resolvedURL: URL
+    public let localURL: URL
+    public let avAsset: AVURLAsset
+    public let data: Data
+    public let isCacheHit: Bool
+
+    public init(
+        resolvedURL: URL,
+        localURL: URL,
+        avAsset: AVURLAsset,
+        data: Data,
+        isCacheHit: Bool
+    ) {
+        self.resolvedURL = resolvedURL
+        self.localURL = localURL
+        self.avAsset = avAsset
+        self.data = data
+        self.isCacheHit = isCacheHit
+    }
+}
+
+/// Document download request for `.pdf` and other supported document formats.
+public struct BlazeDocumentRequest: Sendable, Equatable {
+    public let path: String
+    public let documentType: BlazeDocumentType
+    public let query: BlazeQueryBuilder
+    public let headers: BlazeHeaders
+    public let hostOverride: String?
+    public let priority: BlazeExecutionPriority?
+
+    public init(
+        path: String,
+        documentType: BlazeDocumentType,
+        query: BlazeQueryBuilder = BlazeQueryBuilder(),
+        headers: BlazeHeaders = BlazeHeaders(),
+        hostOverride: String? = nil,
+        priority: BlazeExecutionPriority? = nil
+    ) {
+        self.path = path
+        self.documentType = documentType
+        self.query = query
+        self.headers = headers
+        self.hostOverride = hostOverride
+        self.priority = priority
+    }
+}
+
+/// Loaded document asset stored on disk with matching extension and mime type.
+public struct BlazeDocumentResult: Sendable {
+    public let resolvedURL: URL
+    public let localURL: URL
+    public let documentType: BlazeDocumentType
+    public let data: Data
+    public let isCacheHit: Bool
+
+    public init(
+        resolvedURL: URL,
+        localURL: URL,
+        documentType: BlazeDocumentType,
+        data: Data,
+        isCacheHit: Bool
+    ) {
+        self.resolvedURL = resolvedURL
+        self.localURL = localURL
+        self.documentType = documentType
+        self.data = data
+        self.isCacheHit = isCacheHit
+    }
+}

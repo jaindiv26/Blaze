@@ -1,0 +1,227 @@
+import AVFoundation
+import Foundation
+import Testing
+import UIKit
+@testable import Blaze
+
+@Suite("Blaze CDN Media Layer & Prefetching")
+struct BlazeCDNAndPrefetchTests {
+    private static func makeSamplePNGData(color: UIColor = .systemGreen, size: CGSize = CGSize(width: 8, height: 8)) -> Data {
+        let renderer = UIGraphicsImageRenderer(size: size)
+        let image = renderer.image { ctx in
+            color.setFill()
+            ctx.fill(CGRect(origin: .zero, size: size))
+        }
+        return image.pngData()!
+    }
+
+    // Minimal valid 1x1 animated GIF89a bytes
+    private static let minimalGIFData = Data([
+        0x47, 0x49, 0x46, 0x38, 0x39, 0x61, 0x01, 0x00, 0x01, 0x00, 0x80, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0xFF, 0xFF, 0xFF, 0x21, 0xF9, 0x04, 0x01, 0x00, 0x00, 0x00, 0x00,
+        0x2C, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x02, 0x02, 0x44, 0x01, 0x00, 0x3B
+    ])
+
+    @Test("Selects AVIF from iOS 18+ and WebP below iOS 18, applies bucketing and sorted query params")
+    func imageFormatBucketingAndQueryParams() throws {
+        #expect(BlazeImageFormat.preferred(forMajorOSVersion: 18) == .avif)
+        #expect(BlazeImageFormat.preferred(forMajorOSVersion: 19) == .avif)
+        #expect(BlazeImageFormat.preferred(forMajorOSVersion: 17) == .webp)
+        #expect(BlazeImageFormat.preferred(forMajorOSVersion: 16) == .webp)
+        #expect(BlazeImageFormat.preferredForCurrentOS == .avif) // Tests run on iOS >= 18
+
+        let cdnHost = "cdn-bucket-\(UUID().uuidString).blaze.test"
+        let cdn = BlazeCDNClient(
+            configuration: BlazeCDNConfiguration(
+                baseURL: URL(string: "https://\(cdnHost)")!,
+                headers: ["X-CDN-Key": "cdn-secret"],
+                bucketPolicy: BlazeImageBucketPolicy(buckets: [120, 240, 480, 720, 1080])
+            ),
+            startNetworkMonitor: false
+        )
+
+        let req = BlazeCDNImageRequest(
+            path: "/avatars/maya",
+            targetPixelSize: CGSize(width: 215, height: 390),
+            query: BlazeQueryBuilder()
+                .adding("fit", "cover")
+                .adding("empty", "")
+                .adding("dpr", 3)
+        )
+
+        let resolved = try cdn.resolvedImageURLAndBucket(for: req)
+        #expect(resolved.format == BlazeImageFormat.preferredForCurrentOS)
+        #expect(resolved.bucketedWidth == 240)
+        #expect(resolved.bucketedHeight == 480)
+
+        let urlString = resolved.url.absoluteString
+        #expect(urlString == "https://\(cdnHost)/avatars/maya?dpr=3&fit=cover&fmt=\(resolved.format.queryValue)&h=480&q=82&w=240")
+    }
+
+    @Test("CDN layer uses completely separate headers and loads Nuke images, GIF, MP4 (H.264), MP3, and PDF/Docs")
+    func separateCDNHeadersAndMediaAssets() async throws {
+        let apiHost = "api-iso-\(UUID().uuidString).blaze.test"
+        let cdnHost = "cdn-iso-\(UUID().uuidString).blaze.test"
+        defer {
+            MockURLProtocol.unregister(host: apiHost)
+            MockURLProtocol.unregister(host: cdnHost)
+        }
+
+        let pngBytes = Self.makeSamplePNGData()
+        let gifBytes = Self.minimalGIFData
+        let mp3Bytes = Data("ID3-FAKE-MP3-AUDIO-STREAM".utf8)
+        let pdfBytes = Data("%PDF-1.7\n1 0 obj\n<<>>\nendobj\n%%EOF".utf8)
+        let mp4Bytes = Data("ftypmp42avc1".utf8)
+
+        MockURLProtocol.register(host: apiHost) { req in
+            let res = HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+            return (res, Data("{\"ok\":true}".utf8))
+        }
+
+        MockURLProtocol.register(host: cdnHost) { req in
+            let path = req.url?.path ?? ""
+            let body: Data
+            let contentType: String
+            if path.contains("/avatar") {
+                body = pngBytes
+                contentType = "image/png"
+            } else if path.contains("/sticker") {
+                body = gifBytes
+                contentType = "image/gif"
+            } else if path.contains("/voice") {
+                body = mp3Bytes
+                contentType = "audio/mpeg"
+            } else if path.contains("/clip") {
+                body = mp4Bytes
+                contentType = "video/mp4"
+            } else {
+                body = pdfBytes
+                contentType = "application/pdf"
+            }
+            let res = HTTPURLResponse(
+                url: req.url!,
+                statusCode: 200,
+                httpVersion: nil,
+                headerFields: ["Content-Type": contentType]
+            )!
+            return (res, body)
+        }
+
+        struct OkResponse: Codable, Sendable { let ok: Bool }
+        let apiClient = BlazeClient(
+            configuration: BlazeConfiguration(
+                baseURL: URL(string: "https://\(apiHost)")!,
+                commonHeaders: ["X-API-Auth": "api-only-bearer"],
+                enableInterceptorLogging: false,
+                protocolClasses: [MockURLProtocol.self]
+            ),
+            startNetworkMonitor: false
+        )
+
+        let cdnClient = BlazeCDNClient(
+            configuration: BlazeCDNConfiguration(
+                baseURL: URL(string: "https://\(cdnHost)")!,
+                headers: ["X-CDN-Token": "cdn-only-token"],
+                protocolClasses: [MockURLProtocol.self]
+            ),
+            startNetworkMonitor: false
+        )
+        defer { cdnClient.clearCaches() }
+
+        // Execute API request and all CDN asset types
+        _ = try await apiClient.request(AnyBlazeRequest<OkResponse>(path: "/session"))
+
+        let imageResult = try await cdnClient.loadImage(
+            BlazeCDNImageRequest(path: "/media/avatar.png", targetPixelSize: CGSize(width: 100, height: 100))
+        )
+        #expect(imageResult.image.size.width > 0)
+        #expect(imageResult.bucketedSize.width == 120)
+
+        let gifResult = try await cdnClient.loadGIF(path: "/media/sticker.gif")
+        #expect(gifResult.gifData == gifBytes)
+
+        let mp3First = try await cdnClient.loadMP3(BlazeMP3AssetRequest(path: "/media/voice.mp3"))
+        #expect(mp3First.data == mp3Bytes)
+        #expect(mp3First.localURL.pathExtension == "mp3")
+        #expect(mp3First.isCacheHit == false)
+
+        let mp3Second = try await cdnClient.loadMP3(BlazeMP3AssetRequest(path: "/media/voice.mp3"))
+        #expect(mp3Second.isCacheHit == true)
+
+        let pdfResult = try await cdnClient.loadDocument(
+            BlazeDocumentRequest(path: "/docs/invoice", documentType: .pdf)
+        )
+        #expect(pdfResult.data == pdfBytes)
+        #expect(pdfResult.localURL.pathExtension == "pdf")
+        #expect(pdfResult.documentType.mimeType == "application/pdf")
+
+        // MP4 enforces latest H.264 query + codec metadata + isolated CDN headers
+        let mp4AssetInfo = try cdnClient.makeMP4AVURLAsset(for: BlazeMP4AssetRequest(path: "/videos/clip.mp4"))
+        #expect(mp4AssetInfo.url.absoluteString.contains("codec=h264"))
+        #expect(BlazeVideoCodec.h264Latest.profileLevel == AVVideoProfileLevelH264HighAutoLevel)
+
+        let mp4Result = try await cdnClient.loadMP4(BlazeMP4AssetRequest(path: "/videos/clip.mp4"), downloadToDisk: true)
+        #expect(mp4Result.localURL?.pathExtension == "mp4")
+        #expect(mp4Result.data == mp4Bytes)
+
+        // Verify strict header isolation between API and CDN layers
+        let apiRecorded = MockURLProtocol.recordedRequests(for: apiHost)
+        let cdnRecorded = MockURLProtocol.recordedRequests(for: cdnHost)
+        #expect(apiRecorded.allSatisfy { $0.headers["X-API-Auth"] == "api-only-bearer" && $0.headers["X-CDN-Token"] == nil })
+        #expect(!cdnRecorded.isEmpty)
+        #expect(cdnRecorded.allSatisfy { $0.headers["X-CDN-Token"] == "cdn-only-token" && $0.headers["X-API-Auth"] == nil })
+    }
+
+    @Test("Global MediaPrefetchManager runs on app launch and through app actions")
+    func globalMediaPrefetchManagerLaunchAndActions() async throws {
+        let cdnHost = "cdn-prefetch-\(UUID().uuidString).blaze.test"
+        defer { MockURLProtocol.unregister(host: cdnHost) }
+
+        let pngBytes = Self.makeSamplePNGData()
+        let pdfBytes = Data("%PDF-1.4\n%%EOF".utf8)
+        let requestedPaths = BlazeLock<[String]>([])
+
+        MockURLProtocol.register(host: cdnHost) { req in
+            let path = req.url?.path ?? ""
+            requestedPaths.withLock { $0.append(path) }
+            let data = path.hasSuffix(".pdf") ? pdfBytes : pngBytes
+            let res = HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+            return (res, data)
+        }
+
+        let cdnClient = BlazeCDNClient(
+            configuration: BlazeCDNConfiguration(
+                baseURL: URL(string: "https://\(cdnHost)")!,
+                protocolClasses: [MockURLProtocol.self]
+            ),
+            startNetworkMonitor: false
+        )
+        defer { cdnClient.clearCaches() }
+
+        let manager = BlazeMediaPrefetchManager(client: cdnClient)
+        await manager.registerAppLaunchAssets([
+            .image(BlazeCDNImageRequest(path: "/launch/hero.png", targetPixelSize: CGSize(width: 300, height: 300))),
+            .document(BlazeDocumentRequest(path: "/launch/terms.pdf", documentType: .pdf))
+        ])
+
+        let openChatAction = BlazePrefetchAction("open_chat_thread")
+        await manager.registerAction(openChatAction, assets: [
+            .image(BlazeCDNImageRequest(path: "/action/avatar.png", targetPixelSize: CGSize(width: 100, height: 100)))
+        ])
+
+        let launchReport = await manager.runAppLaunchPrefetch()
+        #expect(launchReport.totalRequested == 2)
+        #expect(launchReport.succeeded == 2)
+        #expect(launchReport.failed == 0)
+
+        let actionReport = await manager.triggerActionPrefetch(for: openChatAction)
+        #expect(actionReport.totalRequested == 1)
+        #expect(actionReport.succeeded == 1)
+        #expect(actionReport.failed == 0)
+
+        let paths = Set(requestedPaths.value)
+        #expect(paths.contains("/launch/hero.png"))
+        #expect(paths.contains("/launch/terms.pdf"))
+        #expect(paths.contains("/action/avatar.png"))
+    }
+}

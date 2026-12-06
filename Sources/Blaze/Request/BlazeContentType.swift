@@ -1,0 +1,314 @@
+import Foundation
+
+/// Represents the encoded HTTP payload ready to attach to a `URLRequest`.
+public struct BlazeEncodedBody: Sendable, Equatable {
+    public let data: Data
+    public let contentTypeHeader: String
+
+    public init(data: Data, contentTypeHeader: String) {
+        self.data = data
+        self.contentTypeHeader = contentTypeHeader
+    }
+}
+
+/// Extensible encoder protocol allowing requests to use JSON, Form URL encoding,
+/// Multipart Form Data, or any custom encoding type.
+public protocol BlazeBodyEncoder: Sendable {
+    var contentTypeHeader: String { get }
+    func encode(_ body: BlazeRequestBody) throws -> Data
+}
+
+/// Type-safe container of request body payloads supported across standard and custom encoders.
+public enum BlazeRequestBody: Sendable {
+    case encodable(any Encodable & Sendable)
+    case jsonObject([String: BlazeJSONValue])
+    case formFields([(name: String, value: String)])
+    case multipartParts([BlazeMultipartPart])
+    case text(String)
+    case data(Data)
+}
+
+/// Sendable JSON value tree for untyped dictionary payloads.
+public enum BlazeJSONValue: Sendable, Encodable, Equatable {
+    case string(String)
+    case int(Int)
+    case double(Double)
+    case bool(Bool)
+    case array([BlazeJSONValue])
+    case object([String: BlazeJSONValue])
+    case null
+
+    public func encode(to encoder: any Encoder) throws {
+        var container = encoder.singleValueContainer()
+        switch self {
+        case .string(let v): try container.encode(v)
+        case .int(let v): try container.encode(v)
+        case .double(let v): try container.encode(v)
+        case .bool(let v): try container.encode(v)
+        case .array(let v): try container.encode(v)
+        case .object(let v): try container.encode(v)
+        case .null: try container.encodeNil()
+        }
+    }
+}
+
+/// Single part in a `multipart/form-data` request.
+public struct BlazeMultipartPart: Sendable, Equatable {
+    public let name: String
+    public let filename: String?
+    public let mimeType: String?
+    public let data: Data
+
+    public init(name: String, filename: String? = nil, mimeType: String? = nil, data: Data) {
+        self.name = name
+        self.filename = filename
+        self.mimeType = mimeType
+        self.data = data
+    }
+}
+
+/// Per-request content type & encoding selector.
+public enum BlazeContentType: Sendable {
+    case json
+    case formURLEncoded
+    case multipartFormData(boundary: String = "Blaze-\(UUID().uuidString)")
+    case plainText
+    case octetStream
+    case custom(encoder: any BlazeBodyEncoder)
+
+    public var headerValue: String {
+        switch self {
+        case .json:
+            return "application/json; charset=utf-8"
+        case .formURLEncoded:
+            return "application/x-www-form-urlencoded; charset=utf-8"
+        case .multipartFormData(let boundary):
+            return "multipart/form-data; boundary=\(boundary)"
+        case .plainText:
+            return "text/plain; charset=utf-8"
+        case .octetStream:
+            return "application/octet-stream"
+        case .custom(let encoder):
+            return encoder.contentTypeHeader
+        }
+    }
+
+    public func makeEncoder() -> any BlazeBodyEncoder {
+        switch self {
+        case .json:
+            return BlazeJSONBodyEncoder()
+        case .formURLEncoded:
+            return BlazeFormURLEncodedBodyEncoder()
+        case .multipartFormData(let boundary):
+            return BlazeMultipartBodyEncoder(boundary: boundary)
+        case .plainText:
+            return BlazePlainTextBodyEncoder()
+        case .octetStream:
+            return BlazeRawDataBodyEncoder()
+        case .custom(let encoder):
+            return encoder
+        }
+    }
+}
+
+// MARK: - Built-in Body Encoders
+
+public struct BlazeJSONBodyEncoder: BlazeBodyEncoder {
+    public let contentTypeHeader = "application/json; charset=utf-8"
+    private let keyEncodingStrategy: JSONEncoder.KeyEncodingStrategy
+    private let dateEncodingStrategy: JSONEncoder.DateEncodingStrategy
+
+    public init(
+        keyEncodingStrategy: JSONEncoder.KeyEncodingStrategy = .useDefaultKeys,
+        dateEncodingStrategy: JSONEncoder.DateEncodingStrategy = .iso8601
+    ) {
+        self.keyEncodingStrategy = keyEncodingStrategy
+        self.dateEncodingStrategy = dateEncodingStrategy
+    }
+
+    public func encode(_ body: BlazeRequestBody) throws -> Data {
+        let encoder = JSONEncoder()
+        encoder.keyEncodingStrategy = keyEncodingStrategy
+        encoder.dateEncodingStrategy = dateEncodingStrategy
+        encoder.outputFormatting = [.sortedKeys]
+
+        switch body {
+        case .encodable(let encodable):
+            return try encoder.encode(AnyEncodableBox(encodable))
+        case .jsonObject(let object):
+            return try encoder.encode(object)
+        case .formFields(let fields):
+            let dict = Dictionary(fields.map { ($0.name, $0.value) }, uniquingKeysWith: { _, new in new })
+            return try encoder.encode(dict)
+        case .text(let string):
+            guard let data = string.data(using: .utf8) else {
+                throw BlazeError.encodingFailed("Failed to encode UTF-8 text as JSON payload.")
+            }
+            return data
+        case .data(let raw):
+            return raw
+        case .multipartParts:
+            throw BlazeError.encodingFailed("Multipart parts cannot be encoded with JSON encoder.")
+        }
+    }
+}
+
+public struct BlazeFormURLEncodedBodyEncoder: BlazeBodyEncoder {
+    public let contentTypeHeader = "application/x-www-form-urlencoded; charset=utf-8"
+
+    public init() {}
+
+    public func encode(_ body: BlazeRequestBody) throws -> Data {
+        let pairs: [(String, String)]
+        switch body {
+        case .formFields(let fields):
+            pairs = fields.filter {
+                !$0.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
+                !$0.value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            }
+        case .jsonObject(let obj):
+            pairs = obj.compactMap { key, val -> (String, String)? in
+                guard !key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+                switch val {
+                case .string(let s): return s.isEmpty ? nil : (key, s)
+                case .int(let i): return (key, String(i))
+                case .double(let d): return (key, String(d))
+                case .bool(let b): return (key, b ? "true" : "false")
+                default: return nil
+                }
+            }
+        case .encodable(let value):
+            let jsonData = try JSONEncoder().encode(AnyEncodableBox(value))
+            let object = try JSONSerialization.jsonObject(with: jsonData)
+            guard let dict = object as? [String: Any] else {
+                throw BlazeError.encodingFailed("Encodable value did not serialize to a top-level dictionary for form encoding.")
+            }
+            pairs = dict.compactMap { key, raw in
+                let stringVal: String?
+                switch raw {
+                case let s as String: stringVal = s
+                case let b as NSNumber where CFGetTypeID(b) == CFBooleanGetTypeID():
+                    stringVal = b.boolValue ? "true" : "false"
+                case let n as NSNumber: stringVal = n.stringValue
+                case is NSNull: stringVal = nil
+                default: stringVal = String(describing: raw)
+                }
+                guard let resolved = stringVal,
+                      !key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                      !resolved.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                    return nil
+                }
+                return (key, resolved)
+            }
+        case .text(let string):
+            return Data(string.utf8)
+        case .data(let raw):
+            return raw
+        case .multipartParts:
+            throw BlazeError.encodingFailed("Multipart parts cannot be encoded as form-urlencoded.")
+        }
+
+        let sortedPairs = pairs.sorted {
+            $0.0 == $1.0 ? $0.1 < $1.1 : $0.0 < $1.0
+        }
+        let encoded = sortedPairs.map { key, value in
+            "\(Self.formEscape(key))=\(Self.formEscape(value))"
+        }.joined(separator: "&")
+        return Data(encoded.utf8)
+    }
+
+    private static func formEscape(_ string: String) -> String {
+        var allowed = CharacterSet.alphanumerics
+        allowed.insert(charactersIn: "-._*")
+        return (string.addingPercentEncoding(withAllowedCharacters: allowed) ?? string)
+            .replacingOccurrences(of: "%20", with: "+")
+    }
+}
+
+public struct BlazeMultipartBodyEncoder: BlazeBodyEncoder {
+    public let boundary: String
+    public var contentTypeHeader: String { "multipart/form-data; boundary=\(boundary)" }
+
+    public init(boundary: String = "Blaze-\(UUID().uuidString)") {
+        self.boundary = boundary
+    }
+
+    public func encode(_ body: BlazeRequestBody) throws -> Data {
+        let parts: [BlazeMultipartPart]
+        switch body {
+        case .multipartParts(let array):
+            parts = array
+        case .formFields(let fields):
+            parts = fields.map { BlazeMultipartPart(name: $0.name, data: Data($0.value.utf8)) }
+        default:
+            throw BlazeError.encodingFailed("Multipart encoder requires `.multipartParts` or `.formFields`.")
+        }
+
+        var output = Data()
+        let lineBreak = "\r\n"
+        for part in parts {
+            output.append(Data("--\(boundary)\(lineBreak)".utf8))
+            var disposition = "Content-Disposition: form-data; name=\"\(part.name)\""
+            if let filename = part.filename {
+                disposition += "; filename=\"\(filename)\""
+            }
+            output.append(Data("\(disposition)\(lineBreak)".utf8))
+            if let mimeType = part.mimeType {
+                output.append(Data("Content-Type: \(mimeType)\(lineBreak)".utf8))
+            }
+            output.append(Data(lineBreak.utf8))
+            output.append(part.data)
+            output.append(Data(lineBreak.utf8))
+        }
+        output.append(Data("--\(boundary)--\(lineBreak)".utf8))
+        return output
+    }
+}
+
+public struct BlazePlainTextBodyEncoder: BlazeBodyEncoder {
+    public let contentTypeHeader = "text/plain; charset=utf-8"
+
+    public init() {}
+
+    public func encode(_ body: BlazeRequestBody) throws -> Data {
+        switch body {
+        case .text(let string):
+            return Data(string.utf8)
+        case .data(let raw):
+            return raw
+        default:
+            throw BlazeError.encodingFailed("Plain text encoder requires `.text` or `.data`.")
+        }
+    }
+}
+
+public struct BlazeRawDataBodyEncoder: BlazeBodyEncoder {
+    public let contentTypeHeader = "application/octet-stream"
+
+    public init() {}
+
+    public func encode(_ body: BlazeRequestBody) throws -> Data {
+        switch body {
+        case .data(let raw):
+            return raw
+        case .text(let string):
+            return Data(string.utf8)
+        default:
+            throw BlazeError.encodingFailed("Raw data encoder requires `.data` or `.text`.")
+        }
+    }
+}
+
+private struct AnyEncodableBox: Encodable {
+    private let encodeBlock: (Encoder) throws -> Void
+
+    init(_ wrapped: any Encodable) {
+        self.encodeBlock = { encoder in
+            try wrapped.encode(to: encoder)
+        }
+    }
+
+    func encode(to encoder: any Encoder) throws {
+        try encodeBlock(encoder)
+    }
+}
