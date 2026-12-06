@@ -32,10 +32,55 @@ public struct BlazeEmptyResponse: Decodable, Sendable, Equatable {
     public init() {}
 }
 
+/// Handle representing an active or scheduled request returned by `BlazeClient.enqueue(_:)`,
+/// enabling explicit cancellation, progress observation, and awaiting the response.
+public final class BlazeRequestHandle<Response: Sendable>: Sendable {
+    public let requestID: UUID
+    public let cancellationKey: String?
+    private let task: Task<BlazeResponse<Response>, Error>
+    private let onCancel: @Sendable () -> Void
+    public let progress: AsyncStream<BlazeTransferProgress>
+
+    internal init(
+        requestID: UUID,
+        cancellationKey: String?,
+        task: Task<BlazeResponse<Response>, Error>,
+        progress: AsyncStream<BlazeTransferProgress>,
+        onCancel: @escaping @Sendable () -> Void
+    ) {
+        self.requestID = requestID
+        self.cancellationKey = cancellationKey
+        self.task = task
+        self.progress = progress
+        self.onCancel = onCancel
+    }
+
+    /// Awaits the decoded `BlazeResponse`. Throws `BlazeError.cancelled` if cancelled.
+    public var value: BlazeResponse<Response> {
+        get async throws {
+            do {
+                return try await task.value
+            } catch {
+                throw BlazeError.classify(error)
+            }
+        }
+    }
+
+    /// Cancels this request immediately, terminating any underlying `URLSessionTask`.
+    public func cancel() {
+        task.cancel()
+        onCancel()
+    }
+
+    public var isCancelled: Bool {
+        task.isCancelled
+    }
+}
+
 /// Protocol defining a strongly-typed API request in Blaze.
 ///
 /// Conforming types define isolated per-request headers, content-type encoding,
-/// fluent query builders, optional host overrides, and priority.
+/// fluent query builders, optional host overrides, cancellation keys, debounce windows, and priority.
 public protocol BlazeRequest: Sendable {
     associatedtype Response: Decodable & Sendable
 
@@ -50,6 +95,8 @@ public protocol BlazeRequest: Sendable {
     var executionPriority: BlazeExecutionPriority? { get }
     var timeoutInterval: TimeInterval? { get }
     var allowsRetry: Bool { get }
+    var cancellationKey: String? { get }
+    var debounceInterval: Duration? { get }
 }
 
 public extension BlazeRequest {
@@ -62,6 +109,8 @@ public extension BlazeRequest {
     var executionPriority: BlazeExecutionPriority? { nil }
     var timeoutInterval: TimeInterval? { nil }
     var allowsRetry: Bool { true }
+    var cancellationKey: String? { nil }
+    var debounceInterval: Duration? { nil }
 }
 
 /// Concrete convenience implementation of `BlazeRequest` for ad-hoc or builder-style calls.
@@ -77,6 +126,8 @@ public struct AnyBlazeRequest<Response: Decodable & Sendable>: BlazeRequest {
     public let executionPriority: BlazeExecutionPriority?
     public let timeoutInterval: TimeInterval?
     public let allowsRetry: Bool
+    public let cancellationKey: String?
+    public let debounceInterval: Duration?
 
     public init(
         method: BlazeHTTPMethod = .get,
@@ -89,7 +140,9 @@ public struct AnyBlazeRequest<Response: Decodable & Sendable>: BlazeRequest {
         body: BlazeRequestBody? = nil,
         executionPriority: BlazeExecutionPriority? = nil,
         timeoutInterval: TimeInterval? = nil,
-        allowsRetry: Bool = true
+        allowsRetry: Bool = true,
+        cancellationKey: String? = nil,
+        debounceInterval: Duration? = nil
     ) {
         self.method = method
         self.path = path
@@ -102,5 +155,7 @@ public struct AnyBlazeRequest<Response: Decodable & Sendable>: BlazeRequest {
         self.executionPriority = executionPriority
         self.timeoutInterval = timeoutInterval
         self.allowsRetry = allowsRetry
+        self.cancellationKey = cancellationKey
+        self.debounceInterval = debounceInterval
     }
 }

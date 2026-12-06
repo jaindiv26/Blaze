@@ -134,68 +134,73 @@ public struct BlazeQueryBuilder: Sendable, Equatable {
             .map { URLQueryItem(name: $0.name, value: $0.value) }
     }
 
-    /// Produces a sorted, percent-encoded query string (`key=value&...`) or `nil` when empty.
+    /// Produces a sorted, RFC-3986 percent-encoded query string (`key=value&...`) or `nil` when empty.
+    /// Escapes `+` as `%2B` so backends never misinterpret `+` as a space.
     public var sortedQueryString: String? {
         let queryItems = sortedQueryItems
         guard !queryItems.isEmpty else { return nil }
-        var components = URLComponents()
-        components.queryItems = queryItems
-        return components.percentEncodedQuery
+        return Self.percentEncodeQueryItems(queryItems)
     }
 
     /// Applies the built path segments and sorted query parameters onto `baseURL` + `relativePath`.
+    /// Preserves both `baseURL`'s path prefix and any existing query parameters on `baseURL` or `relativePath`.
     public func buildURL(baseURL: URL, relativePath: String) throws -> URL {
-        var components = URLComponents(url: baseURL, resolvingAgainstBaseURL: false)
-        guard components != nil else {
+        guard var baseComponents = URLComponents(url: baseURL, resolvingAgainstBaseURL: false) else {
             throw BlazeError.invalidURL(baseURL.absoluteString)
         }
+        guard let relativeComponents = URLComponents(string: relativePath) else {
+            throw BlazeError.invalidURL(relativePath)
+        }
 
-        let basePath = components?.path ?? ""
-        let trimmedRelative = relativePath.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-        let builderPath = builtPathExtension
-
-        var combinedSegments = basePath
+        let baseSegments = baseComponents.path
             .split(separator: "/")
             .map(String.init)
-        if !trimmedRelative.isEmpty {
-            combinedSegments.append(contentsOf: trimmedRelative.split(separator: "/").map(String.init))
-        }
-        if !builderPath.isEmpty {
-            combinedSegments.append(contentsOf: builderPath.split(separator: "/").map(String.init))
-        }
+        let relativeSegments = relativeComponents.path
+            .split(separator: "/")
+            .map(String.init)
+        let builderSegments = builtPathExtension
+            .split(separator: "/")
+            .map(String.init)
 
+        let combinedSegments = baseSegments + relativeSegments + builderSegments
         if combinedSegments.isEmpty {
-            components?.path = basePath.hasPrefix("/") ? "/" : ""
+            baseComponents.path = baseComponents.path.hasPrefix("/") ? "/" : ""
         } else {
-            components?.path = "/" + combinedSegments.joined(separator: "/")
+            baseComponents.path = "/" + combinedSegments.joined(separator: "/")
         }
 
         var merged = self
-        if let existingURL = URL(string: relativePath, relativeTo: baseURL),
-           let existingComponents = URLComponents(url: existingURL, resolvingAgainstBaseURL: true),
-           let existingItems = existingComponents.queryItems {
-            if let qMarkIndex = trimmedRelative.firstIndex(of: "?") {
-                let pathOnly = String(trimmedRelative[..<qMarkIndex])
-                var cleanSegments = basePath.split(separator: "/").map(String.init)
-                if !pathOnly.isEmpty {
-                    cleanSegments.append(contentsOf: pathOnly.split(separator: "/").map(String.init))
-                }
-                if !builderPath.isEmpty {
-                    cleanSegments.append(contentsOf: builderPath.split(separator: "/").map(String.init))
-                }
-                components?.path = cleanSegments.isEmpty ? "/" : "/" + cleanSegments.joined(separator: "/")
+        if let baseQueryItems = baseComponents.queryItems {
+            for item in baseQueryItems {
+                merged = merged.adding(item.name, item.value)
             }
-            for item in existingItems {
+        }
+        if let relativeQueryItems = relativeComponents.queryItems {
+            for item in relativeQueryItems {
                 merged = merged.adding(item.name, item.value)
             }
         }
 
         let sorted = merged.sortedQueryItems
-        components?.queryItems = sorted.isEmpty ? nil : sorted
+        baseComponents.percentEncodedQuery = sorted.isEmpty ? nil : Self.percentEncodeQueryItems(sorted)
 
-        guard let finalURL = components?.url else {
+        guard let finalURL = baseComponents.url else {
             throw BlazeError.invalidURL("\(baseURL.absoluteString)/\(relativePath)")
         }
         return finalURL
+    }
+
+    private static func percentEncodeQueryItems(_ items: [URLQueryItem]) -> String {
+        items.map { item in
+            let name = escapeComponent(item.name)
+            let value = escapeComponent(item.value ?? "")
+            return "\(name)=\(value)"
+        }.joined(separator: "&")
+    }
+
+    private static func escapeComponent(_ string: String) -> String {
+        var allowed = CharacterSet.urlQueryAllowed
+        allowed.remove(charactersIn: ":#[]@!$&'()*+,;=")
+        return string.addingPercentEncoding(withAllowedCharacters: allowed) ?? string
     }
 }

@@ -132,7 +132,7 @@ struct BlazeRequestBuilderTests {
         #expect(recorded[1].headers["X-Common"] == "shared-token")
     }
 
-    @Test("Query builder appends paths, sorts query items alphabetically, and drops empty key/value pairs")
+    @Test("Query builder appends paths, preserves baseURL path/query on leading slash, sorts items, and escapes '+'")
     func queryBuilderSortingAndEmptyPairDropping() throws {
         let builder = BlazeQueryBuilder()
             .addingPathComponent("v2")
@@ -145,16 +145,23 @@ struct BlazeRequestBuilderTests {
             .adding("", "missing_key")
             .adding("nil_val", String?.none)
             .adding("b_key", 42)
+            .adding("plus_key", "a+b")
 
         let sorted = builder.sortedQueryItems
-        #expect(sorted.map(\.name) == ["a_key", "a_key", "b_key", "z_key"])
-        #expect(sorted.map(\.value) == ["1", "2", "42", "last"])
+        #expect(sorted.map(\.name) == ["a_key", "a_key", "b_key", "plus_key", "z_key"])
+        #expect(sorted.map(\.value) == ["1", "2", "42", "a+b", "last"])
 
-        let built = try builder.buildURL(baseURL: URL(string: "https://api.example.com/root")!, relativePath: "chats")
-        #expect(built.absoluteString == "https://api.example.com/root/chats/v2/users/messages?a_key=1&a_key=2&b_key=42&z_key=last")
+        let built = try builder.buildURL(
+            baseURL: URL(string: "https://api.example.com/root/tenant?region=us")!,
+            relativePath: "/chats"
+        )
+        #expect(
+            built.absoluteString ==
+            "https://api.example.com/root/tenant/chats/v2/users/messages?a_key=1&a_key=2&b_key=42&plus_key=a%2Bb&region=us&z_key=last"
+        )
     }
 
-    @Test("Supports JSON, form-URL-encoded, and custom BlazeBodyEncoder content types per request")
+    @Test("Supports JSON, form-URL-encoded, multipart fileURL, and custom encoders while rejecting GET body")
     func contentTypeEncoders() throws {
         let client = BlazeClient(
             configuration: BlazeConfiguration(baseURL: URL(string: "https://api.blaze.test")!),
@@ -184,6 +191,21 @@ struct BlazeRequestBuilderTests {
         #expect(builtJSON.value(forHTTPHeaderField: "Content-Type") == "application/json; charset=utf-8")
         #expect(String(data: builtJSON.httpBody ?? Data(), encoding: .utf8) == "{\"a\":\"hi\",\"b\":2}")
 
+        // Multipart file URL part
+        let tempFile = FileManager.default.temporaryDirectory.appendingPathComponent("blaze-part-\(UUID().uuidString).txt")
+        try Data("FILE_STREAM_BYTES".utf8).write(to: tempFile)
+        defer { try? FileManager.default.removeItem(at: tempFile) }
+
+        let multipartReq = SamplePostRequest(
+            contentType: .multipartFormData(boundary: "Boundary123"),
+            body: .multipartParts([BlazeMultipartPart(name: "doc", mimeType: "text/plain", fileURL: tempFile)])
+        )
+        let builtMultipart = try client.buildURLRequest(multipartReq)
+        let multipartString = String(data: builtMultipart.httpBody ?? Data(), encoding: .utf8) ?? ""
+        #expect(builtMultipart.value(forHTTPHeaderField: "Content-Type") == "multipart/form-data; boundary=Boundary123")
+        #expect(multipartString.contains("FILE_STREAM_BYTES"))
+        #expect(multipartString.contains("filename=\"\(tempFile.lastPathComponent)\""))
+
         // Custom Encoder (XML)
         let xmlReq = SamplePostRequest(
             contentType: .custom(encoder: CustomXMLBodyEncoder()),
@@ -192,6 +214,12 @@ struct BlazeRequestBuilderTests {
         let builtXML = try client.buildURLRequest(xmlReq)
         #expect(builtXML.value(forHTTPHeaderField: "Content-Type") == "application/xml; charset=utf-8")
         #expect(String(data: builtXML.httpBody ?? Data(), encoding: .utf8) == "<payload>blaze</payload>")
+
+        // Reject GET with non-nil body
+        let invalidGet = AnyBlazeRequest<EchoPayload>(method: .get, path: "/invalid", body: .text("bad"))
+        #expect(throws: BlazeError.self) {
+            _ = try client.buildURLRequest(invalidGet)
+        }
     }
 
     @Test("Executes off the main thread on background priority")

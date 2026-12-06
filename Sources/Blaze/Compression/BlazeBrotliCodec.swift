@@ -17,12 +17,14 @@ public enum BlazeBrotliCodec: Sendable {
         return try process(data, operation: .decompress)
     }
 
-    /// Checks `Content-Encoding` header and decompresses when Brotli (`br`) is indicated.
+    /// Checks `Content-Encoding` header and decompresses when Brotli (`br`) is indicated,
+    /// avoiding double-decompression when `URLSession`/`CFNetwork` has already decoded the wire body.
     public static func decompressIfNeeded(
         _ data: Data,
-        contentEncoding: String?
+        contentEncoding: String?,
+        wasDecodedByTransport: Bool = false
     ) throws -> Data {
-        guard let contentEncoding, !data.isEmpty else {
+        guard !wasDecodedByTransport, let contentEncoding, !data.isEmpty else {
             return data
         }
         let tokens = contentEncoding

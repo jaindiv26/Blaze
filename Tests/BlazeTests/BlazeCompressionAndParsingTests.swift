@@ -22,6 +22,17 @@ struct BlazeCompressionAndParsingTests {
         #expect(decompressed == original)
     }
 
+    @Test("Brotli skips double decompression when CFNetwork already decoded the wire body")
+    func brotliSkipsDoubleDecompression() throws {
+        let plainJSON = Data("{\"id\":42,\"title\":\"AlreadyDecoded\",\"active\":true}".utf8)
+        let out = try BlazeBrotliCodec.decompressIfNeeded(
+            plainJSON,
+            contentEncoding: "br",
+            wasDecodedByTransport: true
+        )
+        #expect(out == plainJSON)
+    }
+
     @Test("BlazeClient transparently decompresses Brotli responses and parses via ZippyJSON")
     func brotliResponseWithZippyJSON() async throws {
         let host = "brotli-\(UUID().uuidString).blaze.test"

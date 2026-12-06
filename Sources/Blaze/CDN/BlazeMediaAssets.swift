@@ -78,6 +78,7 @@ public struct BlazeMP4AssetRequest: Sendable, Equatable {
     public let headers: BlazeHeaders
     public let hostOverride: String?
     public let codec: BlazeVideoCodec
+    public let cachePolicy: BlazeCDNCachePolicy?
     public let priority: BlazeExecutionPriority?
 
     public init(
@@ -86,6 +87,7 @@ public struct BlazeMP4AssetRequest: Sendable, Equatable {
         headers: BlazeHeaders = BlazeHeaders(),
         hostOverride: String? = nil,
         codec: BlazeVideoCodec = .h264Latest,
+        cachePolicy: BlazeCDNCachePolicy? = nil,
         priority: BlazeExecutionPriority? = nil
     ) {
         self.path = path
@@ -93,6 +95,7 @@ public struct BlazeMP4AssetRequest: Sendable, Equatable {
         self.headers = headers
         self.hostOverride = hostOverride
         self.codec = codec
+        self.cachePolicy = cachePolicy
         self.priority = priority
     }
 }
@@ -148,6 +151,7 @@ public struct BlazeMP3AssetRequest: Sendable, Equatable {
     public let query: BlazeQueryBuilder
     public let headers: BlazeHeaders
     public let hostOverride: String?
+    public let cachePolicy: BlazeCDNCachePolicy?
     public let priority: BlazeExecutionPriority?
 
     public init(
@@ -155,12 +159,14 @@ public struct BlazeMP3AssetRequest: Sendable, Equatable {
         query: BlazeQueryBuilder = BlazeQueryBuilder(),
         headers: BlazeHeaders = BlazeHeaders(),
         hostOverride: String? = nil,
+        cachePolicy: BlazeCDNCachePolicy? = nil,
         priority: BlazeExecutionPriority? = nil
     ) {
         self.path = path
         self.query = query
         self.headers = headers
         self.hostOverride = hostOverride
+        self.cachePolicy = cachePolicy
         self.priority = priority
     }
 }
@@ -195,6 +201,7 @@ public struct BlazeDocumentRequest: Sendable, Equatable {
     public let query: BlazeQueryBuilder
     public let headers: BlazeHeaders
     public let hostOverride: String?
+    public let cachePolicy: BlazeCDNCachePolicy?
     public let priority: BlazeExecutionPriority?
 
     public init(
@@ -203,6 +210,7 @@ public struct BlazeDocumentRequest: Sendable, Equatable {
         query: BlazeQueryBuilder = BlazeQueryBuilder(),
         headers: BlazeHeaders = BlazeHeaders(),
         hostOverride: String? = nil,
+        cachePolicy: BlazeCDNCachePolicy? = nil,
         priority: BlazeExecutionPriority? = nil
     ) {
         self.path = path
@@ -210,6 +218,7 @@ public struct BlazeDocumentRequest: Sendable, Equatable {
         self.query = query
         self.headers = headers
         self.hostOverride = hostOverride
+        self.cachePolicy = cachePolicy
         self.priority = priority
     }
 }

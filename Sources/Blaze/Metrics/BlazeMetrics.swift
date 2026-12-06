@@ -1,5 +1,70 @@
 import Foundation
 
+/// Low-level HTTP transport metrics gathered from `URLSessionTaskMetrics`.
+public struct BlazeTransportMetrics: Sendable, Equatable, Codable {
+    public let networkProtocolName: String?
+    public let dnsLookupMs: Double?
+    public let tcpConnectMs: Double?
+    public let tlsHandshakeMs: Double?
+    public let ttfbMs: Double?
+    public let wireBytesReceived: Int64
+    public let decodedBytesReceived: Int64
+    public let redirectCount: Int
+
+    public init(
+        networkProtocolName: String? = nil,
+        dnsLookupMs: Double? = nil,
+        tcpConnectMs: Double? = nil,
+        tlsHandshakeMs: Double? = nil,
+        ttfbMs: Double? = nil,
+        wireBytesReceived: Int64 = 0,
+        decodedBytesReceived: Int64 = 0,
+        redirectCount: Int = 0
+    ) {
+        self.networkProtocolName = networkProtocolName
+        self.dnsLookupMs = dnsLookupMs
+        self.tcpConnectMs = tcpConnectMs
+        self.tlsHandshakeMs = tlsHandshakeMs
+        self.ttfbMs = ttfbMs
+        self.wireBytesReceived = wireBytesReceived
+        self.decodedBytesReceived = decodedBytesReceived
+        self.redirectCount = redirectCount
+    }
+
+    internal static func from(_ sessionMetrics: URLSessionTaskMetrics) -> BlazeTransportMetrics {
+        let lastTx = sessionMetrics.transactionMetrics.last { $0.resourceFetchType == .networkLoad }
+            ?? sessionMetrics.transactionMetrics.last
+
+        let dnsMs = Self.intervalMs(start: lastTx?.domainLookupStartDate, end: lastTx?.domainLookupEndDate)
+        let connectMs = Self.intervalMs(start: lastTx?.connectStartDate, end: lastTx?.connectEndDate)
+        let tlsMs = Self.intervalMs(start: lastTx?.secureConnectionStartDate, end: lastTx?.secureConnectionEndDate)
+        let ttfbMs = Self.intervalMs(start: lastTx?.requestStartDate, end: lastTx?.responseStartDate)
+
+        let totalWireBytes = sessionMetrics.transactionMetrics.reduce(Int64(0)) {
+            $0 + $1.countOfResponseBodyBytesReceived
+        }
+        let totalDecodedBytes = sessionMetrics.transactionMetrics.reduce(Int64(0)) {
+            $0 + $1.countOfResponseBodyBytesAfterDecoding
+        }
+
+        return BlazeTransportMetrics(
+            networkProtocolName: lastTx?.networkProtocolName,
+            dnsLookupMs: dnsMs,
+            tcpConnectMs: connectMs,
+            tlsHandshakeMs: tlsMs,
+            ttfbMs: ttfbMs,
+            wireBytesReceived: totalWireBytes,
+            decodedBytesReceived: totalDecodedBytes,
+            redirectCount: sessionMetrics.redirectCount
+        )
+    }
+
+    private static func intervalMs(start: Date?, end: Date?) -> Double? {
+        guard let start, let end else { return nil }
+        return max(0, end.timeIntervalSince(start) * 1000.0)
+    }
+}
+
 /// Detailed lifecycle timings and outcome metrics for an API request.
 ///
 /// Notice: Request bodies and response bodies are never stored or exposed in metrics.
@@ -29,6 +94,8 @@ public struct BlazeAPIMetric: Sendable, Equatable, Codable, Identifiable {
         initTimeMs + networkTimeMs + parsingTimeMs + (renderingTimeMs ?? 0)
     }
     public let retryCount: Int
+    /// Optional `URLSessionTaskMetrics` breakdown (protocol `h3`/`h2`, DNS, TLS, TTFB, wire bytes).
+    public let transport: BlazeTransportMetrics?
     public let timestamp: Date
 
     public init(
@@ -43,6 +110,7 @@ public struct BlazeAPIMetric: Sendable, Equatable, Codable, Identifiable {
         parsingTimeMs: Double,
         renderingTimeMs: Double? = nil,
         retryCount: Int,
+        transport: BlazeTransportMetrics? = nil,
         timestamp: Date = Date()
     ) {
         self.requestID = requestID
@@ -56,6 +124,7 @@ public struct BlazeAPIMetric: Sendable, Equatable, Codable, Identifiable {
         self.parsingTimeMs = parsingTimeMs
         self.renderingTimeMs = renderingTimeMs
         self.retryCount = retryCount
+        self.transport = transport
         self.timestamp = timestamp
     }
 }

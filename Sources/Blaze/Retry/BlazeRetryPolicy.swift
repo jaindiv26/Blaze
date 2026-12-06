@@ -1,4 +1,5 @@
 import Foundation
+import Network
 
 /// Exponential backoff configuration for retrying backend HTTP status code failures.
 public struct BlazeExponentialBackoffPolicy: Sendable, Equatable {
@@ -14,7 +15,7 @@ public struct BlazeExponentialBackoffPolicy: Sendable, Equatable {
     public var maxDelay: TimeInterval
     /// Deterministic/random jitter fraction (`0.0` = no jitter, `0.2` = ±20% jitter).
     public var jitterFactor: Double
-    /// Whether to honor server `Retry-After` response header when present.
+    /// Whether to honor server `Retry-After` response header (seconds or RFC 9110 HTTP-date).
     public var honorRetryAfterHeader: Bool
 
     public init(
@@ -38,16 +39,18 @@ public struct BlazeExponentialBackoffPolicy: Sendable, Equatable {
     public static let `default` = BlazeExponentialBackoffPolicy()
 
     /// Computes wait duration in seconds before performing `attemptIndex` (0-based for first retry).
+    /// Supports both integer/decimal seconds and RFC 9110 HTTP-date `Retry-After` values.
     public func delay(
         forRetryAttempt attemptIndex: Int,
         retryAfterHeader: String? = nil,
+        referenceDate: Date = Date(),
         randomUnit: Double = Double.random(in: -1.0...1.0)
     ) -> TimeInterval {
         if honorRetryAfterHeader,
            let retryAfterHeader,
-           let parsedSeconds = Double(retryAfterHeader.trimmingCharacters(in: .whitespacesAndNewlines)),
-           parsedSeconds > 0 {
-            return min(parsedSeconds, maxDelay)
+           let parsedDelay = Self.parseRetryAfter(retryAfterHeader, relativeTo: referenceDate),
+           parsedDelay > 0 {
+            return min(parsedDelay, maxDelay)
         }
 
         let exponential = min(baseDelay * pow(multiplier, Double(max(0, attemptIndex))), maxDelay)
@@ -58,13 +61,43 @@ public struct BlazeExponentialBackoffPolicy: Sendable, Equatable {
     public func shouldRetry(statusCode: Int, currentAttempt: Int) -> Bool {
         currentAttempt < maxRetries && retryableStatusCodes.contains(statusCode)
     }
+
+    /// Parses RFC 9110 `Retry-After` (delta-seconds or IMF-fixdate / RFC 1123 / asctime HTTP-date).
+    public static func parseRetryAfter(_ headerValue: String, relativeTo now: Date = Date()) -> TimeInterval? {
+        let trimmed = headerValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        if let seconds = Double(trimmed) {
+            return max(0, seconds)
+        }
+
+        let formats = [
+            "EEE, dd MMM yyyy HH:mm:ss zzz",
+            "EEEE, dd-MMM-yy HH:mm:ss zzz",
+            "EEE MMM d HH:mm:ss yyyy"
+        ]
+        for format in formats {
+            let formatter = DateFormatter()
+            formatter.locale = Locale(identifier: "en_US_POSIX")
+            formatter.timeZone = TimeZone(secondsFromGMT: 0)
+            formatter.dateFormat = format
+            if let date = formatter.date(from: trimmed) {
+                return max(0, date.timeIntervalSince(now))
+            }
+        }
+        return nil
+    }
 }
 
-/// Auto-retry policy for transient network transport errors (`URLError`).
+/// Auto-retry policy for transient network transport errors (`URLError`),
+/// with optional `NWPathMonitor`-backed offline wait before retrying `.notConnectedToInternet`.
 public struct BlazeNetworkRetryPolicy: Sendable, Equatable {
     public var retryableErrorCodes: Set<URLError.Code>
     public var maxRetries: Int
     public var delay: TimeInterval
+    /// When `true`, `.notConnectedToInternet` waits for `NWPathMonitor` to report `.satisfied`
+    /// (up to `connectivityWaitTimeout`) before retrying.
+    public var waitForConnectivityBeforeRetry: Bool
+    public var connectivityWaitTimeout: TimeInterval
 
     public init(
         retryableErrorCodes: Set<URLError.Code> = [
@@ -78,16 +111,65 @@ public struct BlazeNetworkRetryPolicy: Sendable, Equatable {
             .internationalRoamingOff
         ],
         maxRetries: Int = 2,
-        delay: TimeInterval = 0.35
+        delay: TimeInterval = 0.35,
+        waitForConnectivityBeforeRetry: Bool = true,
+        connectivityWaitTimeout: TimeInterval = 10.0
     ) {
         self.retryableErrorCodes = retryableErrorCodes
         self.maxRetries = max(0, maxRetries)
         self.delay = max(0, delay)
+        self.waitForConnectivityBeforeRetry = waitForConnectivityBeforeRetry
+        self.connectivityWaitTimeout = max(0, connectivityWaitTimeout)
     }
 
     public static let `default` = BlazeNetworkRetryPolicy()
 
     public func shouldRetry(error: URLError, currentAttempt: Int) -> Bool {
         currentAttempt < maxRetries && retryableErrorCodes.contains(error.code)
+    }
+}
+
+/// Waits asynchronously for `NWPathMonitor` to report `.satisfied` or times out/cancels cleanly.
+internal enum BlazeConnectivityWaiter {
+    static func waitUntilReachable(timeout: TimeInterval) async throws {
+        guard timeout > 0 else { return }
+
+        let monitor = NWPathMonitor()
+        let queue = DispatchQueue(label: "com.blaze.connectivity.waiter", qos: .utility)
+        let resumed = BlazeLock(false)
+
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                let finishOnce: @Sendable (Result<Void, Error>) -> Void = { result in
+                    let shouldResume = resumed.withLock { alreadyResumed -> Bool in
+                        if alreadyResumed { return false }
+                        alreadyResumed = true
+                        return true
+                    }
+                    guard shouldResume else { return }
+                    monitor.cancel()
+                    continuation.resume(with: result)
+                }
+
+                monitor.pathUpdateHandler = { path in
+                    if path.status == .satisfied {
+                        finishOnce(.success(()))
+                    }
+                }
+                monitor.start(queue: queue)
+
+                queue.asyncAfter(deadline: .now() + timeout) {
+                    finishOnce(.success(()))
+                }
+            }
+        } onCancel: {
+            let shouldCancel = resumed.withLock { alreadyResumed -> Bool in
+                if alreadyResumed { return false }
+                alreadyResumed = true
+                return true
+            }
+            monitor.cancel()
+            _ = shouldCancel
+        }
     }
 }

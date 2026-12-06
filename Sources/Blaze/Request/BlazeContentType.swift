@@ -1,5 +1,20 @@
 import Foundation
 
+/// Transfer progress emitted during request body uploads or downloads.
+public struct BlazeTransferProgress: Sendable, Equatable {
+    public let bytesTransferred: Int64
+    public let totalBytesExpected: Int64
+    public var fractionCompleted: Double {
+        guard totalBytesExpected > 0 else { return 0 }
+        return min(max(Double(bytesTransferred) / Double(totalBytesExpected), 0), 1)
+    }
+
+    public init(bytesTransferred: Int64, totalBytesExpected: Int64) {
+        self.bytesTransferred = bytesTransferred
+        self.totalBytesExpected = totalBytesExpected
+    }
+}
+
 /// Represents the encoded HTTP payload ready to attach to a `URLRequest`.
 public struct BlazeEncodedBody: Sendable, Equatable {
     public let data: Data
@@ -52,18 +67,35 @@ public enum BlazeJSONValue: Sendable, Encodable, Equatable {
     }
 }
 
-/// Single part in a `multipart/form-data` request.
+/// Single part in a `multipart/form-data` request supporting in-memory `Data` or file-URL sources.
 public struct BlazeMultipartPart: Sendable, Equatable {
+    public enum Source: Sendable, Equatable {
+        case data(Data)
+        case fileURL(URL)
+    }
+
     public let name: String
     public let filename: String?
     public let mimeType: String?
-    public let data: Data
+    public let source: Source
+
+    public var data: Data? {
+        if case .data(let d) = source { return d }
+        return nil
+    }
 
     public init(name: String, filename: String? = nil, mimeType: String? = nil, data: Data) {
         self.name = name
         self.filename = filename
         self.mimeType = mimeType
-        self.data = data
+        self.source = .data(data)
+    }
+
+    public init(name: String, filename: String? = nil, mimeType: String? = nil, fileURL: URL) {
+        self.name = name
+        self.filename = filename ?? fileURL.lastPathComponent
+        self.mimeType = mimeType
+        self.source = .fileURL(fileURL)
     }
 }
 
@@ -247,6 +279,18 @@ public struct BlazeMultipartBodyEncoder: BlazeBodyEncoder {
         var output = Data()
         let lineBreak = "\r\n"
         for part in parts {
+            let partBytes: Data
+            switch part.source {
+            case .data(let raw):
+                partBytes = raw
+            case .fileURL(let url):
+                do {
+                    partBytes = try Data(contentsOf: url, options: [.mappedIfSafe])
+                } catch {
+                    throw BlazeError.encodingFailed("Failed to read multipart file '\(url.lastPathComponent)': \(error.localizedDescription)")
+                }
+            }
+
             output.append(Data("--\(boundary)\(lineBreak)".utf8))
             var disposition = "Content-Disposition: form-data; name=\"\(part.name)\""
             if let filename = part.filename {
@@ -257,7 +301,7 @@ public struct BlazeMultipartBodyEncoder: BlazeBodyEncoder {
                 output.append(Data("Content-Type: \(mimeType)\(lineBreak)".utf8))
             }
             output.append(Data(lineBreak.utf8))
-            output.append(part.data)
+            output.append(partBytes)
             output.append(Data(lineBreak.utf8))
         }
         output.append(Data("--\(boundary)--\(lineBreak)".utf8))

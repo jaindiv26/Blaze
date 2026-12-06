@@ -1,5 +1,15 @@
 import Foundation
 
+/// Cache revalidation policy for CDN binary downloads (`MP4`, `MP3`, `PDF`/Documents).
+public enum BlazeCDNCachePolicy: Sendable, Equatable {
+    /// Return cached file if present and younger than `maxAge` (or indefinitely when `maxAge == nil`).
+    case returnCacheDataElseLoad(maxAge: TimeInterval? = nil)
+    /// Bypass local cache and fetch fresh bytes from CDN, updating disk cache.
+    case reloadIgnoringCache
+    /// Send `If-None-Match` with stored `ETag` when available and reuse cached file on `304 Not Modified`.
+    case revalidateETag
+}
+
 /// Preferred image format selected by Blaze CDN Image Layer based on OS capabilities.
 public enum BlazeImageFormat: String, Sendable, Equatable, CaseIterable {
     case avif
@@ -83,6 +93,8 @@ public struct BlazeCDNConfiguration: Sendable {
     /// Headers dedicated exclusively to CDN asset traffic (never shared with API `BlazeClient`).
     public var headers: BlazeHeaders
     public var bucketPolicy: BlazeImageBucketPolicy
+    public var defaultCachePolicy: BlazeCDNCachePolicy
+    public var diskCacheNamespace: String
     public var enableHTTP3: Bool
     public var enableGlobalUserAgent: Bool
     public var userAgentConfiguration: BlazeUserAgentConfiguration
@@ -105,6 +117,8 @@ public struct BlazeCDNConfiguration: Sendable {
         baseURL: URL,
         headers: BlazeHeaders = BlazeHeaders(),
         bucketPolicy: BlazeImageBucketPolicy = .default,
+        defaultCachePolicy: BlazeCDNCachePolicy = .returnCacheDataElseLoad(maxAge: nil),
+        diskCacheNamespace: String = "default",
         enableHTTP3: Bool = true,
         enableGlobalUserAgent: Bool = true,
         userAgentConfiguration: BlazeUserAgentConfiguration = .default,
@@ -121,6 +135,8 @@ public struct BlazeCDNConfiguration: Sendable {
         self.baseURL = baseURL
         self.headers = headers
         self.bucketPolicy = bucketPolicy
+        self.defaultCachePolicy = defaultCachePolicy
+        self.diskCacheNamespace = diskCacheNamespace
         self.enableHTTP3 = enableHTTP3
         self.enableGlobalUserAgent = enableGlobalUserAgent
         self.userAgentConfiguration = userAgentConfiguration

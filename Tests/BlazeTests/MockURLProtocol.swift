@@ -1,6 +1,8 @@
 import Foundation
+@testable import Blaze
 
 /// Host-isolated mock `URLProtocol` allowing parallel Swift Testing suites to simulate HTTP/network responses
+/// (synchronously or with simulated network delay & `stopLoading` cancellation)
 /// and inspect captured requests (URL, method, headers, body, `assumesHTTP3Capable`).
 final class MockURLProtocol: URLProtocol, @unchecked Sendable {
     struct RecordedRequest: Sendable {
@@ -13,14 +15,25 @@ final class MockURLProtocol: URLProtocol, @unchecked Sendable {
 
     typealias Handler = @Sendable (URLRequest) throws -> (HTTPURLResponse, Data)
 
+    private struct Registration: Sendable {
+        let delay: TimeInterval
+        let handler: Handler
+    }
+
     private static let lock = NSLock()
-    nonisolated(unsafe) private static var handlersByHost: [String: Handler] = [:]
+    nonisolated(unsafe) private static var handlersByHost: [String: Registration] = [:]
     nonisolated(unsafe) private static var recordedByHost: [String: [RecordedRequest]] = [:]
 
-    static func register(host: String, handler: @escaping Handler) {
+    private let cancelledLock = BlazeLock(false)
+
+    static func register(
+        host: String,
+        delay: TimeInterval = 0,
+        handler: @escaping Handler
+    ) {
         lock.lock()
         defer { lock.unlock() }
-        handlersByHost[host.lowercased()] = handler
+        handlersByHost[host.lowercased()] = Registration(delay: delay, handler: handler)
         recordedByHost[host.lowercased()] = []
     }
 
@@ -59,27 +72,44 @@ final class MockURLProtocol: URLProtocol, @unchecked Sendable {
                 assumesHTTP3Capable: request.assumesHTTP3Capable
             )
         )
-        let handler = Self.handlersByHost[host]
+        let registration = Self.handlersByHost[host]
         Self.lock.unlock()
 
-        guard let handler else {
+        guard let registration else {
             client?.urlProtocol(self, didFailWithError: URLError(.cannotFindHost))
             return
         }
 
-        do {
-            let (response, data) = try handler(request)
-            client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
-            if !data.isEmpty {
-                client?.urlProtocol(self, didLoad: data)
+        let deliver: @Sendable () -> Void = { [weak self] in
+            guard let self else { return }
+            guard !self.cancelledLock.value else { return }
+            do {
+                let (response, data) = try registration.handler(self.request)
+                guard !self.cancelledLock.value else { return }
+                self.client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+                if !data.isEmpty {
+                    self.client?.urlProtocol(self, didLoad: data)
+                }
+                self.client?.urlProtocolDidFinishLoading(self)
+            } catch {
+                guard !self.cancelledLock.value else { return }
+                self.client?.urlProtocol(self, didFailWithError: error)
             }
-            client?.urlProtocolDidFinishLoading(self)
-        } catch {
-            client?.urlProtocol(self, didFailWithError: error)
+        }
+
+        if registration.delay > 0 {
+            DispatchQueue.global(qos: .utility).asyncAfter(
+                deadline: .now() + registration.delay,
+                execute: deliver
+            )
+        } else {
+            deliver()
         }
     }
 
-    override func stopLoading() {}
+    override func stopLoading() {
+        cancelledLock.setValue(true)
+    }
 
     private static func extractBody(from request: URLRequest) -> Data? {
         if let body = request.httpBody {

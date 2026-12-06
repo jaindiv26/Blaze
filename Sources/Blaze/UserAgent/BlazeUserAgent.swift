@@ -40,6 +40,9 @@ public final class BlazeUserAgentProvider: @unchecked Sendable {
     private let currentNetworkType = BlazeLock<String>("4G")
     private let monitor: NWPathMonitor
     private let monitorQueue = DispatchQueue(label: "com.blaze.useragent.nwpath", qos: .background)
+    #if canImport(CoreTelephony) && !targetEnvironment(macCatalyst)
+    private static let telephonyLock = BlazeLock<CTTelephonyNetworkInfo?>(nil)
+    #endif
 
     public init(configuration: BlazeUserAgentConfiguration = .default, startMonitoring: Bool = true) {
         self.configuration = BlazeLock(configuration)
@@ -171,8 +174,12 @@ public final class BlazeUserAgentProvider: @unchecked Sendable {
 
     private static func resolveCellularGeneration() -> String {
         #if canImport(CoreTelephony) && !targetEnvironment(macCatalyst)
-        let info = CTTelephonyNetworkInfo()
-        let technologies = info.serviceCurrentRadioAccessTechnology?.values
+        let technologies: Dictionary<String, String>.Values? = telephonyLock.withLock { cached in
+            if cached == nil {
+                cached = CTTelephonyNetworkInfo()
+            }
+            return cached?.serviceCurrentRadioAccessTechnology?.values
+        }
         if let tech = technologies?.first {
             if #available(iOS 14.1, *) {
                 if tech == CTRadioAccessTechnologyNRNSA || tech == CTRadioAccessTechnologyNR {

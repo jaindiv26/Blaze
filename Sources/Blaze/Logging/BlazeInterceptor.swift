@@ -1,8 +1,47 @@
 import Foundation
 import os
 
-/// Sanitized request metadata exposed to interceptors — strictly excludes request & response bodies.
+/// Context supplied to `BlazeRequestAdapter` right before dispatching a `URLRequest`.
+public struct BlazeAdapterContext: Sendable, Equatable {
+    public let requestID: UUID
+    public let method: BlazeHTTPMethod
+    public let attempt: Int
+
+    public init(requestID: UUID, method: BlazeHTTPMethod, attempt: Int) {
+        self.requestID = requestID
+        self.method = method
+        self.attempt = attempt
+    }
+}
+
+/// Asynchronous request adapter middleware (e.g., injects fresh auth tokens or request signatures).
+public protocol BlazeRequestAdapter: Sendable {
+    func adapt(_ urlRequest: URLRequest, context: BlazeAdapterContext) async throws -> URLRequest
+}
+
+/// Single-flight authentication/credential refresh handler invoked when the server rejects a request
+/// (typically `401 Unauthorized`). `BlazeClient` ensures concurrent failures coalesce into ONE refresh call.
+public protocol BlazeAuthRefreshHandler: Sendable {
+    /// Returns `true` if `statusCode` / `headers` should trigger a credential refresh + replay.
+    func shouldAttemptRefresh(statusCode: Int, headers: BlazeHeaders, attempt: Int) -> Bool
+    /// Performs the credential refresh once across concurrent callers.
+    func refreshCredentials() async throws
+}
+
+public extension BlazeAuthRefreshHandler {
+    func shouldAttemptRefresh(statusCode: Int, headers: BlazeHeaders, attempt: Int) -> Bool {
+        statusCode == 401 && attempt == 0
+    }
+}
+
+/// Sanitized request metadata exposed to interceptors — strictly excludes request & response bodies
+/// and redacts sensitive query parameter values.
 public struct BlazeInterceptorRequestContext: Sendable, Equatable {
+    public static let defaultRedactedQueryKeys: Set<String> = [
+        "token", "access_token", "refresh_token", "id_token",
+        "api_key", "apikey", "key", "secret", "password", "auth", "signature", "sig"
+    ]
+
     public let requestID: UUID
     public let method: BlazeHTTPMethod
     public let urlWithoutSensitiveQuery: String
@@ -14,22 +53,33 @@ public struct BlazeInterceptorRequestContext: Sendable, Equatable {
         method: BlazeHTTPMethod,
         url: URL,
         headers: BlazeHeaders,
-        attempt: Int
+        attempt: Int,
+        redactedQueryKeys: Set<String> = BlazeInterceptorRequestContext.defaultRedactedQueryKeys
     ) {
         self.requestID = requestID
         self.method = method
-        self.urlWithoutSensitiveQuery = Self.sanitizeURL(url)
+        self.urlWithoutSensitiveQuery = Self.sanitizeURL(url, redactedQueryKeys: redactedQueryKeys)
         self.headerNames = headers.sortedPairs.map(\.name)
         self.attempt = attempt
     }
 
-    private static func sanitizeURL(_ url: URL) -> String {
+    private static func sanitizeURL(_ url: URL, redactedQueryKeys: Set<String>) -> String {
         guard var components = URLComponents(url: url, resolvingAgainstBaseURL: false) else {
             return url.path
         }
         components.user = nil
         components.password = nil
         components.fragment = nil
+
+        let lowercasedRedactions = Set(redactedQueryKeys.map { $0.lowercased() })
+        if let queryItems = components.queryItems, !queryItems.isEmpty, !lowercasedRedactions.isEmpty {
+            components.queryItems = queryItems.map { item in
+                if lowercasedRedactions.contains(item.name.lowercased()) {
+                    return URLQueryItem(name: item.name, value: "REDACTED")
+                }
+                return item
+            }
+        }
         return components.string ?? "\(components.host ?? "")\(components.path)"
     }
 }
@@ -86,6 +136,9 @@ public struct BlazeNetworkLogEntry: Sendable, Equatable {
             ]
             if let renderMs = metric.renderingTimeMs {
                 timingParts.append(String(format: "render=%.2fms", renderMs))
+            }
+            if let proto = metric.transport?.networkProtocolName {
+                timingParts.append("proto=\(proto)")
             }
             timingParts.append("retries=\(metric.retryCount)")
             parts.append("metrics=(\(timingParts.joined(separator: ", ")))")

@@ -66,7 +66,7 @@ struct BlazeRetryAndInterceptorTests {
         #expect(logOutput.entries.first?.status == .success)
     }
 
-    @Test("Exponential backoff calculates increasing delays and honors Retry-After")
+    @Test("Exponential backoff calculates increasing delays and honors numeric & HTTP-date Retry-After")
     func exponentialBackoffDelayMath() {
         let policy = BlazeExponentialBackoffPolicy(
             maxRetries: 4,
@@ -82,6 +82,20 @@ struct BlazeRetryAndInterceptorTests {
         #expect(policy.delay(forRetryAttempt: 3) == 8.0)
         #expect(policy.delay(forRetryAttempt: 4) == 10.0)
         #expect(policy.delay(forRetryAttempt: 0, retryAfterHeader: "3") == 3.0)
+
+        let reference = Date(timeIntervalSince1970: 1_761_031_674) // Wed, 21 Oct 2025 07:27:54 GMT
+        let parsedHTTPDate = BlazeExponentialBackoffPolicy.parseRetryAfter(
+            "Wed, 21 Oct 2025 07:28:00 GMT",
+            relativeTo: reference
+        )
+        #expect(parsedHTTPDate == 6.0)
+        #expect(
+            policy.delay(
+                forRetryAttempt: 0,
+                retryAfterHeader: "Wed, 21 Oct 2025 07:28:00 GMT",
+                referenceDate: reference
+            ) == 6.0
+        )
     }
 
     @Test("Auto-retries transient network URLError failures when enabled, and stops when toggled off")
@@ -136,13 +150,14 @@ struct BlazeRetryAndInterceptorTests {
         #expect(attempts.value == 1)
     }
 
-    @Test("Interceptor logs success/failure + error type + metrics and NEVER logs request or response body")
-    func interceptorExcludesBodies() async throws {
+    @Test("Interceptor logs success/failure + error type + metrics, redacts sensitive query params, and NEVER logs bodies")
+    func interceptorExcludesBodiesAndRedactsQuery() async throws {
         let host = "log-\(UUID().uuidString).blaze.test"
         defer { MockURLProtocol.unregister(host: host) }
 
         let secretRequestToken = "SUPER_SECRET_REQ_BODY_9911"
         let secretResponseToken = "SUPER_SECRET_RES_BODY_8822"
+        let secretQueryToken = "SECRET_JWT_QUERY_7733"
 
         MockURLProtocol.register(host: host) { req in
             if req.url?.path == "/fail" {
@@ -170,6 +185,7 @@ struct BlazeRetryAndInterceptorTests {
             AnyBlazeRequest<RetryPayload>(
                 method: .post,
                 path: "/ok",
+                query: BlazeQueryBuilder().adding("token", secretQueryToken).adding("page", 2),
                 body: .text(secretRequestToken)
             )
         )
@@ -190,6 +206,10 @@ struct BlazeRetryAndInterceptorTests {
         #expect(entries[0].status == .success)
         #expect(entries[0].errorType == nil)
         #expect(entries[0].metric != nil)
+        #expect(entries[0].endpoint.contains("token=REDACTED"))
+        #expect(entries[0].endpoint.contains("page=2"))
+        #expect(!entries[0].endpoint.contains(secretQueryToken))
+        #expect(!entries[0].formattedMessage.contains(secretQueryToken))
         #expect(!entries[0].formattedMessage.contains(secretRequestToken))
         #expect(!entries[0].formattedMessage.contains(secretResponseToken))
 

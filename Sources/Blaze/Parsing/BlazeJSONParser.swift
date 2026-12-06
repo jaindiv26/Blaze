@@ -1,6 +1,22 @@
 import Foundation
 @preconcurrency import ZippyJSON
 
+/// Thread-safe `Sendable` wrapper for `DateFormatter` configuration used during JSON decoding.
+public final class BlazeDateFormatterBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private let template: DateFormatter
+
+    public init(_ formatter: DateFormatter) {
+        self.template = (formatter.copy() as? DateFormatter) ?? formatter
+    }
+
+    public func makeFormatter() -> DateFormatter {
+        lock.lock()
+        defer { lock.unlock() }
+        return (template.copy() as? DateFormatter) ?? template
+    }
+}
+
 /// Sendable key decoding strategy bridged cleanly to both `ZippyJSONDecoder` and `Foundation.JSONDecoder`.
 public enum BlazeKeyDecodingStrategy: Sendable {
     case useDefaultKeys
@@ -14,7 +30,7 @@ public enum BlazeDateDecodingStrategy: Sendable {
     case secondsSince1970
     case millisecondsSince1970
     case iso8601
-    case formatted(DateFormatter)
+    case formatted(BlazeDateFormatterBox)
     case custom(@Sendable (any Decoder) throws -> Date)
 }
 
@@ -95,8 +111,8 @@ public struct BlazeJSONParser: Sendable {
             return .millisecondsSince1970
         case .iso8601:
             return .iso8601
-        case .formatted(let formatter):
-            return .formatted(formatter)
+        case .formatted(let box):
+            return .formatted(box.makeFormatter())
         case .custom(let block):
             return .custom(block)
         }
@@ -127,8 +143,8 @@ public struct BlazeJSONParser: Sendable {
             return .millisecondsSince1970
         case .iso8601:
             return .iso8601
-        case .formatted(let formatter):
-            return .formatted(formatter)
+        case .formatted(let box):
+            return .formatted(box.makeFormatter())
         case .custom(let block):
             return .custom(block)
         }

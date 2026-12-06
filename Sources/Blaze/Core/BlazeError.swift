@@ -14,7 +14,7 @@ public enum BlazeErrorType: String, Sendable, Equatable, Codable {
 }
 
 /// Comprehensive typed error emitted by Blaze API and CDN operations.
-public enum BlazeError: Error, Sendable {
+public enum BlazeError: Error, Sendable, Equatable {
     /// Server responded with a non-2xx HTTP status code. Response body is intentionally excluded from descriptions/logs.
     case backendFailure(statusCode: Int, headers: BlazeHeaders)
     /// Underlying transport / OS network error.

@@ -35,7 +35,8 @@ struct BlazeCDNAndPrefetchTests {
             configuration: BlazeCDNConfiguration(
                 baseURL: URL(string: "https://\(cdnHost)")!,
                 headers: ["X-CDN-Key": "cdn-secret"],
-                bucketPolicy: BlazeImageBucketPolicy(buckets: [120, 240, 480, 720, 1080])
+                bucketPolicy: BlazeImageBucketPolicy(buckets: [120, 240, 480, 720, 1080]),
+                diskCacheNamespace: UUID().uuidString
             ),
             startNetworkMonitor: false
         )
@@ -122,6 +123,7 @@ struct BlazeCDNAndPrefetchTests {
             configuration: BlazeCDNConfiguration(
                 baseURL: URL(string: "https://\(cdnHost)")!,
                 headers: ["X-CDN-Token": "cdn-only-token"],
+                diskCacheNamespace: "iso-\(UUID().uuidString)",
                 protocolClasses: [MockURLProtocol.self]
             ),
             startNetworkMonitor: false
@@ -172,7 +174,73 @@ struct BlazeCDNAndPrefetchTests {
         #expect(cdnRecorded.allSatisfy { $0.headers["X-CDN-Token"] == "cdn-only-token" && $0.headers["X-API-Auth"] == nil })
     }
 
-    @Test("Global MediaPrefetchManager runs on app launch and through app actions")
+    @Test("CDN binary caching supports ETag 304 revalidation, TTL maxAge expiration, and reloadIgnoringCache")
+    func cdnETagAndTTLPolicies() async throws {
+        let cdnHost = "cdn-etag-\(UUID().uuidString).blaze.test"
+        defer { MockURLProtocol.unregister(host: cdnHost) }
+
+        let pdfV1 = Data("%PDF-1.7-VERSION-1".utf8)
+        let pdfV2 = Data("%PDF-1.7-VERSION-2".utf8)
+
+        MockURLProtocol.register(host: cdnHost) { req in
+            if req.value(forHTTPHeaderField: "If-None-Match") == "\"etag-v1\"" {
+                let res = HTTPURLResponse(
+                    url: req.url!,
+                    statusCode: 304,
+                    httpVersion: nil,
+                    headerFields: ["ETag": "\"etag-v1\""]
+                )!
+                return (res, Data())
+            }
+            let version = req.url?.path.contains("v2") == true ? pdfV2 : pdfV1
+            let res = HTTPURLResponse(
+                url: req.url!,
+                statusCode: 200,
+                httpVersion: nil,
+                headerFields: [
+                    "Content-Type": "application/pdf",
+                    "ETag": "\"etag-v1\""
+                ]
+            )!
+            return (res, version)
+        }
+
+        let cdnClient = BlazeCDNClient(
+            configuration: BlazeCDNConfiguration(
+                baseURL: URL(string: "https://\(cdnHost)")!,
+                diskCacheNamespace: "etag-\(UUID().uuidString)",
+                protocolClasses: [MockURLProtocol.self]
+            ),
+            startNetworkMonitor: false
+        )
+        defer { cdnClient.clearCaches() }
+
+        // Initial miss stores ETag
+        let first = try await cdnClient.loadDocument(
+            BlazeDocumentRequest(path: "/docs/manual.pdf", documentType: .pdf, cachePolicy: .revalidateETag)
+        )
+        #expect(first.data == pdfV1)
+        #expect(first.isCacheHit == false)
+
+        // Second request sends If-None-Match -> server returns 304 -> local bytes reused
+        let revalidated = try await cdnClient.loadDocument(
+            BlazeDocumentRequest(path: "/docs/manual.pdf", documentType: .pdf, cachePolicy: .revalidateETag)
+        )
+        #expect(revalidated.data == pdfV1)
+        #expect(revalidated.isCacheHit == true)
+
+        // reloadIgnoringCache forces fresh network hit
+        let reloaded = try await cdnClient.loadDocument(
+            BlazeDocumentRequest(path: "/docs/manual.pdf", documentType: .pdf, cachePolicy: .reloadIgnoringCache)
+        )
+        #expect(reloaded.isCacheHit == false)
+
+        let recorded = MockURLProtocol.recordedRequests(for: cdnHost)
+        #expect(recorded.count == 3)
+        #expect(recorded[1].headers["If-None-Match"] == "\"etag-v1\"")
+    }
+
+    @Test("Global MediaPrefetchManager runs on app launch and through app actions, and does not lock out pre-configure calls")
     func globalMediaPrefetchManagerLaunchAndActions() async throws {
         let cdnHost = "cdn-prefetch-\(UUID().uuidString).blaze.test"
         defer { MockURLProtocol.unregister(host: cdnHost) }
@@ -192,17 +260,24 @@ struct BlazeCDNAndPrefetchTests {
         let cdnClient = BlazeCDNClient(
             configuration: BlazeCDNConfiguration(
                 baseURL: URL(string: "https://\(cdnHost)")!,
+                diskCacheNamespace: "prefetch-\(UUID().uuidString)",
                 protocolClasses: [MockURLProtocol.self]
             ),
             startNetworkMonitor: false
         )
         defer { cdnClient.clearCaches() }
 
-        let manager = BlazeMediaPrefetchManager(client: cdnClient)
+        let manager = BlazeMediaPrefetchManager()
         await manager.registerAppLaunchAssets([
             .image(BlazeCDNImageRequest(path: "/launch/hero.png", targetPixelSize: CGSize(width: 300, height: 300))),
             .document(BlazeDocumentRequest(path: "/launch/terms.pdf", documentType: .pdf))
         ])
+
+        // Calling runAppLaunchPrefetch before configure(with:) must NOT set didRunLaunchPrefetch = true
+        let unconfiguredReport = await manager.runAppLaunchPrefetch()
+        #expect(unconfiguredReport.succeeded == 0)
+
+        await manager.configure(with: cdnClient)
 
         let openChatAction = BlazePrefetchAction("open_chat_thread")
         await manager.registerAction(openChatAction, assets: [
