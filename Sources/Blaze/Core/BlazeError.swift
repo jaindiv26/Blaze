@@ -110,11 +110,6 @@ public enum BlazeError: Error, Sendable, Equatable {
         if error is EncodingError {
             return .encodingFailed(error.localizedDescription)
         }
-        let nsError = error as NSError
-        if nsError.domain == NSURLErrorDomain {
-            let code = URLError.Code(rawValue: nsError.code)
-            return code == .cancelled ? .cancelled : .networkFailure(URLError(code, userInfo: nsError.userInfo))
-        }
         return .underlying(error.localizedDescription)
     }
 }

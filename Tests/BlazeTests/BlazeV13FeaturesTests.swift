@@ -73,6 +73,7 @@ struct BlazeV13FeaturesTests {
                 enableMetricsTracking: false,
                 enableInterceptorLogging: false,
                 defaultCachePolicy: .returnCacheDataElseLoad(maxAge: nil),
+                responseCacheMemoryLimitBytes: 16 * 1024 * 1024,
                 enablePersistentResponseCache: true,
                 responseCacheDiskLimitBytes: 1024 * 1024,
                 responseCacheNamespace: namespace,

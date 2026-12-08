@@ -47,9 +47,7 @@ internal struct BlazeSSEParser: Sendable {
         if !buffer.isEmpty {
             let tail = buffer
             buffer.removeAll()
-            if let event = processLine(tail) {
-                events.append(event)
-            }
+            _ = processLine(tail)
         }
         if let finalEvent = flushEvent() {
             events.append(finalEvent)
@@ -124,8 +122,39 @@ public enum BlazeWebSocketMessage: Sendable, Equatable {
     case data(Data)
 }
 
-/// Configuration for `BlazeWebSocketClient`.
-public struct BlazeWebSocketConfiguration: Sendable {
+/// Segregated configuration protocol for `BlazeWebSocketClient` with optional capabilities OFF by default.
+public protocol BlazeWebSocketConfiguring: BlazeAuthConfiguring, BlazeUserAgentConfiguring {
+    var url: URL { get }
+    var headers: BlazeHeaders { get }
+    var subprotocols: [String] { get }
+    var pingInterval: TimeInterval? { get }
+    var autoReconnect: Bool { get }
+    var maxReconnectAttempts: Int { get }
+    var reconnectBaseDelay: TimeInterval { get }
+    var waitForConnectivityBeforeReconnect: Bool { get }
+    var connectivityWaitTimeout: TimeInterval { get }
+    var maximumMessageSize: Int { get }
+    var executionPriority: BlazeExecutionPriority { get }
+    var protocolClasses: [AnyClass]? { get }
+}
+
+public extension BlazeWebSocketConfiguring {
+    var headers: BlazeHeaders { BlazeHeaders() }
+    var subprotocols: [String] { [] }
+    var pingInterval: TimeInterval? { nil }
+    var autoReconnect: Bool { false }
+    var maxReconnectAttempts: Int { 0 }
+    var reconnectBaseDelay: TimeInterval { 1.0 }
+    var waitForConnectivityBeforeReconnect: Bool { false }
+    var connectivityWaitTimeout: TimeInterval { 15.0 }
+    var maximumMessageSize: Int { 16 * 1024 * 1024 }
+    var executionPriority: BlazeExecutionPriority { .userInitiated }
+    var protocolClasses: [AnyClass]? { nil }
+}
+
+/// Concrete configuration for `BlazeWebSocketClient` conforming to `BlazeWebSocketConfiguring`.
+/// Optional heartbeat pings, auto-reconnect, connectivity wait, and global User-Agent default to OFF.
+public struct BlazeWebSocketConfiguration: BlazeWebSocketConfiguring, Sendable {
     public var url: URL
     public var headers: BlazeHeaders
     public var subprotocols: [String]
@@ -138,24 +167,28 @@ public struct BlazeWebSocketConfiguration: Sendable {
     public var maximumMessageSize: Int
     public var executionPriority: BlazeExecutionPriority
     public var enableGlobalUserAgent: Bool
-    public var userAgentConfiguration: BlazeUserAgentConfiguration
+    public var userAgentConfigurationSetting: BlazeUserAgentConfiguration
     public var requestAdapters: [any BlazeRequestAdapter]
     public var authRefreshHandler: (any BlazeAuthRefreshHandler)?
     public var protocolClasses: [AnyClass]?
+
+    public var userAgentConfiguration: BlazeUserAgentConfiguration? {
+        enableGlobalUserAgent ? userAgentConfigurationSetting : nil
+    }
 
     public init(
         url: URL,
         headers: BlazeHeaders = BlazeHeaders(),
         subprotocols: [String] = [],
-        pingInterval: TimeInterval? = 20.0,
-        autoReconnect: Bool = true,
-        maxReconnectAttempts: Int = 5,
+        pingInterval: TimeInterval? = nil,
+        autoReconnect: Bool = false,
+        maxReconnectAttempts: Int = 0,
         reconnectBaseDelay: TimeInterval = 1.0,
-        waitForConnectivityBeforeReconnect: Bool = true,
+        waitForConnectivityBeforeReconnect: Bool = false,
         connectivityWaitTimeout: TimeInterval = 15.0,
         maximumMessageSize: Int = 16 * 1024 * 1024,
         executionPriority: BlazeExecutionPriority = .userInitiated,
-        enableGlobalUserAgent: Bool = true,
+        enableGlobalUserAgent: Bool = false,
         userAgentConfiguration: BlazeUserAgentConfiguration = .default,
         requestAdapters: [any BlazeRequestAdapter] = [],
         authRefreshHandler: (any BlazeAuthRefreshHandler)? = nil,
@@ -173,36 +206,44 @@ public struct BlazeWebSocketConfiguration: Sendable {
         self.maximumMessageSize = max(1024, maximumMessageSize)
         self.executionPriority = executionPriority
         self.enableGlobalUserAgent = enableGlobalUserAgent
-        self.userAgentConfiguration = userAgentConfiguration
+        self.userAgentConfigurationSetting = userAgentConfiguration
         self.requestAdapters = requestAdapters
         self.authRefreshHandler = authRefreshHandler
         self.protocolClasses = protocolClasses
     }
 }
 
-/// Structured-concurrency WebSocket client built on `URLSessionWebSocketTask` with heartbeat pings,
+/// Structured-concurrency WebSocket client built on `URLSessionWebSocketTask` with optional heartbeat pings,
 /// per-reconnect `BlazeRequestAdapter` middleware, optional auth refresh, and connectivity-aware reconnect backoff.
 public actor BlazeWebSocketClient {
-    public let configuration: BlazeWebSocketConfiguration
-    private let userAgentProvider: BlazeUserAgentProvider
+    public let configuration: any BlazeWebSocketConfiguring
+    private let userAgentProvider: BlazeUserAgentProvider?
     private let session: URLSession
     private let authCoordinator = BlazeAuthRefreshCoordinator()
     private var webSocketTask: URLSessionWebSocketTask?
+    private var connectTask: Task<Void, Never>?
     private var receiveLoopTask: Task<Void, Never>?
     private var pingLoopTask: Task<Void, Never>?
     private var isManuallyDisconnected = false
     private var subscribers: [UUID: AsyncThrowingStream<BlazeWebSocketMessage, Error>.Continuation] = [:]
 
     public init(
-        configuration: BlazeWebSocketConfiguration,
+        configuration: any BlazeWebSocketConfiguring,
         userAgentProvider: BlazeUserAgentProvider? = nil,
         startNetworkMonitor: Bool = false
     ) {
         self.configuration = configuration
-        self.userAgentProvider = userAgentProvider ?? BlazeUserAgentProvider(
-            configuration: configuration.userAgentConfiguration,
-            startMonitoring: startNetworkMonitor
-        )
+        if let userAgentProvider {
+            self.userAgentProvider = userAgentProvider
+        } else if let uaConfig = configuration.userAgentConfiguration {
+            self.userAgentProvider = BlazeUserAgentProvider(
+                configuration: uaConfig,
+                startMonitoring: startNetworkMonitor
+            )
+        } else {
+            self.userAgentProvider = nil
+        }
+
         let sessionConfig = URLSessionConfiguration.ephemeral
         sessionConfig.httpAdditionalHeaders = nil
         if let protocolClasses = configuration.protocolClasses {
@@ -216,17 +257,30 @@ public actor BlazeWebSocketClient {
     }
 
     deinit {
+        connectTask?.cancel()
         receiveLoopTask?.cancel()
         pingLoopTask?.cancel()
         webSocketTask?.cancel(with: .goingAway, reason: nil)
         session.invalidateAndCancel()
     }
 
-    /// Connects (or ensures active connection) and starts receiving messages + heartbeat pings.
+    /// Connects (or ensures active connection) and starts receiving messages + optional heartbeat pings.
     public func connect() async {
         isManuallyDisconnected = false
         if webSocketTask != nil { return }
-        await startSocketTask(attempt: 0)
+        if let existing = connectTask {
+            await existing.value
+            return
+        }
+        let task = Task<Void, Never> { [weak self] in
+            guard let self else { return }
+            await self.startSocketTask(attempt: 0)
+        }
+        connectTask = task
+        await task.value
+        if connectTask == task {
+            connectTask = nil
+        }
     }
 
     /// Cleanly closes the WebSocket connection without auto-reconnecting.
@@ -235,6 +289,8 @@ public actor BlazeWebSocketClient {
         reason: Data? = nil
     ) {
         isManuallyDisconnected = true
+        connectTask?.cancel()
+        connectTask = nil
         receiveLoopTask?.cancel()
         receiveLoopTask = nil
         pingLoopTask?.cancel()
@@ -268,10 +324,7 @@ public actor BlazeWebSocketClient {
     /// Encodes and sends a JSON `Encodable` payload as a WebSocket text frame.
     public func sendJSON<T: Encodable>(_ payload: T, encoder: JSONEncoder = JSONEncoder()) async throws {
         let data = try encoder.encode(payload)
-        guard let jsonString = String(data: data, encoding: .utf8) else {
-            throw BlazeError.encodingFailed("Failed to convert JSON WebSocket payload to UTF-8.")
-        }
-        try await send(text: jsonString)
+        try await send(text: String(decoding: data, as: UTF8.self))
     }
 
     /// Subscribes to inbound `BlazeWebSocketMessage` frames.
@@ -288,7 +341,7 @@ public actor BlazeWebSocketClient {
     private func buildAdaptedRequest(attempt: Int) async throws -> URLRequest {
         var request = URLRequest(url: configuration.url)
         var headers = configuration.headers
-        if configuration.enableGlobalUserAgent, headers["User-Agent"] == nil {
+        if let userAgentProvider, headers["User-Agent"] == nil {
             headers.set("User-Agent", value: userAgentProvider.userAgentString())
         }
         if !configuration.subprotocols.isEmpty, headers["Sec-WebSocket-Protocol"] == nil {

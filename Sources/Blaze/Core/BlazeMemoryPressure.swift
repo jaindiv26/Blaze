@@ -41,11 +41,15 @@ internal final class BlazeMemoryPressureMonitor: @unchecked Sendable {
             eventMask: [.warning, .critical],
             queue: DispatchQueue.global(qos: .utility)
         )
-        source.setEventHandler {
-            onPurge(.systemMemoryPressure)
+        self.pressureSource = source
+        source.setEventHandler { [weak self] in
+            self?.trigger(.systemMemoryPressure)
         }
         source.resume()
-        self.pressureSource = source
+    }
+
+    internal func trigger(_ reason: BlazeMemoryPurgeReason) {
+        onPurge(reason)
     }
 
     deinit {

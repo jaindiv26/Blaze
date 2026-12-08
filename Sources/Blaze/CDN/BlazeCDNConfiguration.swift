@@ -73,7 +73,8 @@ public struct BlazeImageBucketPolicy: Sendable, Equatable {
         self.defaultQuality = min(max(1, defaultQuality), 100)
     }
 
-    public static let `default` = BlazeImageBucketPolicy()
+    public static let `default` = BlazeImageBucketPolicy(enabled: true)
+    public static let disabled = BlazeImageBucketPolicy(enabled: false)
 
     /// Snaps a target pixel dimension up to the nearest bucket (or largest bucket if exceeding all).
     public func bucketedDimension(for targetPixels: CGFloat) -> Int? {
@@ -85,10 +86,12 @@ public struct BlazeImageBucketPolicy: Sendable, Equatable {
     }
 }
 
-/// Configuration for Blaze's separate CDN network layer (`BlazeCDNClient`).
+/// Concrete configuration struct conforming to `BlazeCDNClientConfiguring`.
 ///
 /// Strictly isolated from API `BlazeClient` configuration and headers.
-public struct BlazeCDNConfiguration: Sendable {
+/// Only basic CDN transport is enabled by default; caching, bucketing, HTTP/3, retries,
+/// global User-Agent, metrics, and OOM purging are OFF unless explicitly opted into.
+public struct BlazeCDNConfiguration: BlazeCDNClientConfiguring, Sendable {
     public var baseURL: URL
     /// Headers dedicated exclusively to CDN asset traffic (never shared with API `BlazeClient`).
     public var headers: BlazeHeaders
@@ -97,7 +100,7 @@ public struct BlazeCDNConfiguration: Sendable {
     public var diskCacheNamespace: String
     public var enableHTTP3: Bool
     public var enableGlobalUserAgent: Bool
-    public var userAgentConfiguration: BlazeUserAgentConfiguration
+    public var userAgentConfigurationSetting: BlazeUserAgentConfiguration
     public var requestTimeout: TimeInterval
     public var resourceTimeout: TimeInterval
     public var memoryCacheSizeLimitBytes: Int
@@ -108,9 +111,9 @@ public struct BlazeCDNConfiguration: Sendable {
     public var enableAutomaticMemoryWarningPurge: Bool
     /// Retry toggles & policies for CDN downloads (`Nuke` images/GIFs, `MP4`, `MP3`, `PDF`).
     public var enableExponentialBackoffRetry: Bool
-    public var exponentialBackoffPolicy: BlazeExponentialBackoffPolicy
+    public var exponentialBackoffPolicySetting: BlazeExponentialBackoffPolicy
     public var enableNetworkAutoRetry: Bool
-    public var networkRetryPolicy: BlazeNetworkRetryPolicy
+    public var networkRetryPolicySetting: BlazeNetworkRetryPolicy
     /// Optional CDN request adapters (e.g. signed CDN query/cookie injection) & single-flight refresh.
     public var requestAdapters: [any BlazeRequestAdapter]
     public var authRefreshHandler: (any BlazeAuthRefreshHandler)?
@@ -126,29 +129,41 @@ public struct BlazeCDNConfiguration: Sendable {
     /// Guarantees no SSL pinning is enforced by Blaze CDN layer.
     public let sslPinningEnabled: Bool = false
 
+    // MARK: - Protocol Bridging (`BlazeCDNClientConfiguring`)
+
+    public var exponentialBackoffPolicy: BlazeExponentialBackoffPolicy? {
+        enableExponentialBackoffRetry ? exponentialBackoffPolicySetting : nil
+    }
+    public var networkRetryPolicy: BlazeNetworkRetryPolicy? {
+        enableNetworkAutoRetry ? networkRetryPolicySetting : nil
+    }
+    public var userAgentConfiguration: BlazeUserAgentConfiguration? {
+        enableGlobalUserAgent ? userAgentConfigurationSetting : nil
+    }
+
     public init(
         baseURL: URL,
         headers: BlazeHeaders = BlazeHeaders(),
-        bucketPolicy: BlazeImageBucketPolicy = .default,
-        defaultCachePolicy: BlazeCDNCachePolicy = .returnCacheDataElseLoad(maxAge: nil),
+        bucketPolicy: BlazeImageBucketPolicy = .disabled,
+        defaultCachePolicy: BlazeCDNCachePolicy = .reloadIgnoringCache,
         diskCacheNamespace: String = "default",
-        enableHTTP3: Bool = true,
-        enableGlobalUserAgent: Bool = true,
+        enableHTTP3: Bool = false,
+        enableGlobalUserAgent: Bool = false,
         userAgentConfiguration: BlazeUserAgentConfiguration = .default,
         requestTimeout: TimeInterval = 30,
         resourceTimeout: TimeInterval = 120,
-        memoryCacheSizeLimitBytes: Int = 64 * 1024 * 1024,
-        diskCacheSizeLimitBytes: Int = 250 * 1024 * 1024,
+        memoryCacheSizeLimitBytes: Int = 0,
+        diskCacheSizeLimitBytes: Int = 0,
         maxConcurrentPrefetches: Int = 4,
         defaultExecutionPriority: BlazeExecutionPriority = .utility,
-        enableAutomaticMemoryWarningPurge: Bool = true,
-        enableExponentialBackoffRetry: Bool = true,
+        enableAutomaticMemoryWarningPurge: Bool = false,
+        enableExponentialBackoffRetry: Bool = false,
         exponentialBackoffPolicy: BlazeExponentialBackoffPolicy = .default,
-        enableNetworkAutoRetry: Bool = true,
+        enableNetworkAutoRetry: Bool = false,
         networkRetryPolicy: BlazeNetworkRetryPolicy = .default,
         requestAdapters: [any BlazeRequestAdapter] = [],
         authRefreshHandler: (any BlazeAuthRefreshHandler)? = nil,
-        enableMetricsTracking: Bool = true,
+        enableMetricsTracking: Bool = false,
         metricSinks: [any BlazeMetricSink] = [],
         mp4CodecQueryKey: String = "codec",
         mp4CodecQueryValue: String = "h264",
@@ -161,18 +176,18 @@ public struct BlazeCDNConfiguration: Sendable {
         self.diskCacheNamespace = diskCacheNamespace
         self.enableHTTP3 = enableHTTP3
         self.enableGlobalUserAgent = enableGlobalUserAgent
-        self.userAgentConfiguration = userAgentConfiguration
+        self.userAgentConfigurationSetting = userAgentConfiguration
         self.requestTimeout = requestTimeout
         self.resourceTimeout = resourceTimeout
-        self.memoryCacheSizeLimitBytes = memoryCacheSizeLimitBytes
-        self.diskCacheSizeLimitBytes = diskCacheSizeLimitBytes
+        self.memoryCacheSizeLimitBytes = max(0, memoryCacheSizeLimitBytes)
+        self.diskCacheSizeLimitBytes = max(0, diskCacheSizeLimitBytes)
         self.maxConcurrentPrefetches = max(1, maxConcurrentPrefetches)
         self.defaultExecutionPriority = defaultExecutionPriority
         self.enableAutomaticMemoryWarningPurge = enableAutomaticMemoryWarningPurge
         self.enableExponentialBackoffRetry = enableExponentialBackoffRetry
-        self.exponentialBackoffPolicy = exponentialBackoffPolicy
+        self.exponentialBackoffPolicySetting = exponentialBackoffPolicy
         self.enableNetworkAutoRetry = enableNetworkAutoRetry
-        self.networkRetryPolicy = networkRetryPolicy
+        self.networkRetryPolicySetting = networkRetryPolicy
         self.requestAdapters = requestAdapters
         self.authRefreshHandler = authRefreshHandler
         self.enableMetricsTracking = enableMetricsTracking

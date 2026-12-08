@@ -84,3 +84,30 @@ public enum BlazeBrotliCodec: Sendable {
         return output
     }
 }
+
+/// `BlazePayloadCompressing` implementation backed by `BlazeBrotliCodec`.
+public struct BlazeBrotliCompressor: BlazePayloadCompressing, Sendable {
+    public let contentEncodingToken = "br"
+
+    public init() {}
+
+    public func compress(_ data: Data) throws -> Data {
+        try BlazeBrotliCodec.compress(data)
+    }
+
+    public func decompress(_ data: Data) throws -> Data {
+        try BlazeBrotliCodec.decompress(data)
+    }
+
+    public func decompressIfNeeded(
+        _ data: Data,
+        contentEncoding: String?,
+        wasDecodedByTransport: Bool
+    ) throws -> Data {
+        try BlazeBrotliCodec.decompressIfNeeded(
+            data,
+            contentEncoding: contentEncoding,
+            wasDecodedByTransport: wasDecodedByTransport
+        )
+    }
+}

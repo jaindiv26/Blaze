@@ -136,7 +136,7 @@ public protocol BlazeMetricSink: Sendable {
 
 /// Thread-safe metric tracker collecting API init, network, parsing, and rendering metrics
 /// and streaming them to subscribers when `isEnabled` is `true`.
-public actor BlazeMetricTracker {
+public actor BlazeMetricTracker: BlazeMetricsTracking {
     public let isEnabled: Bool
     private let sinks: [any BlazeMetricSink]
     private var recordedByID: [UUID: BlazeAPIMetric] = [:]

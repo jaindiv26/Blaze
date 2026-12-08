@@ -1,0 +1,173 @@
+import Foundation
+
+// MARK: - Segregated Configuration Protocols (Interface Segregation & Default-Off Capabilities)
+
+/// Basic transport configuration — only essential connection properties are enabled by default.
+public protocol BlazeBaseConfiguring: Sendable {
+    var baseURL: URL { get }
+    var commonHeaders: BlazeHeaders { get }
+    var requestTimeout: TimeInterval { get }
+    var resourceTimeout: TimeInterval { get }
+    var defaultPriority: BlazeExecutionPriority { get }
+    var redirectPolicy: BlazeRedirectPolicy { get }
+    var protocolClasses: [AnyClass]? { get }
+    var sslPinningEnabled: Bool { get }
+}
+
+public extension BlazeBaseConfiguring {
+    var commonHeaders: BlazeHeaders { BlazeHeaders() }
+    var requestTimeout: TimeInterval { 30 }
+    var resourceTimeout: TimeInterval { 60 }
+    var defaultPriority: BlazeExecutionPriority { .utility }
+    var redirectPolicy: BlazeRedirectPolicy { .followAll }
+    var protocolClasses: [AnyClass]? { nil }
+    var sslPinningEnabled: Bool { false }
+}
+
+/// Opt-in HTTP/3 protocol capability (`false` by default).
+public protocol BlazeTransportProtocolConfiguring: Sendable {
+    var enableHTTP3: Bool { get }
+}
+
+public extension BlazeTransportProtocolConfiguring {
+    var enableHTTP3: Bool { false }
+}
+
+/// Opt-in Brotli response decompression & request body compression (`false` by default).
+public protocol BlazeCompressionConfiguring: Sendable {
+    var enableBrotliResponseDecompression: Bool { get }
+    var enableBrotliRequestBodyCompression: Bool { get }
+}
+
+public extension BlazeCompressionConfiguring {
+    var enableBrotliResponseDecompression: Bool { false }
+    var enableBrotliRequestBodyCompression: Bool { false }
+}
+
+/// JSON decoding & error body capture configuration.
+/// Uses `Foundation.JSONDecoder` (`false`) in `DEBUG` builds and `ZippyJSONDecoder` (`true`) in production builds by default.
+public protocol BlazeDecodingConfiguring: Sendable {
+    var useZippyJSON: Bool { get }
+    var jsonDecodingOptions: BlazeJSONDecodingOptions { get }
+    var captureBackendErrorBody: Bool { get }
+}
+
+public extension BlazeDecodingConfiguring {
+    #if DEBUG
+    var useZippyJSON: Bool { false }
+    #else
+    var useZippyJSON: Bool { true }
+    #endif
+    var jsonDecodingOptions: BlazeJSONDecodingOptions { .default }
+    var captureBackendErrorBody: Bool { false }
+}
+
+/// Opt-in backend exponential backoff and transient network retry policies (`nil` = disabled by default).
+public protocol BlazeRetryConfiguring: Sendable {
+    var exponentialBackoffPolicy: BlazeExponentialBackoffPolicy? { get }
+    var networkRetryPolicy: BlazeNetworkRetryPolicy? { get }
+}
+
+public extension BlazeRetryConfiguring {
+    var exponentialBackoffPolicy: BlazeExponentialBackoffPolicy? { nil }
+    var networkRetryPolicy: BlazeNetworkRetryPolicy? { nil }
+}
+
+/// Opt-in two-tier API response caching (disabled by default: `.networkOnly` with `0` byte limits).
+public protocol BlazeCachingConfiguring: Sendable {
+    var defaultCachePolicy: BlazeAPICachePolicy { get }
+    var responseCacheMemoryLimitBytes: Int { get }
+    var responseCacheDiskLimitBytes: Int { get }
+    var responseCacheNamespace: String { get }
+}
+
+public extension BlazeCachingConfiguring {
+    var defaultCachePolicy: BlazeAPICachePolicy { .networkOnly }
+    var responseCacheMemoryLimitBytes: Int { 0 }
+    var responseCacheDiskLimitBytes: Int { 0 }
+    var responseCacheNamespace: String { "default" }
+}
+
+/// Opt-in resilience capabilities (`nil` / `false` by default).
+public protocol BlazeResilienceConfiguring: Sendable {
+    var circuitBreakerPolicy: BlazeCircuitBreakerPolicy? { get }
+    var rateLimiterPolicy: BlazeRateLimiterPolicy? { get }
+    var enableRequestCoalescing: Bool { get }
+    var defaultDebounceInterval: Duration { get }
+    var enableAutomaticMemoryWarningPurge: Bool { get }
+}
+
+public extension BlazeResilienceConfiguring {
+    var circuitBreakerPolicy: BlazeCircuitBreakerPolicy? { nil }
+    var rateLimiterPolicy: BlazeRateLimiterPolicy? { nil }
+    var enableRequestCoalescing: Bool { false }
+    var defaultDebounceInterval: Duration { .milliseconds(300) }
+    var enableAutomaticMemoryWarningPurge: Bool { false }
+}
+
+/// Opt-in request adaptation & single-flight `401` credential refresh (`[]` / `nil` by default).
+public protocol BlazeAuthConfiguring: Sendable {
+    var requestAdapters: [any BlazeRequestAdapter] { get }
+    var authRefreshHandler: (any BlazeAuthRefreshHandler)? { get }
+}
+
+public extension BlazeAuthConfiguring {
+    var requestAdapters: [any BlazeRequestAdapter] { [] }
+    var authRefreshHandler: (any BlazeAuthRefreshHandler)? { nil }
+}
+
+/// Opt-in lifecycle metrics & sanitized interceptor logging (disabled by default).
+public protocol BlazeObservabilityConfiguring: Sendable {
+    var enableMetricsTracking: Bool { get }
+    var metricSinks: [any BlazeMetricSink] { get }
+    var enableInterceptorLogging: Bool { get }
+    var interceptors: [any BlazeInterceptor] { get }
+    var logOutputs: [any BlazeLogOutput] { get }
+    var redactedQueryParameters: Set<String> { get }
+}
+
+public extension BlazeObservabilityConfiguring {
+    var enableMetricsTracking: Bool { false }
+    var metricSinks: [any BlazeMetricSink] { [] }
+    var enableInterceptorLogging: Bool { false }
+    var interceptors: [any BlazeInterceptor] { [] }
+    var logOutputs: [any BlazeLogOutput] { [] }
+    var redactedQueryParameters: Set<String> { BlazeInterceptorRequestContext.defaultRedactedQueryKeys }
+}
+
+/// Opt-in dynamic global `User-Agent` injection (`nil` = disabled by default).
+public protocol BlazeUserAgentConfiguring: Sendable {
+    var userAgentConfiguration: BlazeUserAgentConfiguration? { get }
+}
+
+public extension BlazeUserAgentConfiguring {
+    var userAgentConfiguration: BlazeUserAgentConfiguration? { nil }
+}
+
+/// Opt-in background `URLSession` identifier (`nil` = ephemeral session by default).
+public protocol BlazeBackgroundSessionConfiguring: Sendable {
+    var backgroundSessionIdentifier: String? { get }
+    var sharedContainerIdentifier: String? { get }
+}
+
+public extension BlazeBackgroundSessionConfiguring {
+    var backgroundSessionIdentifier: String? { nil }
+    var sharedContainerIdentifier: String? { nil }
+}
+
+/// Composed configuration protocol for `BlazeClient`.
+///
+/// Minimal adopters only need to provide `baseURL`; every advanced capability defaults to OFF,
+/// while JSON decoding defaults to `Foundation.JSONDecoder` in `DEBUG` and `ZippyJSONDecoder` in Release builds.
+public protocol BlazeClientConfiguring:
+    BlazeBaseConfiguring,
+    BlazeTransportProtocolConfiguring,
+    BlazeCompressionConfiguring,
+    BlazeDecodingConfiguring,
+    BlazeRetryConfiguring,
+    BlazeCachingConfiguring,
+    BlazeResilienceConfiguring,
+    BlazeAuthConfiguring,
+    BlazeObservabilityConfiguring,
+    BlazeUserAgentConfiguring,
+    BlazeBackgroundSessionConfiguring {}

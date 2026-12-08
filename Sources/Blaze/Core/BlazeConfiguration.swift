@@ -1,7 +1,12 @@
 import Foundation
 
-/// Central network initializer used to configure and toggle every capability in `BlazeClient`.
-public struct BlazeConfiguration: Sendable {
+/// Central network initializer struct conforming to `BlazeClientConfiguring`.
+///
+/// Only basic transport settings are active by default; advanced capabilities
+/// (Brotli, retries, caching, OOM purging, metrics, interceptor logging, User-Agent,
+/// HTTP/3, circuit breaker, rate limiting, coalescing) are toggled OFF unless explicitly enabled.
+/// JSON decoding defaults to `Foundation.JSONDecoder` in `DEBUG` and `ZippyJSONDecoder` in Release builds.
+public struct BlazeConfiguration: BlazeClientConfiguring, Sendable {
     /// Default base URL for API requests. Can be updated dynamically at runtime via `BlazeClient.updateHost` / `updateBaseURL`.
     public var baseURL: URL
     /// Common headers merged into every request without cross-request header mutation.
@@ -23,15 +28,15 @@ public struct BlazeConfiguration: Sendable {
     /// Toggles exponential backoff retries for backend HTTP status failures.
     public var enableExponentialBackoffRetry: Bool
     /// Configuration for backend status-code exponential backoff retries.
-    public var exponentialBackoffPolicy: BlazeExponentialBackoffPolicy
+    public var exponentialBackoffPolicySetting: BlazeExponentialBackoffPolicy
     /// Toggles automatic retries for transient network `URLError`s.
     public var enableNetworkAutoRetry: Bool
     /// Configuration for network-error retries.
-    public var networkRetryPolicy: BlazeNetworkRetryPolicy
+    public var networkRetryPolicySetting: BlazeNetworkRetryPolicy
     /// Toggles the automatic global `User-Agent` header injection.
     public var enableGlobalUserAgent: Bool
     /// Global User-Agent tokens and overrides.
-    public var userAgentConfiguration: BlazeUserAgentConfiguration
+    public var userAgentConfigurationSetting: BlazeUserAgentConfiguration
     /// Toggles HTTP/3 (`assumesHTTP3Capable = true`), falling back cleanly to HTTP/2.
     public var enableHTTP3: Bool
     /// Toggles in-flight deduplication/coalescing for identical concurrent `GET` requests.
@@ -45,7 +50,7 @@ public struct BlazeConfiguration: Sendable {
     /// Persists cacheable API responses to disk so they survive OOM RAM purges and cold launches.
     public var enablePersistentResponseCache: Bool
     /// Maximum size of the persistent disk API response cache (`0` disables disk caching).
-    public var responseCacheDiskLimitBytes: Int
+    public var responseCacheDiskLimitBytesSetting: Int
     /// Disk namespace separating API response caches across environments/tenants.
     public var responseCacheNamespace: String
     /// Automatically purge all in-memory API caches when an OS memory / OOM warning fires.
@@ -83,37 +88,55 @@ public struct BlazeConfiguration: Sendable {
     /// Explicitly guarantees NO SSL pinning is enforced by Blaze (standard OS TLS validation only).
     public let sslPinningEnabled: Bool = false
 
+    // MARK: - Protocol Bridging (`BlazeClientConfiguring`)
+
+    public var enableBrotliResponseDecompression: Bool { enableBrotliCompression }
+    public var enableBrotliRequestBodyCompression: Bool { enableRequestBodyCompression }
+    public var useZippyJSON: Bool { enableZippyJSON }
+    public var exponentialBackoffPolicy: BlazeExponentialBackoffPolicy? {
+        enableExponentialBackoffRetry ? exponentialBackoffPolicySetting : nil
+    }
+    public var networkRetryPolicy: BlazeNetworkRetryPolicy? {
+        enableNetworkAutoRetry ? networkRetryPolicySetting : nil
+    }
+    public var userAgentConfiguration: BlazeUserAgentConfiguration? {
+        enableGlobalUserAgent ? userAgentConfigurationSetting : nil
+    }
+    public var responseCacheDiskLimitBytes: Int {
+        enablePersistentResponseCache ? responseCacheDiskLimitBytesSetting : 0
+    }
+
     public init(
         baseURL: URL,
         commonHeaders: BlazeHeaders = BlazeHeaders(),
-        enableBrotliCompression: Bool = true,
+        enableBrotliCompression: Bool = false,
         enableRequestBodyCompression: Bool = false,
-        enableZippyJSON: Bool = true,
+        enableZippyJSON: Bool = BlazeJSONParser.defaultUseZippyJSON,
         jsonDecodingOptions: BlazeJSONDecodingOptions = .default,
-        enableMetricsTracking: Bool = true,
-        enableInterceptorLogging: Bool = true,
+        enableMetricsTracking: Bool = false,
+        enableInterceptorLogging: Bool = false,
         redactedQueryParameters: Set<String> = BlazeInterceptorRequestContext.defaultRedactedQueryKeys,
-        enableExponentialBackoffRetry: Bool = true,
+        enableExponentialBackoffRetry: Bool = false,
         exponentialBackoffPolicy: BlazeExponentialBackoffPolicy = .default,
-        enableNetworkAutoRetry: Bool = true,
+        enableNetworkAutoRetry: Bool = false,
         networkRetryPolicy: BlazeNetworkRetryPolicy = .default,
-        enableGlobalUserAgent: Bool = true,
+        enableGlobalUserAgent: Bool = false,
         userAgentConfiguration: BlazeUserAgentConfiguration = .default,
-        enableHTTP3: Bool = true,
+        enableHTTP3: Bool = false,
         enableRequestCoalescing: Bool = false,
         defaultDebounceInterval: Duration = .milliseconds(300),
         defaultCachePolicy: BlazeAPICachePolicy = .networkOnly,
-        responseCacheMemoryLimitBytes: Int = 16 * 1024 * 1024,
+        responseCacheMemoryLimitBytes: Int = 0,
         enablePersistentResponseCache: Bool = false,
-        responseCacheDiskLimitBytes: Int = 50 * 1024 * 1024,
+        responseCacheDiskLimitBytes: Int = 0,
         responseCacheNamespace: String = "default",
-        enableAutomaticMemoryWarningPurge: Bool = true,
+        enableAutomaticMemoryWarningPurge: Bool = false,
         redirectPolicy: BlazeRedirectPolicy = .followAll,
         circuitBreakerPolicy: BlazeCircuitBreakerPolicy? = nil,
         rateLimiterPolicy: BlazeRateLimiterPolicy? = nil,
         backgroundSessionIdentifier: String? = nil,
         sharedContainerIdentifier: String? = nil,
-        captureBackendErrorBody: Bool = true,
+        captureBackendErrorBody: Bool = false,
         defaultPriority: BlazeExecutionPriority = .utility,
         requestTimeout: TimeInterval = 30,
         resourceTimeout: TimeInterval = 60,
@@ -134,18 +157,18 @@ public struct BlazeConfiguration: Sendable {
         self.enableInterceptorLogging = enableInterceptorLogging
         self.redactedQueryParameters = redactedQueryParameters
         self.enableExponentialBackoffRetry = enableExponentialBackoffRetry
-        self.exponentialBackoffPolicy = exponentialBackoffPolicy
+        self.exponentialBackoffPolicySetting = exponentialBackoffPolicy
         self.enableNetworkAutoRetry = enableNetworkAutoRetry
-        self.networkRetryPolicy = networkRetryPolicy
+        self.networkRetryPolicySetting = networkRetryPolicy
         self.enableGlobalUserAgent = enableGlobalUserAgent
-        self.userAgentConfiguration = userAgentConfiguration
+        self.userAgentConfigurationSetting = userAgentConfiguration
         self.enableHTTP3 = enableHTTP3
         self.enableRequestCoalescing = enableRequestCoalescing
         self.defaultDebounceInterval = defaultDebounceInterval
         self.defaultCachePolicy = defaultCachePolicy
         self.responseCacheMemoryLimitBytes = max(0, responseCacheMemoryLimitBytes)
         self.enablePersistentResponseCache = enablePersistentResponseCache
-        self.responseCacheDiskLimitBytes = max(0, responseCacheDiskLimitBytes)
+        self.responseCacheDiskLimitBytesSetting = max(0, responseCacheDiskLimitBytes)
         self.responseCacheNamespace = responseCacheNamespace
         self.enableAutomaticMemoryWarningPurge = enableAutomaticMemoryWarningPurge
         self.redirectPolicy = redirectPolicy

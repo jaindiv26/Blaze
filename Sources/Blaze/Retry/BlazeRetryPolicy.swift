@@ -131,45 +131,55 @@ public struct BlazeNetworkRetryPolicy: Sendable, Equatable {
 
 /// Waits asynchronously for `NWPathMonitor` to report `.satisfied` or times out/cancels cleanly.
 internal enum BlazeConnectivityWaiter {
-    static func waitUntilReachable(timeout: TimeInterval) async throws {
+    static func waitUntilReachable(timeout: TimeInterval, startMonitor: Bool = true) async throws {
+        try Task.checkCancellation()
         guard timeout > 0 else { return }
 
         let monitor = NWPathMonitor()
         let queue = DispatchQueue(label: "com.blaze.connectivity.waiter", qos: .utility)
-        let resumed = BlazeLock(false)
+        let stateLock = BlazeLock<(resumed: Bool, continuation: CheckedContinuation<Void, Error>?)>((false, nil))
+
+        let finishOnce: @Sendable (Result<Void, Error>) -> Void = { result in
+            let continuation = stateLock.withLock { state -> CheckedContinuation<Void, Error>? in
+                if state.resumed { return nil }
+                state.resumed = true
+                let cont = state.continuation
+                state.continuation = nil
+                return cont
+            }
+            monitor.cancel()
+            continuation?.resume(with: result)
+        }
 
         try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-                let finishOnce: @Sendable (Result<Void, Error>) -> Void = { result in
-                    let shouldResume = resumed.withLock { alreadyResumed -> Bool in
-                        if alreadyResumed { return false }
-                        alreadyResumed = true
+                let shouldResumeCancelled = stateLock.withLock { state -> Bool in
+                    if state.resumed {
                         return true
                     }
-                    guard shouldResume else { return }
-                    monitor.cancel()
-                    continuation.resume(with: result)
+                    state.continuation = continuation
+                    return false
+                }
+                if shouldResumeCancelled {
+                    continuation.resume(throwing: CancellationError())
+                    return
                 }
 
-                monitor.pathUpdateHandler = { path in
-                    if path.status == .satisfied {
-                        finishOnce(.success(()))
+                if startMonitor {
+                    monitor.pathUpdateHandler = { path in
+                        if path.status == .satisfied {
+                            finishOnce(.success(()))
+                        }
                     }
+                    monitor.start(queue: queue)
                 }
-                monitor.start(queue: queue)
 
                 queue.asyncAfter(deadline: .now() + timeout) {
                     finishOnce(.success(()))
                 }
             }
         } onCancel: {
-            let shouldCancel = resumed.withLock { alreadyResumed -> Bool in
-                if alreadyResumed { return false }
-                alreadyResumed = true
-                return true
-            }
-            monitor.cancel()
-            _ = shouldCancel
+            finishOnce(.failure(CancellationError()))
         }
     }
 }

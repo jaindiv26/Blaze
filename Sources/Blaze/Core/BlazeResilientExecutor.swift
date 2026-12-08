@@ -1,0 +1,383 @@
+import Foundation
+
+/// Outcome of a single raw network transport attempt passed into `BlazeResilientExecutor`.
+internal enum BlazeAttemptOutcome<Output: Sendable>: Sendable {
+    case success(
+        Output,
+        statusCode: Int,
+        headers: BlazeHeaders,
+        metrics: URLSessionTaskMetrics?
+    )
+    case httpStatus(
+        statusCode: Int,
+        headers: BlazeHeaders,
+        bodyData: Data?,
+        metrics: URLSessionTaskMetrics?
+    )
+}
+
+/// Terminal resilient execution result returned to API and CDN clients.
+internal struct BlazeResilientResult<Output: Sendable>: Sendable {
+    enum Resolution: Sendable {
+        case success(Output)
+        case notModified
+    }
+
+    let resolution: Resolution
+    let statusCode: Int
+    let headers: BlazeHeaders
+    let transport: BlazeTransportMetrics?
+    let rawMetrics: URLSessionTaskMetrics?
+    let retryCount: Int
+    let networkTimeMs: Double
+    let lastContext: BlazeInterceptorRequestContext
+}
+
+/// Captures terminal failure along with accurate retry and timing metadata for metrics & interceptors.
+internal struct BlazeResilientFailure: Error, Sendable {
+    let error: BlazeError
+    let retryCount: Int
+    let networkTimeMs: Double
+    let transport: BlazeTransportMetrics?
+    let context: BlazeInterceptorRequestContext
+    let host: String
+    let path: String
+}
+
+/// Shared DRY resilience engine handling request adaptation, interceptor hooks, circuit breaking,
+/// rate limiting, single-flight `401` credential refresh, exponential backoff, and connectivity-aware retries
+/// across both `BlazeClient` and `BlazeCDNClient`.
+internal struct BlazeResilientExecutor: Sendable {
+    let baseURL: URL
+    let exponentialBackoffPolicy: BlazeExponentialBackoffPolicy?
+    let networkRetryPolicy: BlazeNetworkRetryPolicy?
+    let requestAdapters: [any BlazeRequestAdapter]
+    let authRefreshHandler: (any BlazeAuthRefreshHandler)?
+    let authCoordinator: BlazeAuthRefreshCoordinator
+    let circuitBreaker: (any BlazeCircuitBreaking)?
+    let rateLimiter: (any BlazeRateLimiting)?
+    let interceptors: [any BlazeInterceptor]
+    let redactedQueryParameters: Set<String>
+    let metricsTracker: any BlazeMetricsTracking
+
+    func adaptRequest(
+        _ baseRequest: URLRequest,
+        requestID: UUID,
+        method: BlazeHTTPMethod,
+        attempt: Int
+    ) async throws -> URLRequest {
+        var adapted = baseRequest
+        let context = BlazeAdapterContext(requestID: requestID, method: method, attempt: attempt)
+        for adapter in requestAdapters {
+            adapted = try await adapter.adapt(adapted, context: context)
+        }
+        return adapted
+    }
+
+    func execute<Output: Sendable>(
+        requestID: UUID,
+        method: BlazeHTTPMethod,
+        baseRequest: URLRequest,
+        allowsRetry: Bool,
+        allow304: Bool,
+        captureBackendErrorBody: Bool,
+        performAttempt: @Sendable (URLRequest) async throws -> BlazeAttemptOutcome<Output>
+    ) async throws -> BlazeResilientResult<Output> {
+        let networkStart = ContinuousClock.now
+        var backendRetryCount = 0
+        var networkRetryCount = 0
+        var authRefreshCount = 0
+        var totalRetries = 0
+        var latestAttempt = 0
+        var lastTransport: BlazeTransportMetrics?
+
+        while true {
+            try Task.checkCancellation()
+
+            let initialURL = baseRequest.url ?? baseURL
+            let initialHeaders = BlazeHeaderExtractor.extract(from: baseRequest.allHTTPHeaderFields)
+            let preAdaptContext = BlazeInterceptorRequestContext(
+                requestID: requestID,
+                method: method,
+                url: initialURL,
+                headers: initialHeaders,
+                attempt: latestAttempt,
+                redactedQueryKeys: redactedQueryParameters
+            )
+
+            let adaptedRequest: URLRequest
+            do {
+                adaptedRequest = try await adaptRequest(
+                    baseRequest,
+                    requestID: requestID,
+                    method: method,
+                    attempt: latestAttempt
+                )
+            } catch {
+                throw BlazeResilientFailure(
+                    error: BlazeError.classify(error),
+                    retryCount: totalRetries,
+                    networkTimeMs: networkStart.duration(to: .now).milliseconds,
+                    transport: lastTransport,
+                    context: preAdaptContext,
+                    host: initialURL.host ?? "",
+                    path: initialURL.path
+                )
+            }
+
+            let resolvedHeaders = BlazeHeaderExtractor.extract(from: adaptedRequest.allHTTPHeaderFields)
+            let targetURL = adaptedRequest.url ?? baseURL
+            let host = targetURL.host ?? ""
+
+            let context = BlazeInterceptorRequestContext(
+                requestID: requestID,
+                method: method,
+                url: targetURL,
+                headers: resolvedHeaders,
+                attempt: latestAttempt,
+                redactedQueryKeys: redactedQueryParameters
+            )
+
+            for interceptor in interceptors {
+                await interceptor.willSend(context: context)
+            }
+
+            do {
+                if let breaker = circuitBreaker, !host.isEmpty {
+                    try await breaker.checkAvailability(for: host)
+                }
+                if let limiter = rateLimiter, !host.isEmpty {
+                    try await limiter.acquire(host: host)
+                }
+
+                let attemptOutcome: BlazeAttemptOutcome<Output>
+                do {
+                    attemptOutcome = try await performAttempt(adaptedRequest)
+                    if let limiter = rateLimiter, !host.isEmpty {
+                        await limiter.release(host: host)
+                    }
+                } catch {
+                    if let limiter = rateLimiter, !host.isEmpty {
+                        await limiter.release(host: host)
+                    }
+                    throw error
+                }
+
+                switch attemptOutcome {
+                case .success(let output, let statusCode, let responseHeaders, let rawMetrics):
+                    if let breaker = circuitBreaker, !host.isEmpty {
+                        await breaker.recordSuccess(for: host)
+                    }
+                    let transport = rawMetrics.map { BlazeTransportMetrics.from($0) }
+                    return BlazeResilientResult(
+                        resolution: .success(output),
+                        statusCode: statusCode,
+                        headers: responseHeaders,
+                        transport: transport,
+                        rawMetrics: rawMetrics,
+                        retryCount: totalRetries,
+                        networkTimeMs: networkStart.duration(to: .now).milliseconds,
+                        lastContext: context
+                    )
+
+                case .httpStatus(let statusCode, let responseHeaders, let bodyData, let rawMetrics):
+                    let transport = rawMetrics.map { BlazeTransportMetrics.from($0) }
+                    lastTransport = transport
+
+                    if allow304 && statusCode == 304 {
+                        if let breaker = circuitBreaker, !host.isEmpty {
+                            await breaker.recordSuccess(for: host)
+                        }
+                        return BlazeResilientResult(
+                            resolution: .notModified,
+                            statusCode: 304,
+                            headers: responseHeaders,
+                            transport: transport,
+                            rawMetrics: rawMetrics,
+                            retryCount: totalRetries,
+                            networkTimeMs: networkStart.duration(to: .now).milliseconds,
+                            lastContext: context
+                        )
+                    }
+
+                    // Single-flight credential refresh check (e.g. 401 Unauthorized)
+                    if let authRefreshHandler,
+                       authRefreshHandler.shouldAttemptRefresh(
+                           statusCode: statusCode,
+                           headers: responseHeaders,
+                           attempt: authRefreshCount
+                       ) {
+                        authRefreshCount += 1
+                        totalRetries += 1
+                        latestAttempt += 1
+                        try await authCoordinator.refreshIfNeeded(using: authRefreshHandler)
+                        continue
+                    }
+
+                    if let breaker = circuitBreaker, !host.isEmpty {
+                        await breaker.recordFailure(for: host, statusCode: statusCode)
+                    }
+
+                    // Exponential backoff retry for retryable backend status codes
+                    if allowsRetry,
+                       let backoff = exponentialBackoffPolicy,
+                       backoff.shouldRetry(statusCode: statusCode, currentAttempt: backendRetryCount) {
+                        let waitSeconds = backoff.delay(
+                            forRetryAttempt: backendRetryCount,
+                            retryAfterHeader: responseHeaders["Retry-After"]
+                        )
+                        backendRetryCount += 1
+                        totalRetries += 1
+                        latestAttempt += 1
+                        if waitSeconds > 0 {
+                            try await Task.sleep(for: .seconds(waitSeconds))
+                        }
+                        continue
+                    }
+
+                    let errorBody = captureBackendErrorBody ? bodyData : nil
+                    throw BlazeError.backendFailure(
+                        statusCode: statusCode,
+                        headers: responseHeaders,
+                        bodyData: errorBody
+                    )
+                }
+            } catch {
+                let classified = BlazeError.classify(error)
+
+                if case .networkFailure(let urlError) = classified {
+                    if let breaker = circuitBreaker, !host.isEmpty, urlError.code != .cancelled {
+                        await breaker.recordFailure(for: host, statusCode: nil)
+                    }
+                    if allowsRetry,
+                       let networkRetry = networkRetryPolicy,
+                       networkRetry.shouldRetry(error: urlError, currentAttempt: networkRetryCount) {
+                        networkRetryCount += 1
+                        totalRetries += 1
+                        latestAttempt += 1
+
+                        if urlError.code == .notConnectedToInternet,
+                           networkRetry.waitForConnectivityBeforeRetry {
+                            try await BlazeConnectivityWaiter.waitUntilReachable(
+                                timeout: networkRetry.connectivityWaitTimeout
+                            )
+                        } else if networkRetry.delay > 0 {
+                            try await Task.sleep(for: .seconds(networkRetry.delay))
+                        }
+                        continue
+                    }
+                }
+
+                throw BlazeResilientFailure(
+                    error: classified,
+                    retryCount: totalRetries,
+                    networkTimeMs: networkStart.duration(to: .now).milliseconds,
+                    transport: lastTransport,
+                    context: context,
+                    host: host,
+                    path: targetURL.path
+                )
+            }
+        }
+    }
+
+    func recordSuccess(
+        requestID: UUID,
+        method: BlazeHTTPMethod,
+        host: String,
+        path: String,
+        statusCode: Int,
+        initMs: Double,
+        networkMs: Double,
+        parsingMs: Double,
+        retryCount: Int,
+        transport: BlazeTransportMetrics?,
+        context: BlazeInterceptorRequestContext
+    ) async -> BlazeAPIMetric? {
+        let metric: BlazeAPIMetric?
+        let isMetricsEnabled = await metricsTracker.isEnabled
+        if isMetricsEnabled {
+            let recorded = BlazeAPIMetric(
+                requestID: requestID,
+                method: method,
+                host: host,
+                path: path,
+                statusCode: statusCode,
+                outcome: .success,
+                initTimeMs: initMs,
+                networkTimeMs: networkMs,
+                parsingTimeMs: parsingMs,
+                renderingTimeMs: nil,
+                retryCount: retryCount,
+                transport: transport
+            )
+            await metricsTracker.record(recorded)
+            metric = recorded
+        } else {
+            metric = nil
+        }
+
+        if !interceptors.isEmpty {
+            let logEntry = BlazeNetworkLogEntry(
+                context: context,
+                status: .success,
+                httpStatusCode: statusCode,
+                errorType: nil,
+                metric: metric
+            )
+            for interceptor in interceptors {
+                await interceptor.didComplete(entry: logEntry)
+            }
+        }
+        return metric
+    }
+
+    func recordFailure(
+        context: BlazeInterceptorRequestContext,
+        error: BlazeError,
+        initMs: Double,
+        networkMs: Double,
+        parsingMs: Double,
+        retryCount: Int,
+        transport: BlazeTransportMetrics?,
+        host: String,
+        path: String,
+        method: BlazeHTTPMethod
+    ) async {
+        let metric: BlazeAPIMetric?
+        let isMetricsEnabled = await metricsTracker.isEnabled
+        if isMetricsEnabled {
+            let recorded = BlazeAPIMetric(
+                requestID: context.requestID,
+                method: method,
+                host: host,
+                path: path,
+                statusCode: error.statusCode,
+                outcome: .failure(error.errorType),
+                initTimeMs: initMs,
+                networkTimeMs: networkMs,
+                parsingTimeMs: parsingMs,
+                renderingTimeMs: nil,
+                retryCount: retryCount,
+                transport: transport
+            )
+            await metricsTracker.record(recorded)
+            metric = recorded
+        } else {
+            metric = nil
+        }
+
+        if !interceptors.isEmpty {
+            let entry = BlazeNetworkLogEntry(
+                context: context,
+                status: .failure,
+                httpStatusCode: error.statusCode,
+                errorType: error.errorType,
+                metric: metric
+            )
+            for interceptor in interceptors {
+                await interceptor.didComplete(entry: entry)
+            }
+        }
+    }
+}

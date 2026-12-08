@@ -174,10 +174,7 @@ public struct BlazeJSONBodyEncoder: BlazeBodyEncoder {
             let dict = Dictionary(fields.map { ($0.name, $0.value) }, uniquingKeysWith: { _, new in new })
             return try encoder.encode(dict)
         case .text(let string):
-            guard let data = string.data(using: .utf8) else {
-                throw BlazeError.encodingFailed("Failed to encode UTF-8 text as JSON payload.")
-            }
-            return data
+            return Data(string.utf8)
         case .data(let raw):
             return raw
         case .fileURL(let url):
@@ -300,7 +297,13 @@ public struct BlazeMultipartBodyEncoder: BlazeBodyEncoder {
             .appendingPathComponent("blaze-upload-\(UUID().uuidString).multipart")
         FileManager.default.createFile(atPath: tempURL.path, contents: nil)
         let handle = try FileHandle(forWritingTo: tempURL)
-        defer { try? handle.close() }
+        var completed = false
+        defer {
+            try? handle.close()
+            if !completed {
+                try? FileManager.default.removeItem(at: tempURL)
+            }
+        }
 
         let lineBreakData = Data("\r\n".utf8)
         for part in parts {
@@ -314,6 +317,9 @@ public struct BlazeMultipartBodyEncoder: BlazeBodyEncoder {
                 }
                 stream.open()
                 defer { stream.close() }
+                if stream.streamStatus == .error || stream.streamError != nil {
+                    throw BlazeError.encodingFailed("Unable to open stream for multipart file '\(url.lastPathComponent)'.")
+                }
                 let chunkSize = 64 * 1024
                 var buffer = [UInt8](repeating: 0, count: chunkSize)
                 while stream.hasBytesAvailable {
@@ -330,6 +336,7 @@ public struct BlazeMultipartBodyEncoder: BlazeBodyEncoder {
             try handle.write(contentsOf: lineBreakData)
         }
         try handle.write(contentsOf: Data("--\(boundary)--\r\n".utf8))
+        completed = true
         return tempURL
     }
 

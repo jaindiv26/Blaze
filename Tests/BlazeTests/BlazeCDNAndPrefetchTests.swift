@@ -123,7 +123,11 @@ struct BlazeCDNAndPrefetchTests {
             configuration: BlazeCDNConfiguration(
                 baseURL: URL(string: "https://\(cdnHost)")!,
                 headers: ["X-CDN-Token": "cdn-only-token"],
+                bucketPolicy: .default,
+                defaultCachePolicy: .returnCacheDataElseLoad(),
                 diskCacheNamespace: "iso-\(UUID().uuidString)",
+                memoryCacheSizeLimitBytes: 32 * 1024 * 1024,
+                diskCacheSizeLimitBytes: 128 * 1024 * 1024,
                 protocolClasses: [MockURLProtocol.self]
             ),
             startNetworkMonitor: false
@@ -209,6 +213,7 @@ struct BlazeCDNAndPrefetchTests {
             configuration: BlazeCDNConfiguration(
                 baseURL: URL(string: "https://\(cdnHost)")!,
                 diskCacheNamespace: "etag-\(UUID().uuidString)",
+                diskCacheSizeLimitBytes: 128 * 1024 * 1024,
                 protocolClasses: [MockURLProtocol.self]
             ),
             startNetworkMonitor: false

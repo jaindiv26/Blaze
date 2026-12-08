@@ -52,11 +52,20 @@ public struct BlazeJSONDecodingOptions: Sendable {
 
 /// Toggleable JSON decoder choosing between high-performance `ZippyJSONDecoder`
 /// and standard `Foundation.JSONDecoder`.
-public struct BlazeJSONParser: Sendable {
+public struct BlazeJSONParser: BlazeJSONDecoding, Sendable {
+    #if DEBUG
+    public static let defaultUseZippyJSON = false
+    #else
+    public static let defaultUseZippyJSON = true
+    #endif
+
     public let useZippyJSON: Bool
     public let options: BlazeJSONDecodingOptions
 
-    public init(useZippyJSON: Bool = true, options: BlazeJSONDecodingOptions = .default) {
+    public init(
+        useZippyJSON: Bool = BlazeJSONParser.defaultUseZippyJSON,
+        options: BlazeJSONDecodingOptions = .default
+    ) {
         self.useZippyJSON = useZippyJSON
         self.options = options
     }

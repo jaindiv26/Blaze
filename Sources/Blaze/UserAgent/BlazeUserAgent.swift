@@ -210,22 +210,36 @@ public final class BlazeUserAgentProvider: @unchecked Sendable {
     }
 
     private static func resolveNetworkType(for path: NWPath) -> String {
-        guard path.status == .satisfied else {
+        resolveNetworkType(
+            isSatisfied: path.status == .satisfied,
+            isWiFi: path.usesInterfaceType(.wifi),
+            isWiredEthernet: path.usesInterfaceType(.wiredEthernet),
+            isCellular: path.usesInterfaceType(.cellular)
+        )
+    }
+
+    internal static func resolveNetworkType(
+        isSatisfied: Bool,
+        isWiFi: Bool,
+        isWiredEthernet: Bool,
+        isCellular: Bool
+    ) -> String {
+        guard isSatisfied else {
             return "Offline"
         }
-        if path.usesInterfaceType(.wifi) {
+        if isWiFi {
             return "WiFi"
         }
-        if path.usesInterfaceType(.wiredEthernet) {
+        if isWiredEthernet {
             return "Ethernet"
         }
-        if path.usesInterfaceType(.cellular) {
+        if isCellular {
             return resolveCellularGeneration()
         }
         return "4G"
     }
 
-    private static func resolveCellularGeneration() -> String {
+    internal static func resolveCellularGeneration() -> String {
         #if canImport(CoreTelephony) && !targetEnvironment(macCatalyst)
         let technologies: Dictionary<String, String>.Values? = telephonyLock.withLock { cached in
             if cached == nil {
@@ -233,7 +247,15 @@ public final class BlazeUserAgentProvider: @unchecked Sendable {
             }
             return cached?.serviceCurrentRadioAccessTechnology?.values
         }
-        if let tech = technologies?.first {
+        return resolveCellularGeneration(radioTechnology: technologies?.first)
+        #else
+        return "4G"
+        #endif
+    }
+
+    internal static func resolveCellularGeneration(radioTechnology: String?) -> String {
+        #if canImport(CoreTelephony) && !targetEnvironment(macCatalyst)
+        if let tech = radioTechnology {
             if #available(iOS 14.1, *) {
                 if tech == CTRadioAccessTechnologyNRNSA || tech == CTRadioAccessTechnologyNR {
                     return "5G"

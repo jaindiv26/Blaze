@@ -49,7 +49,35 @@ targets: [
 
 ## 1. Client Setup & Central Configuration
 
-All core networking features—Brotli compression, ZippyJSON decoding, HTTP/3, retries, caching, OOM purging, circuit breaking, rate limiting, adapters, and telemetry—are configured in one place via `BlazeConfiguration`:
+Blaze follows **Interface Segregation (ISP)** and **default-off opt-in configuration**:
+- Only basic HTTP transport (`baseURL`, headers, timeouts, priority, redirect policy) is active by default.
+- All optional capabilities—Brotli compression, HTTP/3, retries, caching, OOM memory purging, metrics, interceptor logging, global `User-Agent`, circuit breaking, rate limiting, request coalescing, and backend error body capture—default to **OFF** (`false` / `nil` / `0` / `.networkOnly`) until explicitly enabled.
+- **JSON Parser Default:** Uses `Foundation.JSONDecoder` (`useZippyJSON == false`) in `#if DEBUG` builds for readable diagnostics, and `ZippyJSONDecoder` (`useZippyJSON == true`) in `#else` (production/release) builds by default.
+
+### Protocol-Driven Configuration (`BlazeClientConfiguring`) & Dependency Inversion
+
+Conform lightweight custom config types directly to `BlazeClientConfiguring` (composed from `BlazeBaseConfiguring`, `BlazeTransportProtocolConfiguring`, `BlazeCompressionConfiguring`, `BlazeDecodingConfiguring`, `BlazeRetryConfiguring`, `BlazeCachingConfiguring`, `BlazeResilienceConfiguring`, `BlazeAuthConfiguring`, `BlazeObservabilityConfiguring`, `BlazeUserAgentConfiguring`, and `BlazeBackgroundSessionConfiguring`)—or use the concrete `BlazeConfiguration` struct:
+
+```swift
+// Minimal protocol-driven setup (only baseURL required; optional features stay OFF)
+struct MinimalAPIConfig: BlazeClientConfiguring {
+    let baseURL = URL(string: "https://api.example.com")!
+}
+let minimalClient = BlazeClient(configuration: MinimalAPIConfig())
+
+// Custom abstractions via Dependency Inversion (DIP)
+let customClient = BlazeClient(
+    configuration: MinimalAPIConfig(),
+    jsonDecoder: CustomJSONDecoder(),
+    compressor: CustomBrotliCompressor(),
+    responseCache: CustomResponseCache(),
+    circuitBreaker: customBreaker,
+    rateLimiter: customLimiter,
+    metricsTracker: customTracker
+)
+```
+
+Or opt into specific capabilities via `BlazeConfiguration`:
 
 ```swift
 import Blaze
@@ -485,8 +513,9 @@ struct AnalyticsLogOutput: BlazeLogOutput {
 Blaze monitors `NWPathMonitor` / `CoreTelephony` (`WiFi`, `5G`, `4G`, `3G`, `2G`) to maintain an always-current `User-Agent` header, and lets you inject custom device/locale tokens at runtime:
 
 ```swift
-apiClient.userAgentProvider.addToken(key: "Device", value: "iPhone17,1")
-apiClient.userAgentProvider.addCustomSuffix("Scale/3.0")
+// Requires `enableGlobalUserAgent: true` (or non-nil `userAgentConfiguration`)
+apiClient.userAgentProvider?.addToken(key: "Device", value: "iPhone17,1")
+apiClient.userAgentProvider?.addCustomSuffix("Scale/3.0")
 ```
 
 ---
@@ -600,7 +629,7 @@ await socket.disconnect()
 
 ## 10. CDN Media Layer (`BlazeCDNClient` & `BlazeImage`)
 
-`BlazeCDNClient` is **completely isolated** from `BlazeClient`—it maintains its own `URLSession` (`urlCache = nil` to avoid double disk caching alongside Nuke's `DataCache`), isolated CDN-only headers, request adapters, `401` refresh, retries, and LRU disk cache eviction.
+`BlazeCDNClient` is **completely isolated** from `BlazeClient`—configured via `BlazeCDNClientConfiguring` (or `BlazeCDNConfiguration`) with optional caching, bucketing, HTTP/3, retries, metrics, User-Agent, and OOM purging all OFF by default. It maintains its own `URLSession` (`urlCache = nil` to avoid double disk caching alongside Nuke's `DataCache`), isolated CDN-only headers, and shares the unified resilience engine for adapters, `401` refresh, retries, and LRU disk cache eviction.
 
 ```swift
 let cdnConfig = BlazeCDNConfiguration(
@@ -740,7 +769,7 @@ struct StaffBowApp: App {
 
 ## 12. Automatic OOM / Low-Memory Purging
 
-When `enableAutomaticMemoryWarningPurge` is `true` (default), both `BlazeClient` and `BlazeCDNClient` listen to `UIApplication.didReceiveMemoryWarningNotification` and kernel `DispatchSource` memory pressure events (`.warning` and `.critical`):
+When `enableAutomaticMemoryWarningPurge` is enabled (`true`, opt-in), both `BlazeClient` and `BlazeCDNClient` listen to `UIApplication.didReceiveMemoryWarningNotification` and kernel `DispatchSource` memory pressure events (`.warning` and `.critical`):
 
 | Layer | Purged Immediately on OOM / Manual Purge | Preserved on Disk |
 |---|---|---|

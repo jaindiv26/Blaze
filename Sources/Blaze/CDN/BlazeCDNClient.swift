@@ -29,8 +29,7 @@ private extension BlazeExecutionPriority {
 }
 
 /// Custom Nuke `DataLoading` adapter bridging `BlazeCDNClient`'s isolated `URLSession`,
-/// per-request execution priority, `requestAdapters`, single-flight `401` `authRefreshHandler`,
-/// exponential backoff retries, network auto-retries, and `BlazeMetricTracker` into Nuke's `ImagePipeline`.
+/// per-request execution priority, and shared `BlazeResilientExecutor` into Nuke's `ImagePipeline`.
 internal final class BlazeNukeDataLoader: DataLoading, @unchecked Sendable {
     private let defaultPriority: BlazeExecutionPriority
     private let executor: @Sendable (URLRequest, BlazeExecutionPriority) async throws -> (Data, HTTPURLResponse)
@@ -83,31 +82,29 @@ internal final class BlazeNukeDataLoader: DataLoading, @unchecked Sendable {
 }
 
 /// Dedicated, completely separate network layer for CDN media assets:
+/// - Configured via segregated `BlazeCDNClientConfiguring` with all optional features OFF by default
 /// - Own `URLSession` and own isolated headers (zero header bleed from API `BlazeClient`)
-/// - Nuke `ImagePipeline` for images (`DataCache` with `urlCache = nil` to avoid double disk writes;
-///   AVIF on iOS 18+, WebP below iOS 18, bucketing, sorted query params, capped bitmap decode concurrency)
+/// - Shares `BlazeResilientExecutor` (DRY retry, `401` single-flight refresh, adapters, metrics, interceptors)
+/// - Nuke `ImagePipeline` for images (AVIF on iOS 18+, WebP below iOS 18, optional bucketing & `DataCache`)
 /// - Animated `.gif` support via Nuke (`ImageContainer.data`)
 /// - `.mp4` (H.264 `avc1`), `.mp3`, `.pdf`/docs streamed directly to disk via `URLSessionDownloadTask`
-///   (zero full-file heap buffering during transfer; `.mappedIfSafe` / optional `nil` data reads)
-/// - Request adapters, single-flight `401` auth refresh, exponential/network retries, and metrics
-/// - Automatic OOM / low-memory warning purging of all in-memory assets while preserving disk cache
 public final class BlazeCDNClient: @unchecked Sendable {
     public static let didPurgeMemoryNotification = Notification.Name("BlazeCDNClientDidPurgeMemoryNotification")
 
-    public let configuration: BlazeCDNConfiguration
+    public let configuration: any BlazeCDNClientConfiguring
     public let hostManager: BlazeHostManager
-    public let userAgentProvider: BlazeUserAgentProvider
+    public let userAgentProvider: BlazeUserAgentProvider?
     public let imageCache: ImageCache
     public let imagePipeline: ImagePipeline
     public let imagePrefetcher: ImagePrefetcher
-    public let metrics: BlazeMetricTracker
+    public let metrics: any BlazeMetricsTracking
 
     private let session: URLSession
     private let trustDelegate: BlazeDefaultTrustDelegate
+    private let executor: BlazeResilientExecutor
     private let diskCacheDirectory: URL
     private let fileManager = FileManager.default
     private let cacheIOLock = BlazeLock<Void>(())
-    private let authCoordinator = BlazeAuthRefreshCoordinator()
     private let purgeCountLock = BlazeLock(0)
     private var memoryPressureMonitor: BlazeMemoryPressureMonitor?
 
@@ -116,27 +113,44 @@ public final class BlazeCDNClient: @unchecked Sendable {
         let etag: String?
     }
 
+    private struct DownloadOutcome: Sendable {
+        let wasNotModified: Bool
+        let headers: BlazeHeaders
+    }
+
     public init(
-        configuration: BlazeCDNConfiguration,
+        configuration: any BlazeCDNClientConfiguring,
+        circuitBreaker: (any BlazeCircuitBreaking)? = nil,
+        rateLimiter: (any BlazeRateLimiting)? = nil,
+        metricsTracker: (any BlazeMetricsTracking)? = nil,
         userAgentProvider: BlazeUserAgentProvider? = nil,
-        startNetworkMonitor: Bool = true
+        startNetworkMonitor: Bool = false
     ) {
         self.configuration = configuration
         self.hostManager = BlazeHostManager(baseURL: configuration.baseURL)
-        self.userAgentProvider = userAgentProvider ?? BlazeUserAgentProvider(
-            configuration: configuration.userAgentConfiguration,
-            startMonitoring: startNetworkMonitor
-        )
-        self.metrics = BlazeMetricTracker(
+
+        if let userAgentProvider {
+            self.userAgentProvider = userAgentProvider
+        } else if let uaConfig = configuration.userAgentConfiguration {
+            self.userAgentProvider = BlazeUserAgentProvider(
+                configuration: uaConfig,
+                startMonitoring: startNetworkMonitor
+            )
+        } else {
+            self.userAgentProvider = nil
+        }
+
+        let resolvedMetrics: any BlazeMetricsTracking = metricsTracker ?? BlazeMetricTracker(
             isEnabled: configuration.enableMetricsTracking,
             sinks: configuration.metricSinks
         )
+        self.metrics = resolvedMetrics
 
         let sessionConfig = URLSessionConfiguration.default
         sessionConfig.timeoutIntervalForRequest = configuration.requestTimeout
         sessionConfig.timeoutIntervalForResource = configuration.resourceTimeout
         sessionConfig.httpAdditionalHeaders = nil
-        // Disable URLCache when Nuke's DataCache is configured so image bytes are never double-cached on disk.
+        // Disable URLCache so image bytes are never double-cached on disk.
         sessionConfig.urlCache = nil
         if let protocolClasses = configuration.protocolClasses {
             sessionConfig.protocolClasses = protocolClasses
@@ -151,6 +165,28 @@ public final class BlazeCDNClient: @unchecked Sendable {
         let cdnSession = URLSession(configuration: sessionConfig, delegate: delegate, delegateQueue: queue)
         self.session = cdnSession
 
+        var resolvedInterceptors: [any BlazeInterceptor] = []
+        if configuration.enableInterceptorLogging {
+            let outputs = configuration.logOutputs.isEmpty ? [BlazeOSLogOutput()] : configuration.logOutputs
+            resolvedInterceptors.append(BlazeNetworkLogger(isEnabled: true, outputs: outputs))
+        }
+        resolvedInterceptors.append(contentsOf: configuration.interceptors)
+
+        let resilientExecutor = BlazeResilientExecutor(
+            baseURL: configuration.baseURL,
+            exponentialBackoffPolicy: configuration.exponentialBackoffPolicy,
+            networkRetryPolicy: configuration.networkRetryPolicy,
+            requestAdapters: configuration.requestAdapters,
+            authRefreshHandler: configuration.authRefreshHandler,
+            authCoordinator: BlazeAuthRefreshCoordinator(),
+            circuitBreaker: circuitBreaker,
+            rateLimiter: rateLimiter,
+            interceptors: resolvedInterceptors,
+            redactedQueryParameters: configuration.redactedQueryParameters,
+            metricsTracker: resolvedMetrics
+        )
+        self.executor = resilientExecutor
+
         let namespace = Self.sanitizedNamespace(configuration.diskCacheNamespace)
         let imgCache = ImageCache()
         imgCache.costLimit = configuration.memoryCacheSizeLimitBytes
@@ -164,33 +200,92 @@ public final class BlazeCDNClient: @unchecked Sendable {
         try? fileManager.createDirectory(at: dir, withIntermediateDirectories: true)
         self.diskCacheDirectory = dir
 
-        let authCoord = self.authCoordinator
-        let metricTracker = self.metrics
-        let config = configuration
-        let resilientExecutor: @Sendable (URLRequest, BlazeExecutionPriority) async throws -> (Data, HTTPURLResponse) = { req, reqPriority in
-            try await Self.executeResilientCDNDataTask(
-                req,
-                priority: reqPriority,
-                session: cdnSession,
-                configuration: config,
-                authCoordinator: authCoord,
-                metrics: metricTracker
-            )
+        let nukeExecutor: @Sendable (URLRequest, BlazeExecutionPriority) async throws -> (Data, HTTPURLResponse) = { req, reqPriority in
+            let requestID = UUID()
+            let targetURL = req.url ?? configuration.baseURL
+            let host = targetURL.host ?? ""
+            do {
+                let result = try await resilientExecutor.execute(
+                    requestID: requestID,
+                    method: .get,
+                    baseRequest: req,
+                    allowsRetry: true,
+                    allow304: false,
+                    captureBackendErrorBody: false
+                ) { adapted in
+                    let (data, response, rawMetrics) = try await Self.executeSingleDataTask(
+                        adapted,
+                        priority: reqPriority,
+                        session: cdnSession,
+                        delegate: delegate
+                    )
+                    let headers = BlazeHeaderExtractor.extract(from: response)
+                    if (200..<300).contains(response.statusCode) {
+                        return .success(
+                            (data, response),
+                            statusCode: response.statusCode,
+                            headers: headers,
+                            metrics: rawMetrics
+                        )
+                    }
+                    return .httpStatus(
+                        statusCode: response.statusCode,
+                        headers: headers,
+                        bodyData: data,
+                        metrics: rawMetrics
+                    )
+                }
+
+                guard case .success(let pair) = result.resolution else {
+                    throw BlazeError.invalidResponse
+                }
+                _ = await resilientExecutor.recordSuccess(
+                    requestID: requestID,
+                    method: .get,
+                    host: host,
+                    path: targetURL.path,
+                    statusCode: result.statusCode,
+                    initMs: 0,
+                    networkMs: result.networkTimeMs,
+                    parsingMs: 0,
+                    retryCount: result.retryCount,
+                    transport: result.transport,
+                    context: result.lastContext
+                )
+                return pair
+            } catch let failure as BlazeResilientFailure {
+                await resilientExecutor.recordFailure(
+                    context: failure.context,
+                    error: failure.error,
+                    initMs: 0,
+                    networkMs: failure.networkTimeMs,
+                    parsingMs: 0,
+                    retryCount: failure.retryCount,
+                    transport: failure.transport,
+                    host: failure.host,
+                    path: failure.path,
+                    method: .get
+                )
+                throw failure.error
+            }
         }
 
         let dataLoader = BlazeNukeDataLoader(
             defaultPriority: configuration.defaultExecutionPriority,
-            executor: resilientExecutor
+            executor: nukeExecutor
         )
         var pipelineConfig = ImagePipeline.Configuration(dataLoader: dataLoader)
-        pipelineConfig.imageCache = imgCache
+        pipelineConfig.imageCache = configuration.memoryCacheSizeLimitBytes > 0 ? imgCache : nil
         pipelineConfig.dataCachePolicy = .storeOriginalData
         // Cap concurrent image decoding operations to prevent RAM spikes on multi-core devices
         pipelineConfig.dataLoadingQueue.maxConcurrentOperationCount = 4
         pipelineConfig.imageDecodingQueue.maxConcurrentOperationCount = 2
-        if let dataCache = try? DataCache(name: "com.blaze.cdn.nukecache.\(namespace)") {
+        if configuration.diskCacheSizeLimitBytes > 0,
+           let dataCache = try? DataCache(name: "com.blaze.cdn.nukecache.\(namespace)") {
             dataCache.sizeLimit = configuration.diskCacheSizeLimitBytes
             pipelineConfig.dataCache = dataCache
+        } else {
+            pipelineConfig.dataCache = nil
         }
 
         let pipeline = ImagePipeline(configuration: pipelineConfig)
@@ -201,10 +296,12 @@ public final class BlazeCDNClient: @unchecked Sendable {
             maxConcurrentRequestCount: configuration.maxConcurrentPrefetches
         )
 
-        self.memoryPressureMonitor = BlazeMemoryPressureMonitor(
-            enabled: configuration.enableAutomaticMemoryWarningPurge
-        ) { [weak self] reason in
-            self?.purgeInMemoryAssets(reason: reason)
+        if configuration.enableAutomaticMemoryWarningPurge {
+            self.memoryPressureMonitor = BlazeMemoryPressureMonitor(enabled: true) { [weak self] reason in
+                self?.purgeInMemoryAssets(reason: reason)
+            }
+        } else {
+            self.memoryPressureMonitor = nil
         }
     }
 
@@ -300,7 +397,7 @@ public final class BlazeCDNClient: @unchecked Sendable {
         urlRequest.assumesHTTP3Capable = configuration.enableHTTP3
 
         var isolated = configuration.headers
-        if configuration.enableGlobalUserAgent, isolated["User-Agent"] == nil {
+        if let userAgentProvider, isolated["User-Agent"] == nil {
             isolated.set("User-Agent", value: userAgentProvider.userAgentString())
         }
         if let acceptHeader, isolated["Accept"] == nil, extraHeaders["Accept"] == nil {
@@ -630,34 +727,40 @@ public final class BlazeCDNClient: @unchecked Sendable {
         guard let url = urlRequest.url else {
             throw BlazeError.invalidURL("Missing CDN request URL")
         }
+
+        let cachingEnabled = configuration.diskCacheSizeLimitBytes > 0
         let targetFile = cachedFileURL(for: url, fileExtension: fileExtension)
-        let cachedMetadata: CacheMetadata? = cacheIOLock.withLock { _ in
-            guard fileManager.fileExists(atPath: targetFile.path) else {
-                return nil
+        let cachedMetadata: CacheMetadata? = cachingEnabled
+            ? cacheIOLock.withLock { _ in
+                guard fileManager.fileExists(atPath: targetFile.path) else {
+                    return nil
+                }
+                touchFile(targetFile)
+                return readMetadata(for: targetFile) ?? CacheMetadata(cachedAt: Date.distantPast, etag: nil)
             }
-            touchFile(targetFile)
-            return readMetadata(for: targetFile) ?? CacheMetadata(cachedAt: Date.distantPast, etag: nil)
-        }
+            : nil
 
         var outboundRequest = urlRequest
-        switch cachePolicy {
-        case .returnCacheDataElseLoad(let maxAge):
-            if let metadata = cachedMetadata {
-                if let maxAge {
-                    if Date().timeIntervalSince(metadata.cachedAt) <= maxAge {
+        if cachingEnabled {
+            switch cachePolicy {
+            case .returnCacheDataElseLoad(let maxAge):
+                if let metadata = cachedMetadata {
+                    if let maxAge {
+                        if Date().timeIntervalSince(metadata.cachedAt) <= maxAge {
+                            return (targetFile, true)
+                        }
+                    } else {
                         return (targetFile, true)
                     }
-                } else {
-                    return (targetFile, true)
                 }
-            }
-        case .reloadIgnoringCache:
-            break
-        case .revalidateETag:
-            if let metadata = cachedMetadata,
-               let etag = metadata.etag,
-               !etag.isEmpty {
-                outboundRequest.setValue(etag, forHTTPHeaderField: "If-None-Match")
+            case .reloadIgnoringCache:
+                break
+            case .revalidateETag:
+                if let metadata = cachedMetadata,
+                   let etag = metadata.etag,
+                   !etag.isEmpty {
+                    outboundRequest.setValue(etag, forHTTPHeaderField: "If-None-Match")
+                }
             }
         }
 
@@ -668,16 +771,12 @@ public final class BlazeCDNClient: @unchecked Sendable {
             }
         }
 
-        let downloadOutcome = try await Self.executeResilientCDNDownloadTask(
+        let allow304 = cachingEnabled && cachePolicy == .revalidateETag && cachedMetadata != nil
+        let downloadOutcome = try await executeResilientDownload(
             outboundRequest,
             destinationURL: stagingURL,
             priority: priority,
-            session: session,
-            delegate: trustDelegate,
-            configuration: configuration,
-            authCoordinator: authCoordinator,
-            metrics: metrics,
-            allow304: cachePolicy == .revalidateETag && cachedMetadata != nil
+            allow304: allow304
         )
 
         if downloadOutcome.wasNotModified, cachedMetadata != nil {
@@ -695,260 +794,99 @@ public final class BlazeCDNClient: @unchecked Sendable {
                 try fileManager.removeItem(at: targetFile)
             }
             try fileManager.moveItem(at: stagingURL, to: targetFile)
-            let etag = downloadOutcome.headers["ETag"]
-            writeMetadata(CacheMetadata(cachedAt: Date(), etag: etag), for: targetFile)
-            pruneBinaryDiskCacheIfNeeded(excluding: targetFile)
+            if cachingEnabled {
+                let etag = downloadOutcome.headers["ETag"]
+                writeMetadata(CacheMetadata(cachedAt: Date(), etag: etag), for: targetFile)
+                pruneBinaryDiskCacheIfNeeded(excluding: targetFile)
+            }
         }
         return (targetFile, false)
     }
 
-    // MARK: - Resilient CDN Execution
+    // MARK: - Resilient CDN Execution (Shared Executor)
 
-    private static func executeResilientCDNDataTask(
-        _ baseRequest: URLRequest,
-        priority: BlazeExecutionPriority,
-        session: URLSession,
-        configuration: BlazeCDNConfiguration,
-        authCoordinator: BlazeAuthRefreshCoordinator,
-        metrics: BlazeMetricTracker
-    ) async throws -> (Data, HTTPURLResponse) {
-        let requestID = UUID()
-        let start = ContinuousClock.now
-        var backendRetries = 0
-        var networkRetries = 0
-        var authRefreshes = 0
-        var totalRetries = 0
-        var attempt = 0
-
-        while true {
-            try Task.checkCancellation()
-            var adapted = baseRequest
-            let context = BlazeAdapterContext(requestID: requestID, method: .get, attempt: attempt)
-            for adapter in configuration.requestAdapters {
-                adapted = try await adapter.adapt(adapted, context: context)
-            }
-
-            do {
-                let (data, response) = try await executeSingleDataTask(adapted, priority: priority, session: session)
-
-                if (200..<300).contains(response.statusCode) {
-                    if configuration.enableMetricsTracking {
-                        let networkMs = start.duration(to: .now).milliseconds
-                        let targetURL = adapted.url ?? configuration.baseURL
-                        await metrics.record(
-                            BlazeAPIMetric(
-                                requestID: requestID,
-                                method: .get,
-                                host: targetURL.host ?? "",
-                                path: targetURL.path,
-                                statusCode: response.statusCode,
-                                outcome: .success,
-                                initTimeMs: 0,
-                                networkTimeMs: networkMs,
-                                parsingTimeMs: 0,
-                                renderingTimeMs: nil,
-                                retryCount: totalRetries
-                            )
-                        )
-                    }
-                    return (data, response)
-                }
-
-                let responseHeaders = BlazeClient.extractHeaders(from: response)
-                if let authHandler = configuration.authRefreshHandler,
-                   authHandler.shouldAttemptRefresh(
-                       statusCode: response.statusCode,
-                       headers: responseHeaders,
-                       attempt: authRefreshes
-                   ) {
-                    authRefreshes += 1
-                    totalRetries += 1
-                    attempt += 1
-                    try await authCoordinator.refreshIfNeeded(using: authHandler)
-                    continue
-                }
-
-                if configuration.enableExponentialBackoffRetry,
-                   configuration.exponentialBackoffPolicy.shouldRetry(
-                       statusCode: response.statusCode,
-                       currentAttempt: backendRetries
-                   ) {
-                    let wait = configuration.exponentialBackoffPolicy.delay(
-                        forRetryAttempt: backendRetries,
-                        retryAfterHeader: responseHeaders["Retry-After"]
-                    )
-                    backendRetries += 1
-                    totalRetries += 1
-                    attempt += 1
-                    if wait > 0 {
-                        try await Task.sleep(for: .seconds(wait))
-                    }
-                    continue
-                }
-
-                throw BlazeError.backendFailure(statusCode: response.statusCode, headers: responseHeaders, bodyData: data)
-            } catch {
-                let classified = BlazeError.classify(error)
-                if case .networkFailure(let urlError) = classified,
-                   configuration.enableNetworkAutoRetry,
-                   configuration.networkRetryPolicy.shouldRetry(error: urlError, currentAttempt: networkRetries) {
-                    networkRetries += 1
-                    totalRetries += 1
-                    attempt += 1
-                    if urlError.code == .notConnectedToInternet,
-                       configuration.networkRetryPolicy.waitForConnectivityBeforeRetry {
-                        try await BlazeConnectivityWaiter.waitUntilReachable(
-                            timeout: configuration.networkRetryPolicy.connectivityWaitTimeout
-                        )
-                    } else if configuration.networkRetryPolicy.delay > 0 {
-                        try await Task.sleep(for: .seconds(configuration.networkRetryPolicy.delay))
-                    }
-                    continue
-                }
-                throw classified
-            }
-        }
-    }
-
-    private struct DownloadOutcome: Sendable {
-        let wasNotModified: Bool
-        let headers: BlazeHeaders
-    }
-
-    private static func executeResilientCDNDownloadTask(
+    private func executeResilientDownload(
         _ baseRequest: URLRequest,
         destinationURL: URL,
         priority: BlazeExecutionPriority,
-        session: URLSession,
-        delegate: BlazeDefaultTrustDelegate,
-        configuration: BlazeCDNConfiguration,
-        authCoordinator: BlazeAuthRefreshCoordinator,
-        metrics: BlazeMetricTracker,
         allow304: Bool
     ) async throws -> DownloadOutcome {
         let requestID = UUID()
-        let start = ContinuousClock.now
-        var backendRetries = 0
-        var networkRetries = 0
-        var authRefreshes = 0
-        var totalRetries = 0
-        var attempt = 0
+        let targetURL = baseRequest.url ?? configuration.baseURL
+        let host = targetURL.host ?? ""
+        let cdnSession = self.session
+        let delegate = self.trustDelegate
 
-        while true {
-            try Task.checkCancellation()
-            var adapted = baseRequest
-            let context = BlazeAdapterContext(requestID: requestID, method: .get, attempt: attempt)
-            for adapter in configuration.requestAdapters {
-                adapted = try await adapter.adapt(adapted, context: context)
-            }
-
-            do {
-                let result = try await executeSingleDownloadTask(
-                    adapted,
-                    requestID: requestID,
-                    destinationURL: destinationURL,
-                    priority: priority,
-                    session: session,
-                    delegate: delegate
-                )
-                if configuration.enableMetricsTracking {
-                    let networkMs = start.duration(to: .now).milliseconds
-                    let targetURL = adapted.url ?? configuration.baseURL
-                    await metrics.record(
-                        BlazeAPIMetric(
-                            requestID: requestID,
-                            method: .get,
-                            host: targetURL.host ?? "",
-                            path: targetURL.path,
-                            statusCode: result.statusCode,
-                            outcome: .success,
-                            initTimeMs: 0,
-                            networkTimeMs: networkMs,
-                            parsingTimeMs: 0,
-                            renderingTimeMs: nil,
-                            retryCount: totalRetries
-                        )
+        do {
+            let result = try await executor.execute(
+                requestID: requestID,
+                method: .get,
+                baseRequest: baseRequest,
+                allowsRetry: true,
+                allow304: allow304,
+                captureBackendErrorBody: false
+            ) { adapted in
+                do {
+                    let dlResult = try await Self.executeSingleDownloadTask(
+                        adapted,
+                        requestID: requestID,
+                        destinationURL: destinationURL,
+                        priority: priority,
+                        session: cdnSession,
+                        delegate: delegate
+                    )
+                    return .success(
+                        dlResult.headers,
+                        statusCode: dlResult.statusCode,
+                        headers: dlResult.headers,
+                        metrics: nil
+                    )
+                } catch BlazeError.backendFailure(let statusCode, let responseHeaders, let bodyData) {
+                    return .httpStatus(
+                        statusCode: statusCode,
+                        headers: responseHeaders,
+                        bodyData: bodyData,
+                        metrics: nil
                     )
                 }
-                return DownloadOutcome(wasNotModified: false, headers: result.headers)
-            } catch let error as BlazeError {
-                if case .backendFailure(let statusCode, let responseHeaders, _) = error {
-                    if allow304 && statusCode == 304 {
-                        if configuration.enableMetricsTracking {
-                            let networkMs = start.duration(to: .now).milliseconds
-                            let targetURL = adapted.url ?? configuration.baseURL
-                            await metrics.record(
-                                BlazeAPIMetric(
-                                    requestID: requestID,
-                                    method: .get,
-                                    host: targetURL.host ?? "",
-                                    path: targetURL.path,
-                                    statusCode: 304,
-                                    outcome: .success,
-                                    initTimeMs: 0,
-                                    networkTimeMs: networkMs,
-                                    parsingTimeMs: 0,
-                                    renderingTimeMs: nil,
-                                    retryCount: totalRetries
-                                )
-                            )
-                        }
-                        return DownloadOutcome(wasNotModified: true, headers: responseHeaders)
-                    }
-
-                    if let authHandler = configuration.authRefreshHandler,
-                       authHandler.shouldAttemptRefresh(
-                           statusCode: statusCode,
-                           headers: responseHeaders,
-                           attempt: authRefreshes
-                       ) {
-                        authRefreshes += 1
-                        totalRetries += 1
-                        attempt += 1
-                        try await authCoordinator.refreshIfNeeded(using: authHandler)
-                        continue
-                    }
-
-                    if configuration.enableExponentialBackoffRetry,
-                       configuration.exponentialBackoffPolicy.shouldRetry(
-                           statusCode: statusCode,
-                           currentAttempt: backendRetries
-                       ) {
-                        let wait = configuration.exponentialBackoffPolicy.delay(
-                            forRetryAttempt: backendRetries,
-                            retryAfterHeader: responseHeaders["Retry-After"]
-                        )
-                        backendRetries += 1
-                        totalRetries += 1
-                        attempt += 1
-                        if wait > 0 {
-                            try await Task.sleep(for: .seconds(wait))
-                        }
-                        continue
-                    }
-                    throw error
-                }
-
-                if case .networkFailure(let urlError) = error,
-                   configuration.enableNetworkAutoRetry,
-                   configuration.networkRetryPolicy.shouldRetry(error: urlError, currentAttempt: networkRetries) {
-                    networkRetries += 1
-                    totalRetries += 1
-                    attempt += 1
-                    if urlError.code == .notConnectedToInternet,
-                       configuration.networkRetryPolicy.waitForConnectivityBeforeRetry {
-                        try await BlazeConnectivityWaiter.waitUntilReachable(
-                            timeout: configuration.networkRetryPolicy.connectivityWaitTimeout
-                        )
-                    } else if configuration.networkRetryPolicy.delay > 0 {
-                        try await Task.sleep(for: .seconds(configuration.networkRetryPolicy.delay))
-                    }
-                    continue
-                }
-                throw error
-            } catch {
-                throw BlazeError.classify(error)
             }
+
+            _ = await executor.recordSuccess(
+                requestID: requestID,
+                method: .get,
+                host: host,
+                path: targetURL.path,
+                statusCode: result.statusCode,
+                initMs: 0,
+                networkMs: result.networkTimeMs,
+                parsingMs: 0,
+                retryCount: result.retryCount,
+                transport: result.transport,
+                context: result.lastContext
+            )
+
+            switch result.resolution {
+            case .notModified:
+                return DownloadOutcome(wasNotModified: true, headers: result.headers)
+            case .success(let headers):
+                return DownloadOutcome(wasNotModified: false, headers: headers)
+            }
+        } catch let failure as BlazeResilientFailure {
+            await executor.recordFailure(
+                context: failure.context,
+                error: failure.error,
+                initMs: 0,
+                networkMs: failure.networkTimeMs,
+                parsingMs: 0,
+                retryCount: failure.retryCount,
+                transport: failure.transport,
+                host: failure.host,
+                path: failure.path,
+                method: .get
+            )
+            throw failure.error
+        } catch {
+            throw BlazeError.classify(error)
         }
     }
 
@@ -960,7 +898,7 @@ public final class BlazeCDNClient: @unchecked Sendable {
         session: URLSession,
         delegate: BlazeDefaultTrustDelegate
     ) async throws -> BlazeDownloadResult {
-        let taskHolder = BlazeLock<URLSessionDownloadTask?>(nil)
+        let taskHolder = BlazeTaskHolder<URLSessionDownloadTask>()
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
                 let dlTask = session.downloadTask(with: urlRequest)
@@ -972,23 +910,27 @@ public final class BlazeCDNClient: @unchecked Sendable {
                     continuation: continuation
                 )
                 delegate.registerDownload(forTaskIdentifier: dlTask.taskIdentifier, registration: reg)
-                taskHolder.setValue(dlTask)
+                taskHolder.register(dlTask)
                 dlTask.resume()
             }
         } onCancel: {
-            taskHolder.value?.cancel()
+            taskHolder.cancel()
         }
     }
 
     private static func executeSingleDataTask(
         _ urlRequest: URLRequest,
         priority: BlazeExecutionPriority,
-        session: URLSession
-    ) async throws -> (Data, HTTPURLResponse) {
-        let taskHolder = BlazeLock<URLSessionDataTask?>(nil)
+        session: URLSession,
+        delegate: BlazeDefaultTrustDelegate
+    ) async throws -> (Data, HTTPURLResponse, URLSessionTaskMetrics?) {
+        let taskHolder = BlazeTaskHolder<URLSessionDataTask>()
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
                 let task = session.dataTask(with: urlRequest) { data, response, error in
+                    let taskID = taskHolder.currentTask?.taskIdentifier ?? -1
+                    let collectedMetrics = taskID >= 0 ? delegate.consumeMetrics(forTaskIdentifier: taskID) : nil
+
                     if let error {
                         continuation.resume(throwing: BlazeError.classify(error))
                         return
@@ -997,14 +939,16 @@ public final class BlazeCDNClient: @unchecked Sendable {
                         continuation.resume(throwing: BlazeError.invalidResponse)
                         return
                     }
-                    continuation.resume(returning: (data ?? Data(), httpResponse))
+                    continuation.resume(returning: (data ?? Data(), httpResponse, collectedMetrics))
                 }
                 task.priority = priority.urlSessionTaskPriority
-                taskHolder.setValue(task)
+                taskHolder.register(task)
                 task.resume()
             }
         } onCancel: {
-            taskHolder.value?.cancel()
+            if let task = taskHolder.cancel() {
+                _ = delegate.consumeMetrics(forTaskIdentifier: task.taskIdentifier)
+            }
         }
     }
 

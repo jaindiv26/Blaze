@@ -100,7 +100,10 @@ struct BlazeV12FeaturesTests {
         let cdn = BlazeCDNClient(
             configuration: BlazeCDNConfiguration(
                 baseURL: URL(string: "https://\(cdnHost)")!,
+                bucketPolicy: .default,
                 diskCacheNamespace: namespace,
+                memoryCacheSizeLimitBytes: 32 * 1024 * 1024,
+                diskCacheSizeLimitBytes: 128 * 1024 * 1024,
                 enableAutomaticMemoryWarningPurge: true,
                 enableMetricsTracking: false,
                 protocolClasses: [MockURLProtocol.self]
@@ -115,6 +118,7 @@ struct BlazeV12FeaturesTests {
                 enableMetricsTracking: false,
                 enableInterceptorLogging: false,
                 defaultCachePolicy: .returnCacheDataElseLoad(maxAge: nil),
+                responseCacheMemoryLimitBytes: 16 * 1024 * 1024,
                 enableAutomaticMemoryWarningPurge: true,
                 protocolClasses: [MockURLProtocol.self]
             ),
@@ -316,7 +320,9 @@ struct BlazeV12FeaturesTests {
             configuration: BlazeConfiguration(
                 baseURL: URL(string: "https://\(host)")!,
                 enableInterceptorLogging: false,
+                enableExponentialBackoffRetry: true,
                 exponentialBackoffPolicy: BlazeExponentialBackoffPolicy(maxRetries: 2, baseDelay: 0.01, jitterFactor: 0),
+                responseCacheMemoryLimitBytes: 16 * 1024 * 1024,
                 protocolClasses: [MockURLProtocol.self]
             ),
             startNetworkMonitor: false

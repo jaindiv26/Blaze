@@ -43,6 +43,8 @@ struct BlazeRetryAndInterceptorTests {
         let client = BlazeClient(
             configuration: BlazeConfiguration(
                 baseURL: URL(string: "https://\(host)")!,
+                enableMetricsTracking: true,
+                enableInterceptorLogging: true,
                 enableExponentialBackoffRetry: true,
                 exponentialBackoffPolicy: BlazeExponentialBackoffPolicy(
                     maxRetries: 3,

@@ -1,0 +1,85 @@
+import Foundation
+
+// MARK: - Segregated CDN Configuration Protocols (Interface Segregation & Default-Off Capabilities)
+
+/// Basic CDN transport configuration — only essential connection properties are active by default.
+public protocol BlazeCDNBaseConfiguring: Sendable {
+    var baseURL: URL { get }
+    var headers: BlazeHeaders { get }
+    var requestTimeout: TimeInterval { get }
+    var resourceTimeout: TimeInterval { get }
+    var defaultExecutionPriority: BlazeExecutionPriority { get }
+    var protocolClasses: [AnyClass]? { get }
+    var sslPinningEnabled: Bool { get }
+}
+
+public extension BlazeCDNBaseConfiguring {
+    var headers: BlazeHeaders { BlazeHeaders() }
+    var requestTimeout: TimeInterval { 30 }
+    var resourceTimeout: TimeInterval { 120 }
+    var defaultExecutionPriority: BlazeExecutionPriority { .utility }
+    var protocolClasses: [AnyClass]? { nil }
+    var sslPinningEnabled: Bool { false }
+}
+
+/// Opt-in CDN image dimension bucketing (disabled by default).
+public protocol BlazeCDNImageBucketConfiguring: Sendable {
+    var bucketPolicy: BlazeImageBucketPolicy { get }
+}
+
+public extension BlazeCDNImageBucketConfiguring {
+    var bucketPolicy: BlazeImageBucketPolicy { .disabled }
+}
+
+/// Opt-in CDN memory and disk caching (`0` bytes and `.reloadIgnoringCache` by default).
+public protocol BlazeCDNCachingConfiguring: Sendable {
+    var defaultCachePolicy: BlazeCDNCachePolicy { get }
+    var diskCacheNamespace: String { get }
+    var memoryCacheSizeLimitBytes: Int { get }
+    var diskCacheSizeLimitBytes: Int { get }
+    var maxConcurrentPrefetches: Int { get }
+}
+
+public extension BlazeCDNCachingConfiguring {
+    var defaultCachePolicy: BlazeCDNCachePolicy { .reloadIgnoringCache }
+    var diskCacheNamespace: String { "default" }
+    var memoryCacheSizeLimitBytes: Int { 0 }
+    var diskCacheSizeLimitBytes: Int { 0 }
+    var maxConcurrentPrefetches: Int { 4 }
+}
+
+/// Video codec query parameterization for MP4 delivery.
+public protocol BlazeCDNVideoConfiguring: Sendable {
+    var mp4CodecQueryKey: String { get }
+    var mp4CodecQueryValue: String { get }
+}
+
+public extension BlazeCDNVideoConfiguring {
+    var mp4CodecQueryKey: String { "codec" }
+    var mp4CodecQueryValue: String { "h264" }
+}
+
+/// Opt-in CDN memory-warning purge (`false` by default).
+public protocol BlazeCDNResilienceConfiguring: Sendable {
+    var enableAutomaticMemoryWarningPurge: Bool { get }
+}
+
+public extension BlazeCDNResilienceConfiguring {
+    var enableAutomaticMemoryWarningPurge: Bool { false }
+}
+
+/// Composed configuration protocol for `BlazeCDNClient`.
+///
+/// Minimal adopters only need to provide `baseURL`; caching, retries, bucketing, HTTP/3,
+/// metrics, global User-Agent, and OOM memory-warning purging default to OFF.
+public protocol BlazeCDNClientConfiguring:
+    BlazeCDNBaseConfiguring,
+    BlazeCDNImageBucketConfiguring,
+    BlazeCDNCachingConfiguring,
+    BlazeCDNVideoConfiguring,
+    BlazeCDNResilienceConfiguring,
+    BlazeTransportProtocolConfiguring,
+    BlazeRetryConfiguring,
+    BlazeAuthConfiguring,
+    BlazeObservabilityConfiguring,
+    BlazeUserAgentConfiguring {}
