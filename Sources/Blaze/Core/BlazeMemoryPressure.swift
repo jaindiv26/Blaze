@@ -17,12 +17,14 @@ internal final class BlazeMemoryPressureMonitor: @unchecked Sendable {
     private let onPurge: @Sendable (BlazeMemoryPurgeReason) -> Void
     private let tokensLock = BlazeLock<[NSObjectProtocol]>([])
     private let pressureSource: (any DispatchSourceMemoryPressure)?
+    internal private(set) var pressureEventHandler: (@Sendable () -> Void)?
 
     init(enabled: Bool, onPurge: @escaping @Sendable (BlazeMemoryPurgeReason) -> Void) {
         self.onPurge = onPurge
 
         guard enabled else {
             self.pressureSource = nil
+            self.pressureEventHandler = nil
             return
         }
 
@@ -42,9 +44,13 @@ internal final class BlazeMemoryPressureMonitor: @unchecked Sendable {
             queue: DispatchQueue.global(qos: .utility)
         )
         self.pressureSource = source
-        source.setEventHandler { [weak self] in
+        self.pressureEventHandler = nil
+
+        let handler: @Sendable () -> Void = { [weak self] in
             self?.trigger(.systemMemoryPressure)
         }
+        self.pressureEventHandler = handler
+        source.setEventHandler(handler: handler)
         source.resume()
     }
 

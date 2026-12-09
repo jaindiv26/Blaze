@@ -5,7 +5,7 @@ import Network
 
 /// Controls how HTTP `3xx` redirects are handled by `URLSession`.
 public enum BlazeRedirectPolicy: Sendable, Equatable {
-    /// Standard `URLSession` redirect behavior.
+    /// Standard `URLSession` redirect behavior (strips sensitive auth/cookie headers on cross-host redirects).
     case followAll
     /// Follows redirects only when scheme & host remain unchanged; blocks cross-host redirects.
     case followSameHostOnly
@@ -23,21 +23,25 @@ public struct BlazeCircuitBreakerPolicy: Sendable, Equatable {
     public var cooldownDuration: TimeInterval
     /// Status codes considered upstream breaker failures.
     public var failureStatusCodes: Set<Int>
+    /// Number of consecutive successful probes required in `.halfOpen` before returning to `.closed`.
+    public var halfOpenSuccessThreshold: Int
 
     public init(
         failureThreshold: Int = 5,
         cooldownDuration: TimeInterval = 30.0,
-        failureStatusCodes: Set<Int> = [500, 502, 503, 504, 599]
+        failureStatusCodes: Set<Int> = [500, 502, 503, 504, 599],
+        halfOpenSuccessThreshold: Int = 1
     ) {
         self.failureThreshold = max(1, failureThreshold)
         self.cooldownDuration = max(0.05, cooldownDuration)
         self.failureStatusCodes = failureStatusCodes
+        self.halfOpenSuccessThreshold = max(1, halfOpenSuccessThreshold)
     }
 
     public static let `default` = BlazeCircuitBreakerPolicy()
 }
 
-/// Actor managing per-host circuit breaker state (`closed` / `open` / `halfOpen`).
+/// Actor managing per-host circuit breaker state (`closed` / `open` / `halfOpen`) using monotonic `ContinuousClock`.
 public actor BlazeCircuitBreaker: BlazeCircuitBreaking {
     public enum State: String, Sendable, Equatable {
         case closed
@@ -48,7 +52,9 @@ public actor BlazeCircuitBreaker: BlazeCircuitBreaking {
     private struct HostBucket {
         var state: State = .closed
         var consecutiveFailures: Int = 0
-        var openedAt: Date?
+        var openedAt: ContinuousClock.Instant?
+        var halfOpenProbeInFlight: Bool = false
+        var halfOpenSuccesses: Int = 0
     }
 
     public let policy: BlazeCircuitBreakerPolicy
@@ -63,7 +69,7 @@ public actor BlazeCircuitBreaker: BlazeCircuitBreaking {
         guard let bucket = buckets[key] else { return .closed }
         if bucket.state == .open,
            let openedAt = bucket.openedAt,
-           Date().timeIntervalSince(openedAt) >= policy.cooldownDuration {
+           ContinuousClock.now >= openedAt + .seconds(policy.cooldownDuration) {
             return .halfOpen
         }
         return bucket.state
@@ -78,33 +84,59 @@ public actor BlazeCircuitBreaker: BlazeCircuitBreaking {
             return
         case .open:
             if let openedAt = bucket.openedAt,
-               Date().timeIntervalSince(openedAt) >= policy.cooldownDuration {
+               ContinuousClock.now >= openedAt + .seconds(policy.cooldownDuration) {
                 bucket.state = .halfOpen
+                bucket.halfOpenProbeInFlight = true
+                bucket.halfOpenSuccesses = 0
                 buckets[key] = bucket
                 return
             }
             throw BlazeError.circuitBreakerOpen(host: host)
         case .halfOpen:
-            throw BlazeError.circuitBreakerOpen(host: host)
+            if bucket.halfOpenProbeInFlight {
+                throw BlazeError.circuitBreakerOpen(host: host)
+            }
+            bucket.halfOpenProbeInFlight = true
+            buckets[key] = bucket
         }
     }
 
     public func recordSuccess(for host: String) {
         let key = host.lowercased()
-        buckets[key] = HostBucket(state: .closed, consecutiveFailures: 0, openedAt: nil)
+        guard var bucket = buckets[key], bucket.state == .halfOpen else {
+            buckets[key] = HostBucket(state: .closed, consecutiveFailures: 0, openedAt: nil)
+            return
+        }
+        bucket.halfOpenSuccesses += 1
+        bucket.halfOpenProbeInFlight = false
+        if bucket.halfOpenSuccesses >= policy.halfOpenSuccessThreshold {
+            buckets[key] = HostBucket(state: .closed, consecutiveFailures: 0, openedAt: nil)
+        } else {
+            buckets[key] = bucket
+        }
     }
 
     public func recordFailure(for host: String, statusCode: Int?) {
         let key = host.lowercased()
         if let statusCode, !policy.failureStatusCodes.contains(statusCode) {
+            releaseProbe(for: host)
             return
         }
         var bucket = buckets[key] ?? HostBucket()
         bucket.consecutiveFailures += 1
+        bucket.halfOpenProbeInFlight = false
+        bucket.halfOpenSuccesses = 0
         if bucket.state == .halfOpen || bucket.consecutiveFailures >= policy.failureThreshold {
             bucket.state = .open
-            bucket.openedAt = Date()
+            bucket.openedAt = ContinuousClock.now
         }
+        buckets[key] = bucket
+    }
+
+    public func releaseProbe(for host: String) {
+        let key = host.lowercased()
+        guard var bucket = buckets[key], bucket.state == .halfOpen else { return }
+        bucket.halfOpenProbeInFlight = false
         buckets[key] = bucket
     }
 
@@ -140,38 +172,9 @@ public struct BlazeRateLimiterPolicy: Sendable, Equatable {
 
 /// Actor throttling outbound requests per host cleanly while respecting Task cancellation.
 public actor BlazeRateLimiter: BlazeRateLimiting {
-    private final class WaiterBox: @unchecked Sendable {
-        let id = UUID()
-        private let lock = BlazeLock<(resumed: Bool, continuation: CheckedContinuation<Void, Error>?)>((false, nil))
-
-        func attach(_ continuation: CheckedContinuation<Void, Error>) -> Bool {
-            lock.withLock { state in
-                if state.resumed {
-                    return false
-                }
-                state.continuation = continuation
-                return true
-            }
-        }
-
-        @discardableResult
-        func resume(with result: Result<Void, Error>) -> Bool {
-            let cont = lock.withLock { state -> CheckedContinuation<Void, Error>? in
-                if state.resumed { return nil }
-                state.resumed = true
-                let c = state.continuation
-                state.continuation = nil
-                return c
-            }
-            guard let cont else { return false }
-            cont.resume(with: result)
-            return true
-        }
-    }
-
     private struct HostState {
         var activeCount: Int = 0
-        var waiters: [WaiterBox] = []
+        var waiters: [CoalescedWaiter<Void>] = []
         var recentTimestamps: [ContinuousClock.Instant] = []
     }
 
@@ -189,16 +192,12 @@ public actor BlazeRateLimiter: BlazeRateLimiting {
         if let maxConcurrent = policy.maxConcurrentRequestsPerHost {
             while (states[key]?.activeCount ?? 0) >= maxConcurrent {
                 try Task.checkCancellation()
-                let waiter = WaiterBox()
+                let waiter = CoalescedWaiter<Void>()
                 try await withTaskCancellationHandler {
                     try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-                        if !waiter.attach(continuation) {
-                            continuation.resume(throwing: CancellationError())
-                            return
+                        waiter.attachOrCancel(continuation) {
+                            states[key]?.waiters.append(waiter)
                         }
-                        var state = states[key] ?? HostState()
-                        state.waiters.append(waiter)
-                        states[key] = state
                     }
                 } onCancel: {
                     waiter.resume(with: .failure(CancellationError()))
@@ -212,24 +211,27 @@ public actor BlazeRateLimiter: BlazeRateLimiting {
         states[key] = state
 
         // 2. Sliding-window rate gate (guaranteed release on any cancellation/error)
-        if let maxPerWindow = policy.maxRequestsPerWindow {
+        if let rawLimit = policy.maxRequestsPerWindow {
+            let maxPerWindow = max(1, rawLimit)
             do {
                 while true {
                     try Task.checkCancellation()
                     let now = ContinuousClock.now
                     let cutoff = now - .seconds(policy.windowDuration)
-                    var current = states[key] ?? HostState()
-                    current.recentTimestamps.removeAll { $0 < cutoff }
-                    if current.recentTimestamps.count < maxPerWindow {
-                        current.recentTimestamps.append(now)
-                        states[key] = current
-                        break
-                    }
-                    let earliest = current.recentTimestamps.first ?? now
-                    let sleepDuration = earliest + .seconds(policy.windowDuration) - now
-                    states[key] = current
-                    if sleepDuration > .zero {
-                        try await Task.sleep(for: sleepDuration)
+                    if var current = states[key] {
+                        current.recentTimestamps.removeAll { $0 < cutoff }
+                        if current.recentTimestamps.count < maxPerWindow {
+                            current.recentTimestamps.append(now)
+                            states[key] = current
+                            break
+                        }
+                        if let earliest = current.recentTimestamps.first {
+                            let sleepDuration = earliest + .seconds(policy.windowDuration) - now
+                            states[key] = current
+                            if sleepDuration > .zero {
+                                try await Task.sleep(for: sleepDuration)
+                            }
+                        }
                     }
                 }
             } catch {
@@ -245,11 +247,10 @@ public actor BlazeRateLimiter: BlazeRateLimiting {
         state.activeCount = max(0, state.activeCount - 1)
         while !state.waiters.isEmpty {
             let next = state.waiters.removeFirst()
-            states[key] = state
             if next.resume(with: .success(())) {
+                states[key] = state
                 return
             }
-            state = states[key] ?? state
         }
         states[key] = state
     }

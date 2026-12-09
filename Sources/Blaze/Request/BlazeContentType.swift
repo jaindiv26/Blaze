@@ -178,7 +178,7 @@ public struct BlazeJSONBodyEncoder: BlazeBodyEncoder {
         case .data(let raw):
             return raw
         case .fileURL(let url):
-            return try Data(contentsOf: url, options: [.mappedIfSafe])
+            return try Data(contentsOf: url)
         case .multipartParts:
             throw BlazeError.encodingFailed("Multipart parts cannot be encoded with JSON encoder.")
         }
@@ -187,6 +187,9 @@ public struct BlazeJSONBodyEncoder: BlazeBodyEncoder {
 
 public struct BlazeFormURLEncodedBodyEncoder: BlazeBodyEncoder {
     public let contentTypeHeader = "application/x-www-form-urlencoded; charset=utf-8"
+    private static let asciiFormUnreservedBytes = Set(
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._*".utf8
+    )
 
     public init() {}
 
@@ -215,7 +218,7 @@ public struct BlazeFormURLEncodedBodyEncoder: BlazeBodyEncoder {
             guard let dict = object as? [String: Any] else {
                 throw BlazeError.encodingFailed("Encodable value did not serialize to a top-level dictionary for form encoding.")
             }
-            pairs = dict.compactMap { key, raw in
+            pairs = try dict.compactMap { key, raw in
                 let stringVal: String?
                 switch raw {
                 case let s as String: stringVal = s
@@ -223,7 +226,9 @@ public struct BlazeFormURLEncodedBodyEncoder: BlazeBodyEncoder {
                     stringVal = b.boolValue ? "true" : "false"
                 case let n as NSNumber: stringVal = n.stringValue
                 case is NSNull: stringVal = nil
-                default: stringVal = String(describing: raw)
+                default:
+                    let nested = try JSONSerialization.data(withJSONObject: raw, options: [.sortedKeys])
+                    stringVal = String(decoding: nested, as: UTF8.self)
                 }
                 guard let resolved = stringVal,
                       !key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
@@ -237,7 +242,7 @@ public struct BlazeFormURLEncodedBodyEncoder: BlazeBodyEncoder {
         case .data(let raw):
             return raw
         case .fileURL(let url):
-            return try Data(contentsOf: url, options: [.mappedIfSafe])
+            return try Data(contentsOf: url)
         case .multipartParts:
             throw BlazeError.encodingFailed("Multipart parts cannot be encoded as form-urlencoded.")
         }
@@ -252,10 +257,18 @@ public struct BlazeFormURLEncodedBodyEncoder: BlazeBodyEncoder {
     }
 
     private static func formEscape(_ string: String) -> String {
-        var allowed = CharacterSet.alphanumerics
-        allowed.insert(charactersIn: "-._*")
-        return (string.addingPercentEncoding(withAllowedCharacters: allowed) ?? string)
-            .replacingOccurrences(of: "%20", with: "+")
+        var result = ""
+        result.reserveCapacity(string.utf8.count)
+        for byte in string.utf8 {
+            if byte == 0x20 {
+                result.append("+")
+            } else if asciiFormUnreservedBytes.contains(byte) {
+                result.append(Character(UnicodeScalar(byte)))
+            } else {
+                result.append(String(format: "%%%02X", byte))
+            }
+        }
+        return result
     }
 }
 
@@ -278,7 +291,7 @@ public struct BlazeMultipartBodyEncoder: BlazeBodyEncoder {
                 output.append(raw)
             case .fileURL(let url):
                 do {
-                    output.append(try Data(contentsOf: url, options: [.mappedIfSafe]))
+                    output.append(try Data(contentsOf: url))
                 } catch {
                     throw BlazeError.encodingFailed("Failed to read multipart file '\(url.lastPathComponent)': \(error.localizedDescription)")
                 }
@@ -307,6 +320,7 @@ public struct BlazeMultipartBodyEncoder: BlazeBodyEncoder {
 
         let lineBreakData = Data("\r\n".utf8)
         for part in parts {
+            try Task.checkCancellation()
             try handle.write(contentsOf: headerData(for: part))
             switch part.source {
             case .data(let raw):
@@ -323,6 +337,7 @@ public struct BlazeMultipartBodyEncoder: BlazeBodyEncoder {
                 let chunkSize = 64 * 1024
                 var buffer = [UInt8](repeating: 0, count: chunkSize)
                 while stream.hasBytesAvailable {
+                    try Task.checkCancellation()
                     let readCount = stream.read(&buffer, maxLength: chunkSize)
                     if readCount < 0 {
                         throw BlazeError.encodingFailed("Error streaming multipart file '\(url.lastPathComponent)'.")
@@ -393,7 +408,7 @@ public struct BlazePlainTextBodyEncoder: BlazeBodyEncoder {
         case .data(let raw):
             return raw
         case .fileURL(let url):
-            return try Data(contentsOf: url, options: [.mappedIfSafe])
+            return try Data(contentsOf: url)
         default:
             throw BlazeError.encodingFailed("Plain text encoder requires `.text`, `.data`, or `.fileURL`.")
         }
@@ -412,7 +427,7 @@ public struct BlazeRawDataBodyEncoder: BlazeBodyEncoder {
         case .text(let string):
             return Data(string.utf8)
         case .fileURL(let url):
-            return try Data(contentsOf: url, options: [.mappedIfSafe])
+            return try Data(contentsOf: url)
         default:
             throw BlazeError.encodingFailed("Raw data encoder requires `.data`, `.text`, or `.fileURL`.")
         }

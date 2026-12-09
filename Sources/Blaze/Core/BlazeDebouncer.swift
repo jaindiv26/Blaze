@@ -195,7 +195,7 @@ public actor BlazeDebouncer {
 
 /// Lock-protected single-shot continuation wrapper used by coalescers to guarantee
 /// immediate caller cancellation without leaking or double-resuming continuations.
-private final class CoalescedWaiter<Value: Sendable>: @unchecked Sendable {
+internal final class CoalescedWaiter<Value: Sendable>: @unchecked Sendable {
     let id = UUID()
     private let lock = BlazeLock<(resumed: Bool, continuation: CheckedContinuation<Value, Error>?)>((false, nil))
 
@@ -209,7 +209,19 @@ private final class CoalescedWaiter<Value: Sendable>: @unchecked Sendable {
         }
     }
 
-    func resume(with result: Result<Value, Error>) {
+    func attachOrCancel(
+        _ continuation: CheckedContinuation<Value, Error>,
+        onAttached: () -> Void = {}
+    ) {
+        if !attach(continuation) {
+            continuation.resume(throwing: CancellationError())
+            return
+        }
+        onAttached()
+    }
+
+    @discardableResult
+    func resume(with result: Result<Value, Error>) -> Bool {
         let continuation = lock.withLock { state -> CheckedContinuation<Value, Error>? in
             if state.resumed { return nil }
             state.resumed = true
@@ -217,16 +229,18 @@ private final class CoalescedWaiter<Value: Sendable>: @unchecked Sendable {
             state.continuation = nil
             return cont
         }
-        continuation?.resume(with: result)
+        guard let continuation else { return false }
+        continuation.resume(with: result)
+        return true
     }
 }
 
-/// Coalesces identical concurrent `GET` requests so multiple simultaneous callers share one network round-trip,
+/// Coalesces identical concurrent operations so multiple simultaneous callers share one network round-trip,
 /// while ensuring each individual caller respects its own `Task` cancellation immediately.
 internal actor BlazeInFlightCoalescer {
     private final class Slot<T: Sendable>: @unchecked Sendable {
         let id = UUID()
-        var waiters: [UUID: CoalescedWaiter<BlazeResponse<T>>] = [:]
+        var waiters: [UUID: CoalescedWaiter<T>] = [:]
         var task: Task<Void, Never>?
     }
 
@@ -235,8 +249,8 @@ internal actor BlazeInFlightCoalescer {
     func run<T: Sendable>(
         key: String,
         priority: TaskPriority = .utility,
-        operation: @escaping @Sendable () async throws -> BlazeResponse<T>
-    ) async throws -> BlazeResponse<T> {
+        operation: @escaping @Sendable () async throws -> T
+    ) async throws -> T {
         try Task.checkCancellation()
 
         let slot: Slot<T>
@@ -250,15 +264,15 @@ internal actor BlazeInFlightCoalescer {
             shouldStartTask = true
         }
 
-        let waiter = CoalescedWaiter<BlazeResponse<T>>()
+        let waiter = CoalescedWaiter<T>()
         slot.waiters[waiter.id] = waiter
 
         if shouldStartTask {
             let slotID = slot.id
             slot.task = Task.detached(priority: priority) { [weak self] in
                 do {
-                    let response = try await operation()
-                    await self?.complete(key: key, slotID: slotID, result: .success(response), as: T.self)
+                    let resultValue = try await operation()
+                    await self?.complete(key: key, slotID: slotID, result: .success(resultValue), as: T.self)
                 } catch {
                     await self?.complete(key: key, slotID: slotID, result: .failure(error), as: T.self)
                 }
@@ -267,9 +281,7 @@ internal actor BlazeInFlightCoalescer {
 
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
-                if !waiter.attach(continuation) {
-                    continuation.resume(throwing: CancellationError())
-                }
+                waiter.attachOrCancel(continuation)
             }
         } onCancel: {
             waiter.resume(with: .failure(CancellationError()))
@@ -280,7 +292,7 @@ internal actor BlazeInFlightCoalescer {
     private func complete<T: Sendable>(
         key: String,
         slotID: UUID,
-        result: Result<BlazeResponse<T>, Error>,
+        result: Result<T, Error>,
         as _: T.Type
     ) {
         guard let slot = inFlight[key] as? Slot<T>, slot.id == slotID else { return }
@@ -307,11 +319,23 @@ internal actor BlazeInFlightCoalescer {
     }
 }
 
-/// Ensures concurrent `401` failures coalesce into a single credential refresh call.
+/// Ensures concurrent `401` failures coalesce into a single credential refresh call
+/// and prevents stale in-flight `401` responses from triggering duplicate refreshes.
 internal actor BlazeAuthRefreshCoordinator {
     private var refreshTask: Task<Void, Error>?
+    private var generation: UInt64 = 0
 
-    func refreshIfNeeded(using handler: any BlazeAuthRefreshHandler) async throws {
+    var currentGeneration: UInt64 {
+        generation
+    }
+
+    func refreshIfNeeded(
+        using handler: any BlazeAuthRefreshHandler,
+        seenGeneration: UInt64? = nil
+    ) async throws {
+        if let seenGeneration, seenGeneration != generation {
+            return
+        }
         if let existing = refreshTask {
             return try await existing.value
         }
@@ -321,6 +345,7 @@ internal actor BlazeAuthRefreshCoordinator {
         refreshTask = task
         do {
             try await task.value
+            generation &+= 1
             refreshTask = nil
         } catch {
             refreshTask = nil

@@ -17,6 +17,24 @@ public struct BlazeExponentialBackoffPolicy: Sendable, Equatable {
     public var jitterFactor: Double
     /// Whether to honor server `Retry-After` response header (seconds or RFC 9110 HTTP-date).
     public var honorRetryAfterHeader: Bool
+    /// Optional upper cap specifically for `Retry-After` headers (`nil` uses `maxDelay`).
+    public var maxRetryAfterDelay: TimeInterval?
+
+    private static let cachedDateFormattersLock: BlazeLock<[DateFormatter]> = {
+        let formats = [
+            "EEE, dd MMM yyyy HH:mm:ss zzz",
+            "EEEE, dd-MMM-yy HH:mm:ss zzz",
+            "EEE MMM d HH:mm:ss yyyy"
+        ]
+        let formatters = formats.map { format -> DateFormatter in
+            let formatter = DateFormatter()
+            formatter.locale = Locale(identifier: "en_US_POSIX")
+            formatter.timeZone = TimeZone(secondsFromGMT: 0)
+            formatter.dateFormat = format
+            return formatter
+        }
+        return BlazeLock(formatters)
+    }()
 
     public init(
         retryableStatusCodes: Set<Int> = [408, 425, 429, 500, 502, 503, 504, 507, 509, 599],
@@ -25,7 +43,8 @@ public struct BlazeExponentialBackoffPolicy: Sendable, Equatable {
         multiplier: Double = 2.0,
         maxDelay: TimeInterval = 16.0,
         jitterFactor: Double = 0.15,
-        honorRetryAfterHeader: Bool = true
+        honorRetryAfterHeader: Bool = true,
+        maxRetryAfterDelay: TimeInterval? = nil
     ) {
         self.retryableStatusCodes = retryableStatusCodes
         self.maxRetries = max(0, maxRetries)
@@ -34,6 +53,7 @@ public struct BlazeExponentialBackoffPolicy: Sendable, Equatable {
         self.maxDelay = max(baseDelay, maxDelay)
         self.jitterFactor = min(max(0, jitterFactor), 1.0)
         self.honorRetryAfterHeader = honorRetryAfterHeader
+        self.maxRetryAfterDelay = maxRetryAfterDelay.map { max(0, $0) }
     }
 
     public static let `default` = BlazeExponentialBackoffPolicy()
@@ -50,7 +70,7 @@ public struct BlazeExponentialBackoffPolicy: Sendable, Equatable {
            let retryAfterHeader,
            let parsedDelay = Self.parseRetryAfter(retryAfterHeader, relativeTo: referenceDate),
            parsedDelay > 0 {
-            return min(parsedDelay, maxDelay)
+            return min(parsedDelay, maxRetryAfterDelay ?? maxDelay)
         }
 
         let exponential = min(baseDelay * pow(multiplier, Double(max(0, attemptIndex))), maxDelay)
@@ -70,21 +90,14 @@ public struct BlazeExponentialBackoffPolicy: Sendable, Equatable {
             return max(0, seconds)
         }
 
-        let formats = [
-            "EEE, dd MMM yyyy HH:mm:ss zzz",
-            "EEEE, dd-MMM-yy HH:mm:ss zzz",
-            "EEE MMM d HH:mm:ss yyyy"
-        ]
-        for format in formats {
-            let formatter = DateFormatter()
-            formatter.locale = Locale(identifier: "en_US_POSIX")
-            formatter.timeZone = TimeZone(secondsFromGMT: 0)
-            formatter.dateFormat = format
-            if let date = formatter.date(from: trimmed) {
-                return max(0, date.timeIntervalSince(now))
+        return cachedDateFormattersLock.withLock { formatters in
+            for formatter in formatters {
+                if let date = formatter.date(from: trimmed) {
+                    return max(0, date.timeIntervalSince(now))
+                }
             }
+            return nil
         }
-        return nil
     }
 }
 
@@ -132,35 +145,49 @@ public struct BlazeNetworkRetryPolicy: Sendable, Equatable {
 /// Waits asynchronously for `NWPathMonitor` to report `.satisfied` or times out/cancels cleanly.
 internal enum BlazeConnectivityWaiter {
     static func waitUntilReachable(timeout: TimeInterval, startMonitor: Bool = true) async throws {
-        try Task.checkCancellation()
-        guard timeout > 0 else { return }
+        guard timeout > 0 else {
+            try Task.checkCancellation()
+            return
+        }
 
         let monitor = NWPathMonitor()
         let queue = DispatchQueue(label: "com.blaze.connectivity.waiter", qos: .utility)
-        let stateLock = BlazeLock<(resumed: Bool, continuation: CheckedContinuation<Void, Error>?)>((false, nil))
+        let stateLock = BlazeLock<(
+            resumed: Bool,
+            continuation: CheckedContinuation<Void, Error>?,
+            timeoutWork: DispatchWorkItem?
+        )>((false, nil, nil))
 
         let finishOnce: @Sendable (Result<Void, Error>) -> Void = { result in
-            let continuation = stateLock.withLock { state -> CheckedContinuation<Void, Error>? in
-                if state.resumed { return nil }
+            let (continuation, timeoutWork) = stateLock.withLock { state -> (CheckedContinuation<Void, Error>?, DispatchWorkItem?) in
+                if state.resumed { return (nil, nil) }
                 state.resumed = true
                 let cont = state.continuation
+                let work = state.timeoutWork
                 state.continuation = nil
-                return cont
+                state.timeoutWork = nil
+                return (cont, work)
             }
+            timeoutWork?.cancel()
             monitor.cancel()
             continuation?.resume(with: result)
         }
 
         try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                let workItem = DispatchWorkItem {
+                    finishOnce(.success(()))
+                }
                 let shouldResumeCancelled = stateLock.withLock { state -> Bool in
                     if state.resumed {
                         return true
                     }
                     state.continuation = continuation
+                    state.timeoutWork = workItem
                     return false
                 }
                 if shouldResumeCancelled {
+                    workItem.cancel()
                     continuation.resume(throwing: CancellationError())
                     return
                 }
@@ -174,9 +201,7 @@ internal enum BlazeConnectivityWaiter {
                     monitor.start(queue: queue)
                 }
 
-                queue.asyncAfter(deadline: .now() + timeout) {
-                    finishOnce(.success(()))
-                }
+                queue.asyncAfter(deadline: .now() + timeout, execute: workItem)
             }
         } onCancel: {
             finishOnce(.failure(CancellationError()))

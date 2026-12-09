@@ -17,11 +17,7 @@ public enum BlazeImageFormat: String, Sendable, Equatable, CaseIterable {
 
     /// Returns `.avif` on iOS 18+ and `.webp` on iOS versions below 18.
     public static var preferredForCurrentOS: BlazeImageFormat {
-        if #available(iOS 18.0, *) {
-            return .avif
-        } else {
-            return .webp
-        }
+        preferred(forMajorOSVersion: ProcessInfo.processInfo.operatingSystemVersion.majorVersion)
     }
 
     /// Deterministic OS major version selector (`>= 18` -> `.avif`, `< 18` -> `.webp`).
@@ -89,7 +85,7 @@ public struct BlazeImageBucketPolicy: Sendable, Equatable {
 /// Concrete configuration struct conforming to `BlazeCDNClientConfiguring`.
 ///
 /// Strictly isolated from API `BlazeClient` configuration and headers.
-/// Only basic CDN transport is enabled by default; caching, bucketing, HTTP/3, retries,
+/// Only basic CDN transport is enabled by default; caching, bucketing, HTTP/3,
 /// global User-Agent, metrics, and OOM purging are OFF unless explicitly opted into.
 public struct BlazeCDNConfiguration: BlazeCDNClientConfiguring, Sendable {
     public var baseURL: URL
@@ -98,7 +94,9 @@ public struct BlazeCDNConfiguration: BlazeCDNClientConfiguring, Sendable {
     public var bucketPolicy: BlazeImageBucketPolicy
     public var defaultCachePolicy: BlazeCDNCachePolicy
     public var diskCacheNamespace: String
+    public var cacheKeyProvider: (@Sendable (URL) -> String)?
     public var enableHTTP3: Bool
+    public var disableHTTP3OnSimulator: Bool
     public var enableGlobalUserAgent: Bool
     public var userAgentConfigurationSetting: BlazeUserAgentConfiguration
     public var requestTimeout: TimeInterval
@@ -147,7 +145,9 @@ public struct BlazeCDNConfiguration: BlazeCDNClientConfiguring, Sendable {
         bucketPolicy: BlazeImageBucketPolicy = .disabled,
         defaultCachePolicy: BlazeCDNCachePolicy = .reloadIgnoringCache,
         diskCacheNamespace: String = "default",
+        cacheKeyProvider: (@Sendable (URL) -> String)? = nil,
         enableHTTP3: Bool = false,
+        disableHTTP3OnSimulator: Bool = true,
         enableGlobalUserAgent: Bool = false,
         userAgentConfiguration: BlazeUserAgentConfiguration = .default,
         requestTimeout: TimeInterval = 30,
@@ -174,7 +174,9 @@ public struct BlazeCDNConfiguration: BlazeCDNClientConfiguring, Sendable {
         self.bucketPolicy = bucketPolicy
         self.defaultCachePolicy = defaultCachePolicy
         self.diskCacheNamespace = diskCacheNamespace
+        self.cacheKeyProvider = cacheKeyProvider
         self.enableHTTP3 = enableHTTP3
+        self.disableHTTP3OnSimulator = disableHTTP3OnSimulator
         self.enableGlobalUserAgent = enableGlobalUserAgent
         self.userAgentConfigurationSetting = userAgentConfiguration
         self.requestTimeout = requestTimeout

@@ -38,6 +38,9 @@ public protocol BlazeCDNCachingConfiguring: Sendable {
     var memoryCacheSizeLimitBytes: Int { get }
     var diskCacheSizeLimitBytes: Int { get }
     var maxConcurrentPrefetches: Int { get }
+    /// Optional cache key mapper (e.g. stripping ephemeral signed query params `?token=...`)
+    /// so identical CDN assets share the same Nuke and binary disk cache entries.
+    var cacheKeyProvider: (@Sendable (URL) -> String)? { get }
 }
 
 public extension BlazeCDNCachingConfiguring {
@@ -46,6 +49,7 @@ public extension BlazeCDNCachingConfiguring {
     var memoryCacheSizeLimitBytes: Int { 0 }
     var diskCacheSizeLimitBytes: Int { 0 }
     var maxConcurrentPrefetches: Int { 4 }
+    var cacheKeyProvider: (@Sendable (URL) -> String)? { nil }
 }
 
 /// Video codec query parameterization for MP4 delivery.

@@ -48,13 +48,21 @@ public struct BlazePrefetchReport: Sendable, Equatable {
 /// Global CDN asset prefetch handler supporting:
 /// - **App launch prefetching** (`registerAppLaunchAssets` + `runAppLaunchPrefetch`)
 /// - **Action-driven prefetching** (`registerAction` + `triggerActionPrefetch`)
-/// - Single-flight deduplicated prefetching for images (Nuke `ImagePipeline`), GIFs, MP4s, MP3s, and PDFs/documents.
+/// - Bounded, single-flight deduplicated prefetching for images (Nuke `ImagePipeline`), GIFs, MP4s, MP3s, and PDFs/documents.
 public actor BlazeMediaPrefetchManager {
     public static let shared = BlazeMediaPrefetchManager()
+
+    private enum ResolvedPrefetchItem: Sendable {
+        case nuke(ImageRequest)
+        case mp4(BlazeMP4AssetRequest)
+        case mp3(BlazeMP3AssetRequest)
+        case document(BlazeDocumentRequest)
+    }
 
     private var client: BlazeCDNClient?
     private var actionRegistry: [BlazePrefetchAction: [BlazePrefetchAsset]] = [:]
     private var didRunLaunchPrefetch = false
+    private var activeTasks: [UUID: Task<BlazePrefetchReport, Never>] = [:]
 
     public init(client: BlazeCDNClient? = nil) {
         self.client = client
@@ -109,8 +117,8 @@ public actor BlazeMediaPrefetchManager {
         return await prefetch(assets, destination: destination, priority: priority)
     }
 
-    /// Prefetches a concrete batch of `BlazePrefetchAsset` items concurrently on background threads
-    /// without duplicate pipeline requests.
+    /// Prefetches a concrete batch of `BlazePrefetchAsset` items with concurrency bounded by
+    /// `client.configuration.maxConcurrentPrefetches` without duplicate pipeline requests.
     @discardableResult
     public func prefetch(
         _ assets: [BlazePrefetchAsset],
@@ -133,28 +141,29 @@ public actor BlazeMediaPrefetchManager {
         destination: BlazePrefetchDestination,
         priority: BlazeExecutionPriority
     ) async -> BlazePrefetchReport {
-        guard !assets.isEmpty else {
-            return BlazePrefetchReport(totalRequested: 0, succeeded: 0, failed: 0)
-        }
-
-        return await Task.detached(priority: priority.taskPriority) {
-            var nukeRequests: [ImageRequest] = []
-            var nonImageAssets: [BlazePrefetchAsset] = []
+        let maxConcurrent = max(1, client.configuration.maxConcurrentPrefetches)
+        let taskID = UUID()
+        let task = Task.detached(priority: priority.taskPriority) { () -> BlazePrefetchReport in
+            var workItems: [ResolvedPrefetchItem] = []
 
             for asset in assets {
                 switch asset {
                 case .image(let imgRequest):
                     if let prepared = try? client.makeNukeImageRequest(for: imgRequest) {
-                        nukeRequests.append(prepared.nukeRequest)
+                        workItems.append(.nuke(prepared.nukeRequest))
                     }
                 case .gif(let path, let query, let hostOverride):
                     if let baseURL = try? client.hostManager.resolveBaseURL(baseURLOverride: nil, hostOverride: hostOverride),
                        let url = try? query.buildURL(baseURL: baseURL, relativePath: path) {
                         let req = client.buildCDNURLRequest(url: url, acceptHeader: "image/gif,image/*;q=0.8")
-                        nukeRequests.append(ImageRequest(urlRequest: req, priority: priority.nukePriority))
+                        workItems.append(.nuke(ImageRequest(urlRequest: req, priority: priority.nukePriority)))
                     }
-                case .mp4, .mp3, .document:
-                    nonImageAssets.append(asset)
+                case .mp4(let mp4):
+                    workItems.append(.mp4(mp4))
+                case .mp3(let mp3):
+                    workItems.append(.mp3(mp3))
+                case .document(let doc):
+                    workItems.append(.document(doc))
                 }
             }
 
@@ -162,47 +171,25 @@ public actor BlazeMediaPrefetchManager {
             var failed = 0
 
             await withTaskGroup(of: Bool.self) { group in
-                for req in nukeRequests {
-                    group.addTask(priority: priority.taskPriority) {
-                        do {
-                            switch destination {
-                            case .diskCache:
-                                _ = try await client.imagePipeline.data(for: req)
-                            case .memoryCache:
-                                _ = try await client.imagePipeline.imageTask(with: req).response
-                            }
-                            return true
-                        } catch {
-                            return false
+                var iterator = workItems.makeIterator()
+                for _ in 0..<min(maxConcurrent, workItems.count) {
+                    if let item = iterator.next() {
+                        group.addTask(priority: priority.taskPriority) {
+                            await Self.runPrefetchItem(item, using: client, destination: destination)
                         }
                     }
                 }
 
-                for asset in nonImageAssets {
-                    group.addTask(priority: priority.taskPriority) {
-                        do {
-                            switch asset {
-                            case .mp4(let mp4):
-                                _ = try await client.loadMP4(mp4, downloadToDisk: true)
-                            case .mp3(let mp3):
-                                _ = try await client.loadMP3(mp3)
-                            case .document(let doc):
-                                _ = try await client.loadDocument(doc)
-                            case .image, .gif:
-                                break
-                            }
-                            return true
-                        } catch {
-                            return false
-                        }
-                    }
-                }
-
-                for await ok in group {
+                while let ok = await group.next() {
                     if ok {
                         succeeded += 1
                     } else {
                         failed += 1
+                    }
+                    if !Task.isCancelled, let nextItem = iterator.next() {
+                        group.addTask(priority: priority.taskPriority) {
+                            await Self.runPrefetchItem(nextItem, using: client, destination: destination)
+                        }
                     }
                 }
             }
@@ -212,7 +199,53 @@ public actor BlazeMediaPrefetchManager {
                 succeeded: succeeded,
                 failed: failed
             )
-        }.value
+        }
+
+        activeTasks[taskID] = task
+        defer { activeTasks.removeValue(forKey: taskID) }
+
+        return await withTaskCancellationHandler {
+            await task.value
+        } onCancel: {
+            task.cancel()
+        }
+    }
+
+    private static func runPrefetchItem(
+        _ item: ResolvedPrefetchItem,
+        using client: BlazeCDNClient,
+        destination: BlazePrefetchDestination
+    ) async -> Bool {
+        do {
+            try Task.checkCancellation()
+            switch item {
+            case .nuke(let req):
+                switch destination {
+                case .diskCache:
+                    _ = try await client.imagePipeline.data(for: req)
+                case .memoryCache:
+                    _ = try await client.imagePipeline.imageTask(with: req).response
+                }
+            case .mp4(let mp4):
+                _ = try await client.loadMP4(mp4, downloadToDisk: true)
+            case .mp3(let mp3):
+                _ = try await client.loadMP3(mp3)
+            case .document(let doc):
+                _ = try await client.loadDocument(doc)
+            }
+            return true
+        } catch {
+            return false
+        }
+    }
+
+    /// Cancels all currently running prefetch batches managed by this instance.
+    public func cancelAllPrefetches() {
+        let tasks = Array(activeTasks.values)
+        activeTasks.removeAll()
+        for task in tasks {
+            task.cancel()
+        }
     }
 
     public func registeredAssets(for action: BlazePrefetchAction) -> [BlazePrefetchAsset] {
@@ -220,6 +253,7 @@ public actor BlazeMediaPrefetchManager {
     }
 
     public func reset() {
+        cancelAllPrefetches()
         actionRegistry.removeAll()
         didRunLaunchPrefetch = false
     }

@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 /// Central network initializer struct conforming to `BlazeClientConfiguring`.
@@ -39,6 +40,8 @@ public struct BlazeConfiguration: BlazeClientConfiguring, Sendable {
     public var userAgentConfigurationSetting: BlazeUserAgentConfiguration
     /// Toggles HTTP/3 (`assumesHTTP3Capable = true`), falling back cleanly to HTTP/2.
     public var enableHTTP3: Bool
+    /// Suppresses HTTP/3 QUIC probing on iOS Simulator targets when no custom `URLProtocol` is registered.
+    public var disableHTTP3OnSimulator: Bool
     /// Toggles in-flight deduplication/coalescing for identical concurrent `GET` requests.
     public var enableRequestCoalescing: Bool
     /// Default debounce duration used when `sendDebounced` is called without an explicit interval.
@@ -53,6 +56,8 @@ public struct BlazeConfiguration: BlazeClientConfiguring, Sendable {
     public var responseCacheDiskLimitBytesSetting: Int
     /// Disk namespace separating API response caches across environments/tenants.
     public var responseCacheNamespace: String
+    /// Optional AES-GCM symmetric encryption key applied to persistent disk API cache files.
+    public var cacheEncryptionKey: SymmetricKey?
     /// Automatically purge all in-memory API caches when an OS memory / OOM warning fires.
     public var enableAutomaticMemoryWarningPurge: Bool
     /// HTTP redirect policy (`followAll`, `followSameHostOnly`, `deny`).
@@ -64,6 +69,8 @@ public struct BlazeConfiguration: BlazeClientConfiguring, Sendable {
     /// Optional background `URLSession` identifier (plus shared App Group container identifier).
     public var backgroundSessionIdentifier: String?
     public var sharedContainerIdentifier: String?
+    /// Invoked when a background download completes after app relaunch without an active in-memory handle.
+    public var onBackgroundDownloadCompleted: (@Sendable (BlazeDownloadResult) -> Void)?
     /// When `true`, non-2xx body bytes are attached to `BlazeError.backendFailure` for caller decoding (still never logged).
     public var captureBackendErrorBody: Bool
     /// Default execution priority (background queue & `URLSessionTask.priority`).
@@ -72,6 +79,8 @@ public struct BlazeConfiguration: BlazeClientConfiguring, Sendable {
     public var requestTimeout: TimeInterval
     /// Total resource timeout interval in seconds.
     public var resourceTimeout: TimeInterval
+    /// Configures `URLSessionConfiguration.waitsForConnectivity`.
+    public var waitsForConnectivity: Bool
     /// Custom `URLProtocol` classes (e.g., for offline mocking & tests).
     public var protocolClasses: [AnyClass]?
     /// Asynchronous request adapters invoked before every attempt (e.g., Bearer injection).
@@ -123,6 +132,7 @@ public struct BlazeConfiguration: BlazeClientConfiguring, Sendable {
         enableGlobalUserAgent: Bool = false,
         userAgentConfiguration: BlazeUserAgentConfiguration = .default,
         enableHTTP3: Bool = false,
+        disableHTTP3OnSimulator: Bool = true,
         enableRequestCoalescing: Bool = false,
         defaultDebounceInterval: Duration = .milliseconds(300),
         defaultCachePolicy: BlazeAPICachePolicy = .networkOnly,
@@ -130,16 +140,19 @@ public struct BlazeConfiguration: BlazeClientConfiguring, Sendable {
         enablePersistentResponseCache: Bool = false,
         responseCacheDiskLimitBytes: Int = 0,
         responseCacheNamespace: String = "default",
+        cacheEncryptionKey: SymmetricKey? = nil,
         enableAutomaticMemoryWarningPurge: Bool = false,
         redirectPolicy: BlazeRedirectPolicy = .followAll,
         circuitBreakerPolicy: BlazeCircuitBreakerPolicy? = nil,
         rateLimiterPolicy: BlazeRateLimiterPolicy? = nil,
         backgroundSessionIdentifier: String? = nil,
         sharedContainerIdentifier: String? = nil,
+        onBackgroundDownloadCompleted: (@Sendable (BlazeDownloadResult) -> Void)? = nil,
         captureBackendErrorBody: Bool = false,
         defaultPriority: BlazeExecutionPriority = .utility,
         requestTimeout: TimeInterval = 30,
         resourceTimeout: TimeInterval = 60,
+        waitsForConnectivity: Bool = false,
         protocolClasses: [AnyClass]? = nil,
         requestAdapters: [any BlazeRequestAdapter] = [],
         authRefreshHandler: (any BlazeAuthRefreshHandler)? = nil,
@@ -163,6 +176,7 @@ public struct BlazeConfiguration: BlazeClientConfiguring, Sendable {
         self.enableGlobalUserAgent = enableGlobalUserAgent
         self.userAgentConfigurationSetting = userAgentConfiguration
         self.enableHTTP3 = enableHTTP3
+        self.disableHTTP3OnSimulator = disableHTTP3OnSimulator
         self.enableRequestCoalescing = enableRequestCoalescing
         self.defaultDebounceInterval = defaultDebounceInterval
         self.defaultCachePolicy = defaultCachePolicy
@@ -170,16 +184,19 @@ public struct BlazeConfiguration: BlazeClientConfiguring, Sendable {
         self.enablePersistentResponseCache = enablePersistentResponseCache
         self.responseCacheDiskLimitBytesSetting = max(0, responseCacheDiskLimitBytes)
         self.responseCacheNamespace = responseCacheNamespace
+        self.cacheEncryptionKey = cacheEncryptionKey
         self.enableAutomaticMemoryWarningPurge = enableAutomaticMemoryWarningPurge
         self.redirectPolicy = redirectPolicy
         self.circuitBreakerPolicy = circuitBreakerPolicy
         self.rateLimiterPolicy = rateLimiterPolicy
         self.backgroundSessionIdentifier = backgroundSessionIdentifier
         self.sharedContainerIdentifier = sharedContainerIdentifier
+        self.onBackgroundDownloadCompleted = onBackgroundDownloadCompleted
         self.captureBackendErrorBody = captureBackendErrorBody
         self.defaultPriority = defaultPriority
         self.requestTimeout = requestTimeout
         self.resourceTimeout = resourceTimeout
+        self.waitsForConnectivity = waitsForConnectivity
         self.protocolClasses = protocolClasses
         self.requestAdapters = requestAdapters
         self.authRefreshHandler = authRefreshHandler

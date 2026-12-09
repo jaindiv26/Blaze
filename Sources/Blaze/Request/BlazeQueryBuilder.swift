@@ -2,17 +2,23 @@ import Foundation
 
 /// Fluent builder-pattern utility for constructing URL paths and query parameters.
 ///
-/// Automatically drops empty key or empty value pairs and sorts query items
-/// alphabetically by `(name, value)` to maximize CDN/HTTP cache hit rates.
+/// Automatically drops empty key or empty value pairs (unless added via `addingFlag`)
+/// and sorts query items alphabetically by `(name, value)` to maximize CDN/HTTP cache hit rates.
 public struct BlazeQueryBuilder: Sendable, Equatable {
+    private static let allowedQueryComponentBytes = Set(
+        "-./0123456789?ABCDEFGHIJKLMNOPQRSTUVWXYZ_abcdefghijklmnopqrstuvwxyz~".utf8
+    )
+
     private var pathSegments: [String]
-    private var items: [String: [String]]
+    private var items: [String: [String?]]
+    private var overriddenKeys: Set<String>
 
     public init(pathSegments: [String] = []) {
         self.pathSegments = pathSegments
             .map { $0.trimmingCharacters(in: CharacterSet(charactersIn: "/")) }
             .filter { !$0.isEmpty }
         self.items = [:]
+        self.overriddenKeys = []
     }
 
     /// Appends a path segment using the builder pattern. Empty segments are ignored.
@@ -53,6 +59,17 @@ public struct BlazeQueryBuilder: Sendable, Equatable {
         return copy
     }
 
+    /// Adds a valueless flag query parameter (serialized as `?flag` without `=`).
+    @discardableResult
+    public func addingFlag(_ key: String) -> BlazeQueryBuilder {
+        let trimmedKey = key.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedKey.isEmpty else { return self }
+
+        var copy = self
+        copy.items[trimmedKey, default: []].append(nil)
+        return copy
+    }
+
     /// Adds a `LosslessStringConvertible` query value if non-nil and non-empty.
     @discardableResult
     public func adding<T: LosslessStringConvertible>(_ key: String, _ value: T?) -> BlazeQueryBuilder {
@@ -60,13 +77,15 @@ public struct BlazeQueryBuilder: Sendable, Equatable {
         return adding(key, String(value))
     }
 
-    /// Replaces any existing values for `key` with `value` (or removes `key` if nil/empty).
+    /// Replaces any existing values (including parameters present in `baseURL` or `relativePath`)
+    /// for `key` with `value`, or removes `key` if `value` is `nil`/empty.
     @discardableResult
     public func setting(_ key: String, _ value: String?) -> BlazeQueryBuilder {
         let trimmedKey = key.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedKey.isEmpty else { return self }
 
         var copy = self
+        copy.overriddenKeys.insert(trimmedKey)
         copy.items.removeValue(forKey: trimmedKey)
         guard let rawValue = value,
               !rawValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
@@ -91,19 +110,30 @@ public struct BlazeQueryBuilder: Sendable, Equatable {
     public func merging(_ other: BlazeQueryBuilder) -> BlazeQueryBuilder {
         var copy = self
         copy.pathSegments.append(contentsOf: other.pathSegments)
+        copy.overriddenKeys.formUnion(other.overriddenKeys)
+        for overridden in other.overriddenKeys {
+            copy.items.removeValue(forKey: overridden)
+        }
         for (key, values) in other.items {
             for value in values {
-                copy = copy.adding(key, value)
+                if let value {
+                    copy = copy.adding(key, value)
+                } else {
+                    copy = copy.addingFlag(key)
+                }
             }
         }
         return copy
     }
 
-    /// Removes all values for the given key.
+    /// Removes all values for the given key (including parameters inherited from `baseURL` or `relativePath`).
     @discardableResult
     public func removing(key: String) -> BlazeQueryBuilder {
+        let trimmedKey = key.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedKey.isEmpty else { return self }
         var copy = self
-        copy.items.removeValue(forKey: key.trimmingCharacters(in: .whitespacesAndNewlines))
+        copy.overriddenKeys.insert(trimmedKey)
+        copy.items.removeValue(forKey: trimmedKey)
         return copy
     }
 
@@ -115,13 +145,10 @@ public struct BlazeQueryBuilder: Sendable, Equatable {
 
     /// Returns deterministically sorted `URLQueryItem`s with all empty key/value pairs removed.
     public var sortedQueryItems: [URLQueryItem] {
-        var flattened: [(name: String, value: String)] = []
+        var flattened: [(name: String, value: String?)] = []
         for (key, values) in items {
-            let trimmedKey = key.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !trimmedKey.isEmpty else { continue }
             for value in values {
-                guard !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { continue }
-                flattened.append((trimmedKey, value))
+                flattened.append((key, value))
             }
         }
         return flattened
@@ -129,7 +156,7 @@ public struct BlazeQueryBuilder: Sendable, Equatable {
                 if $0.name != $1.name {
                     return $0.name < $1.name
                 }
-                return $0.value < $1.value
+                return ($0.value ?? "") < ($1.value ?? "")
             }
             .map { URLQueryItem(name: $0.name, value: $0.value) }
     }
@@ -143,7 +170,7 @@ public struct BlazeQueryBuilder: Sendable, Equatable {
     }
 
     /// Applies the built path segments and sorted query parameters onto `baseURL` + `relativePath`.
-    /// Preserves both `baseURL`'s path prefix and any existing query parameters on `baseURL` or `relativePath`.
+    /// Preserves `baseURL`'s path prefix, trailing slash intent, and non-overridden query parameters.
     public func buildURL(baseURL: URL, relativePath: String) throws -> URL {
         guard var baseComponents = URLComponents(url: baseURL, resolvingAgainstBaseURL: false) else {
             throw BlazeError.invalidURL(baseURL.absoluteString)
@@ -166,41 +193,61 @@ public struct BlazeQueryBuilder: Sendable, Equatable {
         if combinedSegments.isEmpty {
             baseComponents.path = baseComponents.path.hasPrefix("/") ? "/" : ""
         } else {
-            baseComponents.path = "/" + combinedSegments.joined(separator: "/")
+            let preserveTrailingSlash = builderSegments.isEmpty && (
+                relativeComponents.path.hasSuffix("/") ||
+                (relativeComponents.path.isEmpty && baseComponents.path.hasSuffix("/"))
+            )
+            baseComponents.path = "/" + combinedSegments.joined(separator: "/") + (preserveTrailingSlash ? "/" : "")
         }
 
-        var merged = self
+        var merged = BlazeQueryBuilder()
         if let baseQueryItems = baseComponents.queryItems {
-            for item in baseQueryItems {
-                merged = merged.adding(item.name, item.value)
+            for item in baseQueryItems where !overriddenKeys.contains(item.name) {
+                merged = item.value == nil
+                    ? merged.addingFlag(item.name)
+                    : merged.adding(item.name, item.value)
             }
         }
         if let relativeQueryItems = relativeComponents.queryItems {
-            for item in relativeQueryItems {
-                merged = merged.adding(item.name, item.value)
+            for item in relativeQueryItems where !overriddenKeys.contains(item.name) {
+                merged = item.value == nil
+                    ? merged.addingFlag(item.name)
+                    : merged.adding(item.name, item.value)
             }
         }
+        merged = merged.merging(self)
 
         let sorted = merged.sortedQueryItems
         baseComponents.percentEncodedQuery = sorted.isEmpty ? nil : Self.percentEncodeQueryItems(sorted)
 
-        guard let finalURL = baseComponents.url else {
-            throw BlazeError.invalidURL("\(baseURL.absoluteString)/\(relativePath)")
-        }
-        return finalURL
+        return Self.resolveURL(from: baseComponents, fallback: baseURL)
+    }
+
+    internal static func resolveURL(from components: URLComponents, fallback: URL) -> URL {
+        components.url ?? fallback
     }
 
     private static func percentEncodeQueryItems(_ items: [URLQueryItem]) -> String {
         items.map { item in
             let name = escapeComponent(item.name)
-            let value = escapeComponent(item.value ?? "")
+            guard let rawValue = item.value else {
+                return name
+            }
+            let value = escapeComponent(rawValue)
             return "\(name)=\(value)"
         }.joined(separator: "&")
     }
 
     private static func escapeComponent(_ string: String) -> String {
-        var allowed = CharacterSet.urlQueryAllowed
-        allowed.remove(charactersIn: ":#[]@!$&'()*+,;=")
-        return string.addingPercentEncoding(withAllowedCharacters: allowed) ?? string
+        var encoded = ""
+        encoded.reserveCapacity(string.utf8.count)
+        for byte in string.utf8 {
+            if allowedQueryComponentBytes.contains(byte) {
+                encoded.append(Character(UnicodeScalar(byte)))
+            } else {
+                encoded.append(String(format: "%%%02X", byte))
+            }
+        }
+        return encoded
     }
 }

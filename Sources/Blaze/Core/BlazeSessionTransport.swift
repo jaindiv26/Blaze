@@ -3,7 +3,11 @@ import Foundation
 /// Utility for extracting normalized `BlazeHeaders` from `HTTPURLResponse` or raw header dictionaries.
 internal enum BlazeHeaderExtractor {
     static func extract(from response: HTTPURLResponse) -> BlazeHeaders {
-        extract(from: response.allHeaderFields as? [String: String])
+        var headers = BlazeHeaders()
+        for (rawKey, rawValue) in response.allHeaderFields {
+            headers.set(String(describing: rawKey), value: String(describing: rawValue))
+        }
+        return headers
     }
 
     static func extract(from fields: [String: String]?) -> BlazeHeaders {
@@ -84,10 +88,40 @@ public final class BlazeHostManager: @unchecked Sendable {
 
 /// URLSession delegate guaranteeing NO SSL pinning (standard OS TLS validation only),
 /// while handling metrics collection, upload/download progress, redirect policies,
-/// byte streaming (`dataTask`), file downloads (`downloadTask`), and background session events.
+/// delegate-based uploads (foreground & background sessions), byte streaming, file downloads, and background session events.
 internal final class BlazeDefaultTrustDelegate: NSObject, URLSessionDelegate, URLSessionTaskDelegate, URLSessionDataDelegate, URLSessionDownloadDelegate, @unchecked Sendable {
+    private static let sensitiveRedirectHeaders = [
+        "authorization",
+        "proxy-authorization",
+        "cookie",
+        "x-api-key"
+    ]
+
     struct StreamRegistration: Sendable {
         let continuation: AsyncThrowingStream<Data, Error>.Continuation
+        let requiredContentTypePrefix: String?
+    }
+
+    final class UploadRegistration: @unchecked Sendable {
+        var response: HTTPURLResponse?
+        var data = Data()
+        private let continuationLock: BlazeLock<CheckedContinuation<(data: Data, response: HTTPURLResponse, metrics: URLSessionTaskMetrics?), Error>?>
+
+        init(continuation: CheckedContinuation<(data: Data, response: HTTPURLResponse, metrics: URLSessionTaskMetrics?), Error>) {
+            self.continuationLock = BlazeLock(continuation)
+        }
+
+        @discardableResult
+        func resume(with result: Result<(data: Data, response: HTTPURLResponse, metrics: URLSessionTaskMetrics?), Error>) -> Bool {
+            let continuation = continuationLock.withLock { current -> CheckedContinuation<(data: Data, response: HTTPURLResponse, metrics: URLSessionTaskMetrics?), Error>? in
+                let taken = current
+                current = nil
+                return taken
+            }
+            guard let continuation else { return false }
+            continuation.resume(with: result)
+            return true
+        }
     }
 
     final class DownloadRegistration: @unchecked Sendable {
@@ -122,14 +156,20 @@ internal final class BlazeDefaultTrustDelegate: NSObject, URLSessionDelegate, UR
     }
 
     private let redirectPolicy: BlazeRedirectPolicy
+    private let onBackgroundDownloadCompleted: (@Sendable (BlazeDownloadResult) -> Void)?
     private let metricsByTaskID = BlazeLock<[Int: URLSessionTaskMetrics]>([:])
     private let progressHandlersByTaskID = BlazeLock<[Int: @Sendable (BlazeTransferProgress) -> Void]>([:])
     private let streamByTaskID = BlazeLock<[Int: StreamRegistration]>([:])
+    private let uploadByTaskID = BlazeLock<[Int: UploadRegistration]>([:])
     private let downloadByTaskID = BlazeLock<[Int: DownloadRegistration]>([:])
     private let backgroundHandlerLock = BlazeLock<(@Sendable () -> Void)?>(nil)
 
-    init(redirectPolicy: BlazeRedirectPolicy = .followAll) {
+    init(
+        redirectPolicy: BlazeRedirectPolicy = .followAll,
+        onBackgroundDownloadCompleted: (@Sendable (BlazeDownloadResult) -> Void)? = nil
+    ) {
         self.redirectPolicy = redirectPolicy
+        self.onBackgroundDownloadCompleted = onBackgroundDownloadCompleted
     }
 
     func setBackgroundCompletionHandler(_ handler: @escaping @Sendable () -> Void) {
@@ -150,13 +190,30 @@ internal final class BlazeDefaultTrustDelegate: NSObject, URLSessionDelegate, UR
 
     func registerStream(
         forTaskIdentifier identifier: Int,
+        requiredContentTypePrefix: String? = nil,
         continuation: AsyncThrowingStream<Data, Error>.Continuation
     ) {
-        streamByTaskID.withLock { $0[identifier] = StreamRegistration(continuation: continuation) }
+        streamByTaskID.withLock {
+            $0[identifier] = StreamRegistration(
+                continuation: continuation,
+                requiredContentTypePrefix: requiredContentTypePrefix?.lowercased()
+            )
+        }
     }
 
     func removeStream(forTaskIdentifier identifier: Int) {
         _ = streamByTaskID.withLock { $0.removeValue(forKey: identifier) }
+    }
+
+    func registerUpload(
+        forTaskIdentifier identifier: Int,
+        registration: UploadRegistration
+    ) {
+        uploadByTaskID.withLock { $0[identifier] = registration }
+    }
+
+    func removeUpload(forTaskIdentifier identifier: Int) -> UploadRegistration? {
+        uploadByTaskID.withLock { $0.removeValue(forKey: identifier) }
     }
 
     func registerDownload(
@@ -194,21 +251,29 @@ internal final class BlazeDefaultTrustDelegate: NSObject, URLSessionDelegate, UR
         newRequest request: URLRequest,
         completionHandler: @escaping @Sendable (URLRequest?) -> Void
     ) {
+        let origScheme = task.originalRequest?.url?.scheme?.lowercased()
+        let origHost = task.originalRequest?.url?.host?.lowercased()
+        let newScheme = request.url?.scheme?.lowercased()
+        let newHost = request.url?.host?.lowercased()
+        let isSameOrigin = (origScheme == newScheme && origHost == newHost)
+
         switch redirectPolicy {
         case .followAll:
-            completionHandler(request)
+            if isSameOrigin {
+                completionHandler(request)
+            } else {
+                var sanitized = request
+                if let fields = sanitized.allHTTPHeaderFields {
+                    for key in fields.keys where Self.sensitiveRedirectHeaders.contains(key.lowercased()) {
+                        sanitized.setValue(nil, forHTTPHeaderField: key)
+                    }
+                }
+                completionHandler(sanitized)
+            }
         case .deny:
             completionHandler(nil)
         case .followSameHostOnly:
-            let origScheme = task.originalRequest?.url?.scheme?.lowercased()
-            let origHost = task.originalRequest?.url?.host?.lowercased()
-            let newScheme = request.url?.scheme?.lowercased()
-            let newHost = request.url?.host?.lowercased()
-            if origScheme == newScheme && origHost == newHost {
-                completionHandler(request)
-            } else {
-                completionHandler(nil)
-            }
+            completionHandler(isSameOrigin ? request : nil)
         }
     }
 
@@ -236,7 +301,7 @@ internal final class BlazeDefaultTrustDelegate: NSObject, URLSessionDelegate, UR
         ))
     }
 
-    // MARK: Byte Streaming Delegate
+    // MARK: Data / Upload / Streaming Delegate
 
     func urlSession(
         _ session: URLSession,
@@ -244,6 +309,12 @@ internal final class BlazeDefaultTrustDelegate: NSObject, URLSessionDelegate, UR
         didReceive response: URLResponse,
         completionHandler: @escaping @Sendable (URLSession.ResponseDisposition) -> Void
     ) {
+        if let uploadReg = uploadByTaskID.value[dataTask.taskIdentifier] {
+            uploadReg.response = response as? HTTPURLResponse
+            completionHandler(.allow)
+            return
+        }
+
         guard let reg = streamByTaskID.value[dataTask.taskIdentifier] else {
             completionHandler(.allow)
             return
@@ -263,10 +334,24 @@ internal final class BlazeDefaultTrustDelegate: NSObject, URLSessionDelegate, UR
             completionHandler(.cancel)
             return
         }
+        if let requiredPrefix = reg.requiredContentTypePrefix {
+            let headers = BlazeHeaderExtractor.extract(from: httpResponse)
+            if let contentType = headers["Content-Type"]?.lowercased(),
+               !contentType.hasPrefix(requiredPrefix) {
+                streamByTaskID.withLock { _ = $0.removeValue(forKey: dataTask.taskIdentifier) }
+                reg.continuation.finish(throwing: BlazeError.invalidResponse)
+                completionHandler(.cancel)
+                return
+            }
+        }
         completionHandler(.allow)
     }
 
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+        if let uploadReg = uploadByTaskID.value[dataTask.taskIdentifier] {
+            uploadReg.data.append(data)
+            return
+        }
         if let reg = streamByTaskID.value[dataTask.taskIdentifier] {
             reg.continuation.yield(data)
         }
@@ -297,7 +382,26 @@ internal final class BlazeDefaultTrustDelegate: NSObject, URLSessionDelegate, UR
         didFinishDownloadingTo location: URL
     ) {
         let registration = downloadByTaskID.withLock { $0.removeValue(forKey: downloadTask.taskIdentifier) }
-        guard let registration else { return }
+
+        guard let registration else {
+            if let desc = downloadTask.taskDescription,
+               let fallbackDest = URL(string: desc),
+               fallbackDest.isFileURL,
+               let httpResponse = downloadTask.response as? HTTPURLResponse,
+               (200..<300).contains(httpResponse.statusCode) {
+                if (try? Self.moveDownloadedFile(from: location, to: fallbackDest)) != nil {
+                    let result = BlazeDownloadResult(
+                        requestID: UUID(),
+                        fileURL: fallbackDest,
+                        statusCode: httpResponse.statusCode,
+                        headers: BlazeHeaderExtractor.extract(from: httpResponse),
+                        sourceURL: httpResponse.url
+                    )
+                    onBackgroundDownloadCompleted?(result)
+                }
+            }
+            return
+        }
 
         guard let httpResponse = downloadTask.response as? HTTPURLResponse else {
             registration.resume(with: .failure(BlazeError.invalidResponse))
@@ -320,13 +424,7 @@ internal final class BlazeDefaultTrustDelegate: NSObject, URLSessionDelegate, UR
         }
 
         do {
-            let fm = FileManager.default
-            let parent = registration.destinationURL.deletingLastPathComponent()
-            try fm.createDirectory(at: parent, withIntermediateDirectories: true)
-            if fm.fileExists(atPath: registration.destinationURL.path) {
-                try fm.removeItem(at: registration.destinationURL)
-            }
-            try fm.moveItem(at: location, to: registration.destinationURL)
+            try Self.moveDownloadedFile(from: location, to: registration.destinationURL)
             registration.resume(
                 with: .success(
                     BlazeDownloadResult(
@@ -343,12 +441,36 @@ internal final class BlazeDefaultTrustDelegate: NSObject, URLSessionDelegate, UR
         }
     }
 
+    private static func moveDownloadedFile(from location: URL, to destinationURL: URL) throws {
+        let fm = FileManager.default
+        let parent = destinationURL.deletingLastPathComponent()
+        try fm.createDirectory(at: parent, withIntermediateDirectories: true)
+        if fm.fileExists(atPath: destinationURL.path) {
+            try fm.removeItem(at: destinationURL)
+        }
+        try fm.moveItem(at: location, to: destinationURL)
+    }
+
     // MARK: Task Completion & Background Session
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: (any Error)?) {
         let taskID = task.taskIdentifier
+        var handledByDelegate = false
+
+        if let uploadReg = uploadByTaskID.withLock({ $0.removeValue(forKey: taskID) }) {
+            handledByDelegate = true
+            let metrics = consumeMetrics(forTaskIdentifier: taskID)
+            if let error {
+                uploadReg.resume(with: .failure(error))
+            } else if let httpResponse = uploadReg.response ?? (task.response as? HTTPURLResponse) {
+                uploadReg.resume(with: .success((uploadReg.data, httpResponse, metrics)))
+            } else {
+                uploadReg.resume(with: .failure(BlazeError.invalidResponse))
+            }
+        }
 
         if let streamReg = streamByTaskID.withLock({ $0.removeValue(forKey: taskID) }) {
+            handledByDelegate = true
             if let error {
                 streamReg.continuation.finish(throwing: BlazeError.classify(error))
             } else {
@@ -357,11 +479,16 @@ internal final class BlazeDefaultTrustDelegate: NSObject, URLSessionDelegate, UR
         }
 
         if let downloadReg = downloadByTaskID.withLock({ $0.removeValue(forKey: taskID) }) {
+            handledByDelegate = true
             if let error {
                 downloadReg.resume(with: .failure(BlazeError.classify(error)))
             } else {
                 downloadReg.resume(with: .failure(BlazeError.invalidResponse))
             }
+        }
+
+        if handledByDelegate {
+            _ = consumeMetrics(forTaskIdentifier: taskID)
         }
     }
 

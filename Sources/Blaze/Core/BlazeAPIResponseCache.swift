@@ -7,9 +7,16 @@ internal final class BlazeResponseCache: @unchecked Sendable {
     private let maxBytes: Int
     private let lock = BlazeLock<CacheState>(CacheState())
 
+    private struct Node {
+        var response: BlazeCachedAPIResponse
+        var prev: String?
+        var next: String?
+    }
+
     private struct CacheState {
-        var entries: [String: BlazeCachedAPIResponse] = [:]
-        var lruOrder: [String] = []
+        var nodes: [String: Node] = [:]
+        var headKey: String?
+        var tailKey: String?
         var totalBytes: Int = 0
     }
 
@@ -19,27 +26,26 @@ internal final class BlazeResponseCache: @unchecked Sendable {
 
     func entry(for key: String) -> BlazeCachedAPIResponse? {
         lock.withLock { state in
-            guard let found = state.entries[key] else { return nil }
-            state.lruOrder.removeAll { $0 == key }
-            state.lruOrder.append(key)
-            return found
+            guard let node = state.nodes[key] else { return nil }
+            if state.tailKey != key {
+                unlink(key, in: &state)
+                append(key, response: node.response, in: &state)
+            }
+            return node.response
         }
     }
 
     func store(_ response: BlazeCachedAPIResponse, for key: String) {
         guard maxBytes > 0, response.data.count <= maxBytes else { return }
         lock.withLock { state in
-            if let existing = state.entries.removeValue(forKey: key) {
-                state.totalBytes -= existing.data.count
-                state.lruOrder.removeAll { $0 == key }
+            if let removed = removeNode(key, in: &state) {
+                state.totalBytes -= removed.data.count
             }
-            state.entries[key] = response
-            state.lruOrder.append(key)
+            append(key, response: response, in: &state)
             state.totalBytes += response.data.count
 
-            while state.totalBytes > maxBytes, !state.lruOrder.isEmpty {
-                let evictedKey = state.lruOrder.removeFirst()
-                if let evicted = state.entries.removeValue(forKey: evictedKey) {
+            while state.totalBytes > maxBytes, let oldestKey = state.headKey {
+                if let evicted = removeNode(oldestKey, in: &state) {
                     state.totalBytes -= evicted.data.count
                 }
             }
@@ -49,20 +55,52 @@ internal final class BlazeResponseCache: @unchecked Sendable {
     @discardableResult
     func purgeAll() -> Int {
         lock.withLock { state in
-            let count = state.entries.count
-            state.entries.removeAll()
-            state.lruOrder.removeAll()
+            let count = state.nodes.count
+            state.nodes.removeAll()
+            state.headKey = nil
+            state.tailKey = nil
             state.totalBytes = 0
             return count
         }
     }
 
     var currentEntryCount: Int {
-        lock.value.entries.count
+        lock.value.nodes.count
     }
 
     var currentByteCount: Int {
         lock.value.totalBytes
+    }
+
+    private func unlink(_ key: String, in state: inout CacheState) {
+        guard let node = state.nodes[key] else { return }
+        if let prev = node.prev {
+            state.nodes[prev]?.next = node.next
+        } else {
+            state.headKey = node.next
+        }
+        if let next = node.next {
+            state.nodes[next]?.prev = node.prev
+        } else {
+            state.tailKey = node.prev
+        }
+    }
+
+    @discardableResult
+    private func removeNode(_ key: String, in state: inout CacheState) -> BlazeCachedAPIResponse? {
+        unlink(key, in: &state)
+        return state.nodes.removeValue(forKey: key)?.response
+    }
+
+    private func append(_ key: String, response: BlazeCachedAPIResponse, in state: inout CacheState) {
+        let oldTail = state.tailKey
+        state.nodes[key] = Node(response: response, prev: oldTail, next: nil)
+        if let oldTail {
+            state.nodes[oldTail]?.next = key
+        } else {
+            state.headKey = key
+        }
+        state.tailKey = key
     }
 }
 
@@ -79,19 +117,23 @@ internal final class BlazeAPIDiskCache: @unchecked Sendable {
     }
 
     private let maxBytes: Int
-    private let directory: URL
+    internal let directory: URL
     private let fileManager = FileManager.default
-    private let ioLock = BlazeLock<Void>(())
+    private let ioQueue = DispatchQueue(label: "com.blaze.api.diskcache", qos: .utility)
+    private let encryptionKey: SymmetricKey?
 
-    init(namespace: String, maxBytes: Int) {
+    init(namespace: String, maxBytes: Int, encryptionKey: SymmetricKey? = nil) {
         self.maxBytes = max(0, maxBytes)
+        self.encryptionKey = encryptionKey
         let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-._"))
         let cleaned = namespace.unicodeScalars.map { allowed.contains($0) ? Character($0) : "_" }
         let safeNS = String(cleaned).trimmingCharacters(in: CharacterSet(charactersIn: "."))
         let finalNS = safeNS.isEmpty ? "default" : safeNS
 
-        let cacheRoot = fileManager.urls(for: .cachesDirectory, in: .userDomainMask).first
-            ?? fileManager.temporaryDirectory
+        let cacheRoot = Self.resolveCacheRoot(
+            preferred: fileManager.urls(for: .cachesDirectory, in: .userDomainMask),
+            fallback: fileManager.temporaryDirectory
+        )
         let dir = cacheRoot
             .appendingPathComponent("BlazeAPICache", isDirectory: true)
             .appendingPathComponent(finalNS, isDirectory: true)
@@ -101,15 +143,21 @@ internal final class BlazeAPIDiskCache: @unchecked Sendable {
         }
     }
 
+    internal static func resolveCacheRoot(preferred: [URL], fallback: URL) -> URL {
+        preferred.first ?? fallback
+    }
+
     func entry(for key: String) -> BlazeCachedAPIResponse? {
         guard maxBytes > 0 else { return nil }
-        return ioLock.withLock { _ in
+        return ioQueue.sync {
             let dataURL = dataFileURL(for: key)
             let metaURL = metaFileURL(for: key)
             guard fileManager.fileExists(atPath: dataURL.path),
-                  let metaData = try? Data(contentsOf: metaURL),
-                  let meta = try? JSONDecoder().decode(Metadata.self, from: metaData),
-                  let bodyData = try? Data(contentsOf: dataURL, options: .mappedIfSafe) else {
+                  let rawMetaData = try? Data(contentsOf: metaURL),
+                  let rawBodyData = try? Data(contentsOf: dataURL),
+                  let metaData = decryptIfNeeded(rawMetaData),
+                  let bodyData = decryptIfNeeded(rawBodyData),
+                  let meta = try? JSONDecoder().decode(Metadata.self, from: metaData) else {
                 return nil
             }
             touch(dataURL)
@@ -127,7 +175,7 @@ internal final class BlazeAPIDiskCache: @unchecked Sendable {
 
     func store(_ response: BlazeCachedAPIResponse, for key: String) {
         guard maxBytes > 0, response.data.count <= maxBytes else { return }
-        ioLock.withLock { _ in
+        ioQueue.sync {
             try? fileManager.createDirectory(at: directory, withIntermediateDirectories: true)
             let dataURL = dataFileURL(for: key)
             let metaURL = metaFileURL(for: key)
@@ -139,17 +187,20 @@ internal final class BlazeAPIDiskCache: @unchecked Sendable {
                 etag: response.etag,
                 lastModified: response.lastModified
             )
-            try? response.data.write(to: dataURL, options: [.atomic])
-            if let encodedMeta = try? JSONEncoder().encode(meta) {
-                try? encodedMeta.write(to: metaURL, options: [.atomic])
+            guard let encodedMeta = try? JSONEncoder().encode(meta),
+                  let dataToWrite = encryptIfNeeded(response.data),
+                  let metaToWrite = encryptIfNeeded(encodedMeta) else {
+                return
             }
+            try? dataToWrite.write(to: dataURL, options: [.atomic])
+            try? metaToWrite.write(to: metaURL, options: [.atomic])
             touch(dataURL)
             pruneIfNeeded(excluding: dataURL)
         }
     }
 
     func clearAll() {
-        ioLock.withLock { _ in
+        ioQueue.sync {
             guard let items = try? fileManager.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil) else {
                 return
             }
@@ -160,12 +211,23 @@ internal final class BlazeAPIDiskCache: @unchecked Sendable {
     }
 
     var entryCount: Int {
-        ioLock.withLock { _ in
+        ioQueue.sync {
             guard let items = try? fileManager.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil) else {
                 return 0
             }
             return items.filter { $0.pathExtension == "dat" }.count
         }
+    }
+
+    private func encryptIfNeeded(_ data: Data) -> Data? {
+        guard let encryptionKey else { return data }
+        return try? AES.GCM.seal(data, using: encryptionKey).combined
+    }
+
+    private func decryptIfNeeded(_ data: Data) -> Data? {
+        guard let encryptionKey else { return data }
+        guard let sealedBox = try? AES.GCM.SealedBox(combined: data) else { return nil }
+        return try? AES.GCM.open(sealedBox, using: encryptionKey)
     }
 
     private func dataFileURL(for key: String) -> URL {
@@ -182,7 +244,7 @@ internal final class BlazeAPIDiskCache: @unchecked Sendable {
         try? fileManager.setAttributes([.modificationDate: Date()], ofItemAtPath: url.path)
     }
 
-    private func pruneIfNeeded(excluding keepURL: URL) {
+    internal func pruneIfNeeded(excluding keepURL: URL) {
         guard let items = try? fileManager.contentsOfDirectory(
             at: directory,
             includingPropertiesForKeys: [.fileSizeKey, .contentModificationDateKey]
@@ -192,11 +254,10 @@ internal final class BlazeAPIDiskCache: @unchecked Sendable {
         var dataFiles: [(url: URL, size: Int, modifiedAt: Date)] = []
         var totalSize = 0
         for item in items {
-            let values = try? item.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
-            let size = values?.fileSize ?? 0
-            totalSize += size
+            let attrs = BlazeRuntimeSupport.diskEntryAttributes(for: item)
+            totalSize += attrs.size
             if item.pathExtension == "dat" {
-                dataFiles.append((item, size, values?.contentModificationDate ?? .distantPast))
+                dataFiles.append((item, attrs.size, attrs.modifiedAt))
             }
         }
         guard totalSize > maxBytes else { return }
@@ -218,10 +279,15 @@ public final class BlazeTwoTierResponseCache: BlazeAPIResponseCaching, @unchecke
     private let memoryCache: BlazeResponseCache
     private let diskCache: BlazeAPIDiskCache?
 
-    public init(memoryLimitBytes: Int, diskLimitBytes: Int, namespace: String) {
+    public init(
+        memoryLimitBytes: Int,
+        diskLimitBytes: Int,
+        namespace: String,
+        encryptionKey: SymmetricKey? = nil
+    ) {
         self.memoryCache = BlazeResponseCache(maxBytes: memoryLimitBytes)
         self.diskCache = diskLimitBytes > 0
-            ? BlazeAPIDiskCache(namespace: namespace, maxBytes: diskLimitBytes)
+            ? BlazeAPIDiskCache(namespace: namespace, maxBytes: diskLimitBytes, encryptionKey: encryptionKey)
             : nil
     }
 

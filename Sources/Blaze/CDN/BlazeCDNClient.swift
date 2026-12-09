@@ -28,6 +28,24 @@ private extension BlazeExecutionPriority {
     }
 }
 
+/// Nuke pipeline delegate forwarding `cacheKeyProvider` overrides while preserving processor cache separation.
+internal final class BlazeNukePipelineDelegate: ImagePipeline.Delegate, @unchecked Sendable {
+    private let cacheKeyProvider: @Sendable (URL) -> String
+
+    init(cacheKeyProvider: @escaping @Sendable (URL) -> String) {
+        self.cacheKeyProvider = cacheKeyProvider
+    }
+
+    func cacheKey(for request: ImageRequest, pipeline: ImagePipeline) -> String? {
+        guard let url = request.url ?? request.urlRequest?.url else {
+            return nil
+        }
+        let baseKey = cacheKeyProvider(url)
+        let processorSuffix = ImageProcessors.Composition(request.processors).identifier
+        return processorSuffix.isEmpty ? baseKey : "\(baseKey)\(processorSuffix)"
+    }
+}
+
 /// Custom Nuke `DataLoading` adapter bridging `BlazeCDNClient`'s isolated `URLSession`,
 /// per-request execution priority, and shared `BlazeResilientExecutor` into Nuke's `ImagePipeline`.
 internal final class BlazeNukeDataLoader: DataLoading, @unchecked Sendable {
@@ -85,9 +103,9 @@ internal final class BlazeNukeDataLoader: DataLoading, @unchecked Sendable {
 /// - Configured via segregated `BlazeCDNClientConfiguring` with all optional features OFF by default
 /// - Own `URLSession` and own isolated headers (zero header bleed from API `BlazeClient`)
 /// - Shares `BlazeResilientExecutor` (DRY retry, `401` single-flight refresh, adapters, metrics, interceptors)
-/// - Nuke `ImagePipeline` for images (AVIF on iOS 18+, WebP below iOS 18, optional bucketing & `DataCache`)
+/// - Nuke `ImagePipeline` for images (AVIF on iOS 18+, WebP below iOS 18, optional bucketing, downsampling & `DataCache`)
 /// - Animated `.gif` support via Nuke (`ImageContainer.data`)
-/// - `.mp4` (H.264 `avc1`), `.mp3`, `.pdf`/docs streamed directly to disk via `URLSessionDownloadTask`
+/// - `.mp4` (H.264 `avc1`), `.mp3`, `.pdf`/docs streamed directly to disk via `URLSessionDownloadTask` with single-flight coalescing
 public final class BlazeCDNClient: @unchecked Sendable {
     public static let didPurgeMemoryNotification = Notification.Name("BlazeCDNClientDidPurgeMemoryNotification")
 
@@ -102,9 +120,10 @@ public final class BlazeCDNClient: @unchecked Sendable {
     private let session: URLSession
     private let trustDelegate: BlazeDefaultTrustDelegate
     private let executor: BlazeResilientExecutor
-    private let diskCacheDirectory: URL
+    internal let diskCacheDirectory: URL
     private let fileManager = FileManager.default
-    private let cacheIOLock = BlazeLock<Void>(())
+    private let ioQueue: DispatchQueue
+    private let binaryCoalescer = BlazeInFlightCoalescer()
     private let purgeCountLock = BlazeLock(0)
     private var memoryPressureMonitor: BlazeMemoryPressureMonitor?
 
@@ -150,6 +169,8 @@ public final class BlazeCDNClient: @unchecked Sendable {
         sessionConfig.timeoutIntervalForRequest = configuration.requestTimeout
         sessionConfig.timeoutIntervalForResource = configuration.resourceTimeout
         sessionConfig.httpAdditionalHeaders = nil
+        sessionConfig.httpShouldSetCookies = false
+        sessionConfig.httpCookieStorage = nil
         // Disable URLCache so image bytes are never double-cached on disk.
         sessionConfig.urlCache = nil
         if let protocolClasses = configuration.protocolClasses {
@@ -188,12 +209,16 @@ public final class BlazeCDNClient: @unchecked Sendable {
         self.executor = resilientExecutor
 
         let namespace = Self.sanitizedNamespace(configuration.diskCacheNamespace)
+        self.ioQueue = DispatchQueue(label: "com.blaze.cdn.diskio.\(namespace)")
+
         let imgCache = ImageCache()
         imgCache.costLimit = configuration.memoryCacheSizeLimitBytes
         self.imageCache = imgCache
 
-        let cacheRoot = fileManager.urls(for: .cachesDirectory, in: .userDomainMask).first
-            ?? fileManager.temporaryDirectory
+        let cacheRoot = BlazeAPIDiskCache.resolveCacheRoot(
+            preferred: fileManager.urls(for: .cachesDirectory, in: .userDomainMask),
+            fallback: fileManager.temporaryDirectory
+        )
         let dir = cacheRoot
             .appendingPathComponent("BlazeCDNAssets", isDirectory: true)
             .appendingPathComponent(namespace, isDirectory: true)
@@ -202,8 +227,7 @@ public final class BlazeCDNClient: @unchecked Sendable {
 
         let nukeExecutor: @Sendable (URLRequest, BlazeExecutionPriority) async throws -> (Data, HTTPURLResponse) = { req, reqPriority in
             let requestID = UUID()
-            let targetURL = req.url ?? configuration.baseURL
-            let host = targetURL.host ?? ""
+            let endpoint = BlazeRuntimeSupport.targetEndpoint(for: req, fallbackBaseURL: configuration.baseURL)
             do {
                 let result = try await resilientExecutor.execute(
                     requestID: requestID,
@@ -236,14 +260,12 @@ public final class BlazeCDNClient: @unchecked Sendable {
                     )
                 }
 
-                guard case .success(let pair) = result.resolution else {
-                    throw BlazeError.invalidResponse
-                }
+                let pair = try result.unwrappedSuccess()
                 _ = await resilientExecutor.recordSuccess(
                     requestID: requestID,
                     method: .get,
-                    host: host,
-                    path: targetURL.path,
+                    host: endpoint.host,
+                    path: endpoint.path,
                     statusCode: result.statusCode,
                     initMs: 0,
                     networkMs: result.networkTimeMs,
@@ -288,7 +310,10 @@ public final class BlazeCDNClient: @unchecked Sendable {
             pipelineConfig.dataCache = nil
         }
 
-        let pipeline = ImagePipeline(configuration: pipelineConfig)
+        let pipelineDelegate: (any ImagePipeline.Delegate)? = configuration.cacheKeyProvider.map {
+            BlazeNukePipelineDelegate(cacheKeyProvider: $0)
+        }
+        let pipeline = ImagePipeline(configuration: pipelineConfig, delegate: pipelineDelegate)
         self.imagePipeline = pipeline
         self.imagePrefetcher = ImagePrefetcher(
             pipeline: pipeline,
@@ -394,7 +419,11 @@ public final class BlazeCDNClient: @unchecked Sendable {
             timeoutInterval: configuration.requestTimeout
         )
         urlRequest.httpMethod = BlazeHTTPMethod.get.rawValue
-        urlRequest.assumesHTTP3Capable = configuration.enableHTTP3
+        urlRequest.assumesHTTP3Capable = BlazeRuntimeSupport.resolvesHTTP3Capable(
+            enableHTTP3: configuration.enableHTTP3,
+            disableHTTP3OnSimulator: configuration.disableHTTP3OnSimulator,
+            protocolClasses: configuration.protocolClasses
+        )
 
         var isolated = configuration.headers
         if let userAgentProvider, isolated["User-Agent"] == nil {
@@ -428,7 +457,20 @@ public final class BlazeCDNClient: @unchecked Sendable {
             acceptHeader: resolved.format.acceptHeader,
             priority: resolvedPriority
         )
-        let nukeRequest = ImageRequest(urlRequest: urlRequest, priority: resolvedPriority.nukePriority)
+        let processors: [any ImageProcessing]
+        if request.downsampleToTargetSize,
+           let targetSize = request.targetPixelSize,
+           targetSize.width > 0,
+           targetSize.height > 0 {
+            processors = [ImageProcessors.Resize(size: targetSize, unit: .pixels, upscale: false)]
+        } else {
+            processors = []
+        }
+        let nukeRequest = ImageRequest(
+            urlRequest: urlRequest,
+            processors: processors,
+            priority: resolvedPriority.nukePriority
+        )
         return (nukeRequest, resolved.format, resolved.bucketedWidth, resolved.bucketedHeight)
     }
 
@@ -437,13 +479,17 @@ public final class BlazeCDNClient: @unchecked Sendable {
     /// Loads an image through Nuke using AVIF on iOS 18+ and WebP below iOS 18, with bucketing and query params.
     public func loadImage(_ request: BlazeCDNImageRequest) async throws -> BlazeImageResult {
         let priority = request.priority ?? configuration.defaultExecutionPriority
-        return try await Task.detached(priority: priority.taskPriority) { [self] in
+        return try await Self.runDetached(priority: priority) { [self] in
             let prepared = try self.makeNukeImageRequest(for: request)
+            let endpoint = BlazeRuntimeSupport.targetEndpoint(
+                for: prepared.nukeRequest.urlRequest,
+                fallbackBaseURL: self.configuration.baseURL
+            )
             do {
                 let imageResponse = try await self.imagePipeline.imageTask(with: prepared.nukeRequest).response
                 return BlazeImageResult(
                     image: imageResponse.container.image,
-                    resolvedURL: prepared.nukeRequest.urlRequest?.url ?? self.configuration.baseURL,
+                    resolvedURL: endpoint.url,
                     selectedFormat: prepared.format,
                     bucketedSize: (prepared.bucketedWidth, prepared.bucketedHeight),
                     assetType: imageResponse.container.type,
@@ -453,7 +499,7 @@ public final class BlazeCDNClient: @unchecked Sendable {
             } catch {
                 throw BlazeError.classify(error)
             }
-        }.value
+        }
     }
 
     /// Loads an animated `.gif` via Nuke's `ImagePipeline`, returning both preview `PlatformImage` and full GIF `Data`.
@@ -465,7 +511,7 @@ public final class BlazeCDNClient: @unchecked Sendable {
         priority: BlazeExecutionPriority? = nil
     ) async throws -> BlazeGIFResult {
         let resolvedPriority = priority ?? configuration.defaultExecutionPriority
-        return try await Task.detached(priority: resolvedPriority.taskPriority) { [self] in
+        return try await Self.runDetached(priority: resolvedPriority) { [self] in
             let baseURL = try self.hostManager.resolveBaseURL(baseURLOverride: nil, hostOverride: hostOverride)
             let url = try query.buildURL(baseURL: baseURL, relativePath: path)
             let urlRequest = self.buildCDNURLRequest(
@@ -492,7 +538,7 @@ public final class BlazeCDNClient: @unchecked Sendable {
             } catch {
                 throw BlazeError.classify(error)
             }
-        }.value
+        }
     }
 
     // MARK: - MP4 (H.264 / avc1), MP3 & Document Layer (Disk-Streamed)
@@ -508,7 +554,7 @@ public final class BlazeCDNClient: @unchecked Sendable {
             acceptHeader: "video/mp4",
             priority: request.priority ?? configuration.defaultExecutionPriority
         )
-        let headerFields = urlRequest.allHTTPHeaderFields ?? [:]
+        let headerFields = Self.httpHeaderFields(from: urlRequest)
         let avAsset = AVURLAsset(url: url, options: [
             "AVURLAssetHTTPHeaderFieldsKey": headerFields
         ])
@@ -516,58 +562,68 @@ public final class BlazeCDNClient: @unchecked Sendable {
     }
 
     /// Downloads/caches an `.mp4` asset directly to disk via `URLSessionDownloadTask` (zero heap buffering),
-    /// enforcing H.264 (`avc1`) codec selection and using `.mappedIfSafe` (or `nil` when `loadDataIntoMemory == false`).
+    /// enforcing H.264 (`avc1`) codec selection and optionally reading cached bytes into memory (`nil` when `loadDataIntoMemory == false`).
     public func loadMP4(
         _ request: BlazeMP4AssetRequest,
         downloadToDisk: Bool = true
     ) async throws -> BlazeMP4AssetResult {
         let priority = request.priority ?? configuration.defaultExecutionPriority
-        return try await Task.detached(priority: priority.taskPriority) { [self] in
+        return try await Self.runDetached(priority: priority) { [self] in
             let prepared = try self.makeMP4AVURLAsset(for: request)
+            let baseRequest = self.buildCDNURLRequest(
+                url: prepared.url,
+                extraHeaders: request.headers,
+                acceptHeader: "video/mp4",
+                priority: priority
+            )
             guard downloadToDisk else {
-                let hasH264 = await BlazeMP4AssetResult.inspectH264Codec(in: prepared.asset)
+                let adapted = try await self.executor.adaptRequest(
+                    baseRequest,
+                    requestID: UUID(),
+                    method: .get,
+                    attempt: 0
+                )
+                let endpoint = BlazeRuntimeSupport.targetEndpoint(for: adapted, fallbackBaseURL: prepared.url)
+                let streamAsset = AVURLAsset(url: endpoint.url, options: [
+                    "AVURLAssetHTTPHeaderFieldsKey": Self.httpHeaderFields(from: adapted)
+                ])
+                let hasH264 = await BlazeMP4AssetResult.inspectH264Codec(in: streamAsset)
                 return BlazeMP4AssetResult(
-                    resolvedURL: prepared.url,
+                    resolvedURL: endpoint.url,
                     localURL: nil,
-                    avAsset: prepared.asset,
+                    avAsset: streamAsset,
                     usesH264Codec: hasH264,
                     data: nil,
                     isCacheHit: false
                 )
             }
 
-            let urlRequest = self.buildCDNURLRequest(
-                url: prepared.url,
-                extraHeaders: request.headers,
-                acceptHeader: "video/mp4",
-                priority: priority
-            )
             let (localURL, cacheHit) = try await self.fetchAndCacheBinaryToDisk(
-                urlRequest: urlRequest,
+                urlRequest: baseRequest,
                 fileExtension: "mp4",
                 cachePolicy: request.cachePolicy ?? self.configuration.defaultCachePolicy,
                 priority: priority
             )
             let localAsset = AVURLAsset(url: localURL)
             let hasH264 = await BlazeMP4AssetResult.inspectH264Codec(in: localAsset)
-            let mappedData = request.loadDataIntoMemory
-                ? (try? Data(contentsOf: localURL, options: .mappedIfSafe))
+            let loadedData = request.loadDataIntoMemory
+                ? (try? Data(contentsOf: localURL))
                 : nil
             return BlazeMP4AssetResult(
                 resolvedURL: prepared.url,
                 localURL: localURL,
                 avAsset: localAsset,
                 usesH264Codec: hasH264,
-                data: mappedData,
+                data: loadedData,
                 isCacheHit: cacheHit
             )
-        }.value
+        }
     }
 
-    /// Streams an `.mp3` audio asset directly to disk via `URLSessionDownloadTask` and optionally maps bytes via `.mappedIfSafe`.
+    /// Streams an `.mp3` audio asset directly to disk via `URLSessionDownloadTask` and optionally loads cached bytes into memory.
     public func loadMP3(_ request: BlazeMP3AssetRequest) async throws -> BlazeMP3AssetResult {
         let priority = request.priority ?? configuration.defaultExecutionPriority
-        return try await Task.detached(priority: priority.taskPriority) { [self] in
+        return try await Self.runDetached(priority: priority) { [self] in
             let baseURL = try self.hostManager.resolveBaseURL(baseURLOverride: nil, hostOverride: request.hostOverride)
             let url = try request.query.buildURL(baseURL: baseURL, relativePath: request.path)
             let urlRequest = self.buildCDNURLRequest(
@@ -582,23 +638,21 @@ public final class BlazeCDNClient: @unchecked Sendable {
                 cachePolicy: request.cachePolicy ?? self.configuration.defaultCachePolicy,
                 priority: priority
             )
-            let mappedData = request.loadDataIntoMemory
-                ? ((try? Data(contentsOf: localURL, options: .mappedIfSafe)) ?? Data())
-                : Data()
+            let loadedData = Self.readOptionalDiskData(at: localURL, loadIntoMemory: request.loadDataIntoMemory)
             return BlazeMP3AssetResult(
                 resolvedURL: url,
                 localURL: localURL,
                 avAsset: AVURLAsset(url: localURL),
-                data: mappedData,
+                data: loadedData,
                 isCacheHit: cacheHit
             )
-        }.value
+        }
     }
 
     /// Streams a `.pdf` or document asset (`BlazeDocumentType`) directly to disk via `URLSessionDownloadTask`.
     public func loadDocument(_ request: BlazeDocumentRequest) async throws -> BlazeDocumentResult {
         let priority = request.priority ?? configuration.defaultExecutionPriority
-        return try await Task.detached(priority: priority.taskPriority) { [self] in
+        return try await Self.runDetached(priority: priority) { [self] in
             let baseURL = try self.hostManager.resolveBaseURL(baseURLOverride: nil, hostOverride: request.hostOverride)
             let url = try request.query.buildURL(baseURL: baseURL, relativePath: request.path)
             let urlRequest = self.buildCDNURLRequest(
@@ -613,17 +667,15 @@ public final class BlazeCDNClient: @unchecked Sendable {
                 cachePolicy: request.cachePolicy ?? self.configuration.defaultCachePolicy,
                 priority: priority
             )
-            let mappedData = request.loadDataIntoMemory
-                ? ((try? Data(contentsOf: localURL, options: .mappedIfSafe)) ?? Data())
-                : Data()
+            let loadedData = Self.readOptionalDiskData(at: localURL, loadIntoMemory: request.loadDataIntoMemory)
             return BlazeDocumentResult(
                 resolvedURL: url,
                 localURL: localURL,
                 documentType: request.documentType,
-                data: mappedData,
+                data: loadedData,
                 isCacheHit: cacheHit
             )
-        }.value
+        }
     }
 
     // MARK: - Cache Helpers & LRU Pruning
@@ -631,34 +683,34 @@ public final class BlazeCDNClient: @unchecked Sendable {
     public func clearCaches() {
         purgeInMemoryAssets(reason: .manual)
         imagePipeline.cache.removeAll()
-        cacheIOLock.withLock { _ in
-            if let children = try? fileManager.contentsOfDirectory(at: diskCacheDirectory, includingPropertiesForKeys: nil) {
-                for item in children {
-                    try? fileManager.removeItem(at: item)
-                }
+        ioQueue.sync {
+            for item in diskCacheEntries(includingPropertiesForKeys: nil) {
+                try? fileManager.removeItem(at: item)
             }
             try? fileManager.createDirectory(at: diskCacheDirectory, withIntermediateDirectories: true)
         }
     }
 
     public func binaryDiskCacheUsageBytes() -> Int {
-        cacheIOLock.withLock { _ in
-            guard let files = try? fileManager.contentsOfDirectory(
-                at: diskCacheDirectory,
-                includingPropertiesForKeys: [.fileSizeKey]
-            ) else {
-                return 0
-            }
+        ioQueue.sync {
+            let files = diskCacheEntries(includingPropertiesForKeys: [.fileSizeKey])
             return files.reduce(0) { sum, url in
                 if url.lastPathComponent.hasPrefix(".staging-") { return sum }
-                let size = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
-                return sum + size
+                return sum + BlazeRuntimeSupport.diskEntrySize(for: url)
             }
         }
     }
 
+    private func diskCacheEntries(includingPropertiesForKeys keys: [URLResourceKey]?) -> [URL] {
+        (try? fileManager.contentsOfDirectory(
+            at: diskCacheDirectory,
+            includingPropertiesForKeys: keys
+        )) ?? []
+    }
+
     internal func cachedFileURL(for url: URL, fileExtension: String) -> URL {
-        let digest = SHA256.hash(data: Data(url.absoluteString.utf8))
+        let keySource = configuration.cacheKeyProvider?(url) ?? url.absoluteString
+        let digest = SHA256.hash(data: Data(keySource.utf8))
         let hex = digest.map { String(format: "%02x", $0) }.joined()
         return diskCacheDirectory.appendingPathComponent("\(hex).\(fileExtension)")
     }
@@ -683,26 +735,19 @@ public final class BlazeCDNClient: @unchecked Sendable {
     }
 
     /// Evicts least-recently-used binary files and `.meta` sidecars so disk usage stays within `diskCacheSizeLimitBytes`.
-    private func pruneBinaryDiskCacheIfNeeded(excluding keepFile: URL) {
+    internal func pruneBinaryDiskCacheIfNeeded(excluding keepFile: URL) {
         let limit = configuration.diskCacheSizeLimitBytes
         guard limit > 0 else { return }
-        guard let items = try? fileManager.contentsOfDirectory(
-            at: diskCacheDirectory,
-            includingPropertiesForKeys: [.fileSizeKey, .contentModificationDateKey]
-        ) else {
-            return
-        }
+        let items = diskCacheEntries(includingPropertiesForKeys: [.fileSizeKey, .contentModificationDateKey])
 
         var entries: [(url: URL, size: Int, modifiedAt: Date)] = []
         var totalSize = 0
         for item in items {
             if item.lastPathComponent.hasPrefix(".staging-") { continue }
-            let values = try? item.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
-            let size = values?.fileSize ?? 0
-            let modDate = values?.contentModificationDate ?? Date.distantPast
-            totalSize += size
+            let attrs = BlazeRuntimeSupport.diskEntryAttributes(for: item)
+            totalSize += attrs.size
             if item.pathExtension != "meta" {
-                entries.append((item, size, modDate))
+                entries.append((item, attrs.size, attrs.modifiedAt))
             }
         }
 
@@ -718,7 +763,7 @@ public final class BlazeCDNClient: @unchecked Sendable {
         }
     }
 
-    private func fetchAndCacheBinaryToDisk(
+    internal func fetchAndCacheBinaryToDisk(
         urlRequest: URLRequest,
         fileExtension: String,
         cachePolicy: BlazeCDNCachePolicy,
@@ -731,7 +776,7 @@ public final class BlazeCDNClient: @unchecked Sendable {
         let cachingEnabled = configuration.diskCacheSizeLimitBytes > 0
         let targetFile = cachedFileURL(for: url, fileExtension: fileExtension)
         let cachedMetadata: CacheMetadata? = cachingEnabled
-            ? cacheIOLock.withLock { _ in
+            ? ioQueue.sync {
                 guard fileManager.fileExists(atPath: targetFile.path) else {
                     return nil
                 }
@@ -764,43 +809,55 @@ public final class BlazeCDNClient: @unchecked Sendable {
             }
         }
 
-        let stagingURL = diskCacheDirectory.appendingPathComponent(".staging-\(UUID().uuidString).\(fileExtension)")
-        defer {
-            if fileManager.fileExists(atPath: stagingURL.path) {
-                try? fileManager.removeItem(at: stagingURL)
-            }
-        }
-
+        let requestSnapshot = outboundRequest
         let allow304 = cachingEnabled && cachePolicy == .revalidateETag && cachedMetadata != nil
-        let downloadOutcome = try await executeResilientDownload(
-            outboundRequest,
-            destinationURL: stagingURL,
-            priority: priority,
-            allow304: allow304
+        let performDownload: @Sendable () async throws -> (URL, Bool) = { [self] in
+            let stagingURL = self.diskCacheDirectory.appendingPathComponent(".staging-\(UUID().uuidString).\(fileExtension)")
+            defer {
+                if self.fileManager.fileExists(atPath: stagingURL.path) {
+                    try? self.fileManager.removeItem(at: stagingURL)
+                }
+            }
+
+            let downloadOutcome = try await self.executeResilientDownload(
+                requestSnapshot,
+                destinationURL: stagingURL,
+                priority: priority,
+                allow304: allow304
+            )
+
+            if downloadOutcome.wasNotModified, cachedMetadata != nil {
+                self.ioQueue.sync {
+                    self.touchFile(targetFile)
+                    let newETag = downloadOutcome.headers["ETag"] ?? cachedMetadata?.etag
+                    self.writeMetadata(CacheMetadata(cachedAt: Date(), etag: newETag), for: targetFile)
+                }
+                return (targetFile, true)
+            }
+
+            try self.ioQueue.sync {
+                try self.fileManager.createDirectory(at: self.diskCacheDirectory, withIntermediateDirectories: true)
+                if self.fileManager.fileExists(atPath: targetFile.path) {
+                    try self.fileManager.removeItem(at: targetFile)
+                }
+                try self.fileManager.moveItem(at: stagingURL, to: targetFile)
+                if cachingEnabled {
+                    let etag = downloadOutcome.headers["ETag"]
+                    self.writeMetadata(CacheMetadata(cachedAt: Date(), etag: etag), for: targetFile)
+                    self.pruneBinaryDiskCacheIfNeeded(excluding: targetFile)
+                }
+            }
+            return (targetFile, false)
+        }
+
+        if cachePolicy == .reloadIgnoringCache {
+            return try await performDownload()
+        }
+        return try await binaryCoalescer.run(
+            key: targetFile.path,
+            priority: priority.taskPriority,
+            operation: performDownload
         )
-
-        if downloadOutcome.wasNotModified, cachedMetadata != nil {
-            cacheIOLock.withLock { _ in
-                touchFile(targetFile)
-                let newETag = downloadOutcome.headers["ETag"] ?? cachedMetadata?.etag
-                writeMetadata(CacheMetadata(cachedAt: Date(), etag: newETag), for: targetFile)
-            }
-            return (targetFile, true)
-        }
-
-        try cacheIOLock.withLock { _ in
-            try fileManager.createDirectory(at: diskCacheDirectory, withIntermediateDirectories: true)
-            if fileManager.fileExists(atPath: targetFile.path) {
-                try fileManager.removeItem(at: targetFile)
-            }
-            try fileManager.moveItem(at: stagingURL, to: targetFile)
-            if cachingEnabled {
-                let etag = downloadOutcome.headers["ETag"]
-                writeMetadata(CacheMetadata(cachedAt: Date(), etag: etag), for: targetFile)
-                pruneBinaryDiskCacheIfNeeded(excluding: targetFile)
-            }
-        }
-        return (targetFile, false)
     }
 
     // MARK: - Resilient CDN Execution (Shared Executor)
@@ -812,8 +869,7 @@ public final class BlazeCDNClient: @unchecked Sendable {
         allow304: Bool
     ) async throws -> DownloadOutcome {
         let requestID = UUID()
-        let targetURL = baseRequest.url ?? configuration.baseURL
-        let host = targetURL.host ?? ""
+        let endpoint = BlazeRuntimeSupport.targetEndpoint(for: baseRequest, fallbackBaseURL: configuration.baseURL)
         let cdnSession = self.session
         let delegate = self.trustDelegate
 
@@ -854,8 +910,8 @@ public final class BlazeCDNClient: @unchecked Sendable {
             _ = await executor.recordSuccess(
                 requestID: requestID,
                 method: .get,
-                host: host,
-                path: targetURL.path,
+                host: endpoint.host,
+                path: endpoint.path,
                 statusCode: result.statusCode,
                 initMs: 0,
                 networkMs: result.networkTimeMs,
@@ -925,11 +981,11 @@ public final class BlazeCDNClient: @unchecked Sendable {
         delegate: BlazeDefaultTrustDelegate
     ) async throws -> (Data, HTTPURLResponse, URLSessionTaskMetrics?) {
         let taskHolder = BlazeTaskHolder<URLSessionDataTask>()
+        let taskIDLock = BlazeLock<Int>(-1)
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
                 let task = session.dataTask(with: urlRequest) { data, response, error in
-                    let taskID = taskHolder.currentTask?.taskIdentifier ?? -1
-                    let collectedMetrics = taskID >= 0 ? delegate.consumeMetrics(forTaskIdentifier: taskID) : nil
+                    let collectedMetrics = delegate.consumeMetrics(forTaskIdentifier: taskIDLock.value)
 
                     if let error {
                         continuation.resume(throwing: BlazeError.classify(error))
@@ -939,8 +995,9 @@ public final class BlazeCDNClient: @unchecked Sendable {
                         continuation.resume(throwing: BlazeError.invalidResponse)
                         return
                     }
-                    continuation.resume(returning: (data ?? Data(), httpResponse, collectedMetrics))
+                    continuation.resume(returning: (BlazeRuntimeSupport.unwrapData(data), httpResponse, collectedMetrics))
                 }
+                taskIDLock.setValue(task.taskIdentifier)
                 task.priority = priority.urlSessionTaskPriority
                 taskHolder.register(task)
                 task.resume()
@@ -952,10 +1009,33 @@ public final class BlazeCDNClient: @unchecked Sendable {
         }
     }
 
+    private static func runDetached<T: Sendable>(
+        priority: BlazeExecutionPriority,
+        operation: @escaping @Sendable () async throws -> T
+    ) async throws -> T {
+        let task = Task.detached(priority: priority.taskPriority) {
+            try await operation()
+        }
+        return try await withTaskCancellationHandler {
+            try await task.value
+        } onCancel: {
+            task.cancel()
+        }
+    }
+
+    internal static func httpHeaderFields(from request: URLRequest) -> [String: String] {
+        request.allHTTPHeaderFields ?? [:]
+    }
+
+    internal static func readOptionalDiskData(at url: URL, loadIntoMemory: Bool) -> Data {
+        loadIntoMemory ? ((try? Data(contentsOf: url)) ?? Data()) : Data()
+    }
+
     private static func sanitizedNamespace(_ raw: String) -> String {
-        let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-._"))
-        let cleaned = raw.unicodeScalars.map { allowed.contains($0) ? Character($0) : "_" }
-        let string = String(cleaned).trimmingCharacters(in: CharacterSet(charactersIn: "."))
-        return string.isEmpty ? "default" : string
+        let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "._-"))
+        let cleaned = raw.unicodeScalars
+            .map { allowed.contains($0) ? Character($0) : "_" }
+        let result = String(cleaned)
+        return result.isEmpty ? "default" : result
     }
 }

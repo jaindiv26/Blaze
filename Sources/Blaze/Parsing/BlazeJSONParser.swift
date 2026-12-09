@@ -70,6 +70,11 @@ public struct BlazeJSONParser: BlazeJSONDecoding, Sendable {
         self.options = options
     }
 
+    /// Returns a copy configured with per-request decoding options.
+    public func with(options: BlazeJSONDecodingOptions) -> BlazeJSONParser {
+        BlazeJSONParser(useZippyJSON: useZippyJSON, options: options)
+    }
+
     public func decode<T: Decodable>(_ type: T.Type, from data: Data) throws -> T {
         if type == BlazeEmptyResponse.self && data.isEmpty {
             return BlazeEmptyResponse() as! T
@@ -90,6 +95,8 @@ public struct BlazeJSONParser: BlazeJSONDecoding, Sendable {
                 decoder.dateDecodingStrategy = Self.standardDateStrategy(options.dateDecodingStrategy)
                 return try decoder.decode(type, from: data)
             }
+        } catch let decodingError as DecodingError {
+            throw BlazeError.decodingFailed(BlazeError.describeDecodingError(decodingError))
         } catch {
             throw BlazeError.decodingFailed(error.localizedDescription)
         }

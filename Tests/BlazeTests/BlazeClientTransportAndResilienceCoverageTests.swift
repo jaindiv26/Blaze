@@ -468,7 +468,7 @@ struct BlazeClientTransportAndResilienceCoverageTests {
             enablePersistentResponseCache: true,
             responseCacheDiskLimitBytes: 1024 * 128,
             responseCacheNamespace: "client-cov-\(UUID().uuidString)",
-            enableAutomaticMemoryWarningPurge: true,
+            enableAutomaticMemoryWarningPurge: false,
             protocolClasses: [FlexibleMockURLProtocol.self],
             metricSinks: [sink]
         )

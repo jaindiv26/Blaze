@@ -185,8 +185,10 @@ public protocol BlazeRequest: Sendable {
     var cancellationKey: String? { get }
     var debounceInterval: Duration? { get }
     var cachePolicy: BlazeAPICachePolicy? { get }
+    var cacheScope: String? { get }
     var compressBody: Bool? { get }
     var idempotencyKey: String? { get }
+    var jsonDecodingOptions: BlazeJSONDecodingOptions? { get }
 }
 
 public extension BlazeRequest {
@@ -206,8 +208,10 @@ public extension BlazeRequest {
     var cancellationKey: String? { nil }
     var debounceInterval: Duration? { nil }
     var cachePolicy: BlazeAPICachePolicy? { nil }
+    var cacheScope: String? { nil }
     var compressBody: Bool? { nil }
     var idempotencyKey: String? { nil }
+    var jsonDecodingOptions: BlazeJSONDecodingOptions? { nil }
 }
 
 /// Concrete convenience implementation of `BlazeRequest` for ad-hoc or builder-style calls.
@@ -226,8 +230,10 @@ public struct AnyBlazeRequest<Response: Decodable & Sendable>: BlazeRequest {
     public let cancellationKey: String?
     public let debounceInterval: Duration?
     public let cachePolicy: BlazeAPICachePolicy?
+    public let cacheScope: String?
     public let compressBody: Bool?
     public let idempotencyKey: String?
+    public let jsonDecodingOptions: BlazeJSONDecodingOptions?
 
     public init(
         method: BlazeHTTPMethod = .get,
@@ -244,8 +250,10 @@ public struct AnyBlazeRequest<Response: Decodable & Sendable>: BlazeRequest {
         cancellationKey: String? = nil,
         debounceInterval: Duration? = nil,
         cachePolicy: BlazeAPICachePolicy? = nil,
+        cacheScope: String? = nil,
         compressBody: Bool? = nil,
-        idempotencyKey: String? = nil
+        idempotencyKey: String? = nil,
+        jsonDecodingOptions: BlazeJSONDecodingOptions? = nil
     ) {
         self.method = method
         self.path = path
@@ -261,7 +269,9 @@ public struct AnyBlazeRequest<Response: Decodable & Sendable>: BlazeRequest {
         self.cancellationKey = cancellationKey
         self.debounceInterval = debounceInterval
         self.cachePolicy = cachePolicy
+        self.cacheScope = cacheScope
         self.compressBody = compressBody
         self.idempotencyKey = idempotencyKey
+        self.jsonDecodingOptions = jsonDecodingOptions
     }
 }

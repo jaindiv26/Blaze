@@ -1,5 +1,39 @@
 import Foundation
 
+/// Shared runtime helpers DRY-consolidated across `BlazeClient`, `BlazeCDNClient`, and `BlazeResilientExecutor`.
+internal enum BlazeRuntimeSupport {
+    static func targetEndpoint(for request: URLRequest?, fallbackBaseURL: URL) -> (url: URL, host: String, path: String) {
+        let url = request?.url ?? fallbackBaseURL
+        return (url, url.host ?? "", url.path)
+    }
+
+    static func unwrapData(_ data: Data?) -> Data {
+        data ?? Data()
+    }
+
+    static func diskEntrySize(for url: URL) -> Int {
+        (try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0
+    }
+
+    static func diskEntryAttributes(for url: URL) -> (size: Int, modifiedAt: Date) {
+        let values = try? url.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
+        return (values?.fileSize ?? 0, values?.contentModificationDate ?? .distantPast)
+    }
+
+    static func resolvesHTTP3Capable(
+        enableHTTP3: Bool,
+        disableHTTP3OnSimulator: Bool,
+        protocolClasses: [AnyClass]?
+    ) -> Bool {
+        #if targetEnvironment(simulator)
+        let hasCustomProtocols = protocolClasses.map { !$0.isEmpty } ?? false
+        return enableHTTP3 && (!disableHTTP3OnSimulator || hasCustomProtocols)
+        #else
+        return enableHTTP3
+        #endif
+    }
+}
+
 /// Outcome of a single raw network transport attempt passed into `BlazeResilientExecutor`.
 internal enum BlazeAttemptOutcome<Output: Sendable>: Sendable {
     case success(
@@ -31,6 +65,15 @@ internal struct BlazeResilientResult<Output: Sendable>: Sendable {
     let retryCount: Int
     let networkTimeMs: Double
     let lastContext: BlazeInterceptorRequestContext
+
+    func unwrappedSuccess() throws -> Output {
+        switch resolution {
+        case .success(let output):
+            return output
+        case .notModified:
+            throw BlazeError.invalidResponse
+        }
+    }
 }
 
 /// Captures terminal failure along with accurate retry and timing metadata for metrics & interceptors.
@@ -91,15 +134,15 @@ internal struct BlazeResilientExecutor: Sendable {
         var latestAttempt = 0
         var lastTransport: BlazeTransportMetrics?
 
-        while true {
-            try Task.checkCancellation()
+        while !Task.isCancelled {
+            let seenAuthGeneration = await authCoordinator.currentGeneration
 
-            let initialURL = baseRequest.url ?? baseURL
+            let initialEndpoint = BlazeRuntimeSupport.targetEndpoint(for: baseRequest, fallbackBaseURL: baseURL)
             let initialHeaders = BlazeHeaderExtractor.extract(from: baseRequest.allHTTPHeaderFields)
             let preAdaptContext = BlazeInterceptorRequestContext(
                 requestID: requestID,
                 method: method,
-                url: initialURL,
+                url: initialEndpoint.url,
                 headers: initialHeaders,
                 attempt: latestAttempt,
                 redactedQueryKeys: redactedQueryParameters
@@ -120,19 +163,19 @@ internal struct BlazeResilientExecutor: Sendable {
                     networkTimeMs: networkStart.duration(to: .now).milliseconds,
                     transport: lastTransport,
                     context: preAdaptContext,
-                    host: initialURL.host ?? "",
-                    path: initialURL.path
+                    host: initialEndpoint.host,
+                    path: initialEndpoint.path
                 )
             }
 
             let resolvedHeaders = BlazeHeaderExtractor.extract(from: adaptedRequest.allHTTPHeaderFields)
-            let targetURL = adaptedRequest.url ?? baseURL
-            let host = targetURL.host ?? ""
+            let targetEndpoint = BlazeRuntimeSupport.targetEndpoint(for: adaptedRequest, fallbackBaseURL: baseURL)
+            let host = targetEndpoint.host
 
             let context = BlazeInterceptorRequestContext(
                 requestID: requestID,
                 method: method,
-                url: targetURL,
+                url: targetEndpoint.url,
                 headers: resolvedHeaders,
                 attempt: latestAttempt,
                 redactedQueryKeys: redactedQueryParameters
@@ -142,9 +185,11 @@ internal struct BlazeResilientExecutor: Sendable {
                 await interceptor.willSend(context: context)
             }
 
+            var passedBreakerCheck = false
             do {
                 if let breaker = circuitBreaker, !host.isEmpty {
                     try await breaker.checkAvailability(for: host)
+                    passedBreakerCheck = true
                 }
                 if let limiter = rateLimiter, !host.isEmpty {
                     try await limiter.acquire(host: host)
@@ -207,10 +252,16 @@ internal struct BlazeResilientExecutor: Sendable {
                            headers: responseHeaders,
                            attempt: authRefreshCount
                        ) {
+                        if let breaker = circuitBreaker, !host.isEmpty {
+                            await breaker.releaseProbe(for: host)
+                        }
                         authRefreshCount += 1
                         totalRetries += 1
                         latestAttempt += 1
-                        try await authCoordinator.refreshIfNeeded(using: authRefreshHandler)
+                        try await authCoordinator.refreshIfNeeded(
+                            using: authRefreshHandler,
+                            seenGeneration: seenAuthGeneration
+                        )
                         continue
                     }
 
@@ -246,7 +297,7 @@ internal struct BlazeResilientExecutor: Sendable {
                 let classified = BlazeError.classify(error)
 
                 if case .networkFailure(let urlError) = classified {
-                    if let breaker = circuitBreaker, !host.isEmpty, urlError.code != .cancelled {
+                    if let breaker = circuitBreaker, !host.isEmpty, passedBreakerCheck {
                         await breaker.recordFailure(for: host, statusCode: nil)
                     }
                     if allowsRetry,
@@ -266,6 +317,8 @@ internal struct BlazeResilientExecutor: Sendable {
                         }
                         continue
                     }
+                } else if let breaker = circuitBreaker, !host.isEmpty, passedBreakerCheck {
+                    await breaker.releaseProbe(for: host)
                 }
 
                 throw BlazeResilientFailure(
@@ -275,10 +328,11 @@ internal struct BlazeResilientExecutor: Sendable {
                     transport: lastTransport,
                     context: context,
                     host: host,
-                    path: targetURL.path
+                    path: targetEndpoint.path
                 )
             }
         }
+        throw CancellationError()
     }
 
     func recordSuccess(
@@ -307,7 +361,6 @@ internal struct BlazeResilientExecutor: Sendable {
                 initTimeMs: initMs,
                 networkTimeMs: networkMs,
                 parsingTimeMs: parsingMs,
-                renderingTimeMs: nil,
                 retryCount: retryCount,
                 transport: transport
             )
@@ -317,17 +370,15 @@ internal struct BlazeResilientExecutor: Sendable {
             metric = nil
         }
 
-        if !interceptors.isEmpty {
-            let logEntry = BlazeNetworkLogEntry(
-                context: context,
-                status: .success,
-                httpStatusCode: statusCode,
-                errorType: nil,
-                metric: metric
-            )
-            for interceptor in interceptors {
-                await interceptor.didComplete(entry: logEntry)
-            }
+        let entry = BlazeNetworkLogEntry(
+            context: context,
+            status: .success,
+            httpStatusCode: statusCode,
+            errorType: nil,
+            metric: metric
+        )
+        for interceptor in interceptors {
+            await interceptor.didComplete(entry: entry)
         }
         return metric
     }
@@ -347,7 +398,7 @@ internal struct BlazeResilientExecutor: Sendable {
         let metric: BlazeAPIMetric?
         let isMetricsEnabled = await metricsTracker.isEnabled
         if isMetricsEnabled {
-            let recorded = BlazeAPIMetric(
+            let failedMetric = BlazeAPIMetric(
                 requestID: context.requestID,
                 method: method,
                 host: host,
@@ -357,27 +408,24 @@ internal struct BlazeResilientExecutor: Sendable {
                 initTimeMs: initMs,
                 networkTimeMs: networkMs,
                 parsingTimeMs: parsingMs,
-                renderingTimeMs: nil,
                 retryCount: retryCount,
                 transport: transport
             )
-            await metricsTracker.record(recorded)
-            metric = recorded
+            await metricsTracker.record(failedMetric)
+            metric = failedMetric
         } else {
             metric = nil
         }
 
-        if !interceptors.isEmpty {
-            let entry = BlazeNetworkLogEntry(
-                context: context,
-                status: .failure,
-                httpStatusCode: error.statusCode,
-                errorType: error.errorType,
-                metric: metric
-            )
-            for interceptor in interceptors {
-                await interceptor.didComplete(entry: entry)
-            }
+        let entry = BlazeNetworkLogEntry(
+            context: context,
+            status: .failure,
+            httpStatusCode: error.statusCode,
+            errorType: error.errorType,
+            metric: metric
+        )
+        for interceptor in interceptors {
+            await interceptor.didComplete(entry: entry)
         }
     }
 }

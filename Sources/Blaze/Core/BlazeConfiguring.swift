@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 // MARK: - Segregated Configuration Protocols (Interface Segregation & Default-Off Capabilities)
@@ -8,6 +9,7 @@ public protocol BlazeBaseConfiguring: Sendable {
     var commonHeaders: BlazeHeaders { get }
     var requestTimeout: TimeInterval { get }
     var resourceTimeout: TimeInterval { get }
+    var waitsForConnectivity: Bool { get }
     var defaultPriority: BlazeExecutionPriority { get }
     var redirectPolicy: BlazeRedirectPolicy { get }
     var protocolClasses: [AnyClass]? { get }
@@ -18,6 +20,7 @@ public extension BlazeBaseConfiguring {
     var commonHeaders: BlazeHeaders { BlazeHeaders() }
     var requestTimeout: TimeInterval { 30 }
     var resourceTimeout: TimeInterval { 60 }
+    var waitsForConnectivity: Bool { false }
     var defaultPriority: BlazeExecutionPriority { .utility }
     var redirectPolicy: BlazeRedirectPolicy { .followAll }
     var protocolClasses: [AnyClass]? { nil }
@@ -27,10 +30,12 @@ public extension BlazeBaseConfiguring {
 /// Opt-in HTTP/3 protocol capability (`false` by default).
 public protocol BlazeTransportProtocolConfiguring: Sendable {
     var enableHTTP3: Bool { get }
+    var disableHTTP3OnSimulator: Bool { get }
 }
 
 public extension BlazeTransportProtocolConfiguring {
     var enableHTTP3: Bool { false }
+    var disableHTTP3OnSimulator: Bool { true }
 }
 
 /// Opt-in Brotli response decompression & request body compression (`false` by default).
@@ -79,6 +84,7 @@ public protocol BlazeCachingConfiguring: Sendable {
     var responseCacheMemoryLimitBytes: Int { get }
     var responseCacheDiskLimitBytes: Int { get }
     var responseCacheNamespace: String { get }
+    var cacheEncryptionKey: SymmetricKey? { get }
 }
 
 public extension BlazeCachingConfiguring {
@@ -86,6 +92,7 @@ public extension BlazeCachingConfiguring {
     var responseCacheMemoryLimitBytes: Int { 0 }
     var responseCacheDiskLimitBytes: Int { 0 }
     var responseCacheNamespace: String { "default" }
+    var cacheEncryptionKey: SymmetricKey? { nil }
 }
 
 /// Opt-in resilience capabilities (`nil` / `false` by default).
@@ -148,11 +155,13 @@ public extension BlazeUserAgentConfiguring {
 public protocol BlazeBackgroundSessionConfiguring: Sendable {
     var backgroundSessionIdentifier: String? { get }
     var sharedContainerIdentifier: String? { get }
+    var onBackgroundDownloadCompleted: (@Sendable (BlazeDownloadResult) -> Void)? { get }
 }
 
 public extension BlazeBackgroundSessionConfiguring {
     var backgroundSessionIdentifier: String? { nil }
     var sharedContainerIdentifier: String? { nil }
+    var onBackgroundDownloadCompleted: (@Sendable (BlazeDownloadResult) -> Void)? { nil }
 }
 
 /// Composed configuration protocol for `BlazeClient`.

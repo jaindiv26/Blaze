@@ -45,7 +45,7 @@ public struct BlazeHeaders: Sendable, Equatable, Codable, ExpressibleByDictionar
 
     public subscript(name: String) -> String? {
         get {
-            guard let entries = storage[name.lowercased()], !entries.isEmpty else { return nil }
+            guard let entries = storage[name.lowercased()] else { return nil }
             if entries.count == 1 {
                 return entries[0].value
             }
@@ -65,19 +65,23 @@ public struct BlazeHeaders: Sendable, Equatable, Codable, ExpressibleByDictionar
         storage[name.lowercased()]?.map(\.value) ?? []
     }
 
-    /// Sets or replaces all header values for `name` (case-insensitive). Drops empty names.
+    /// Sets or replaces all header values for `name` (case-insensitive).
+    /// Drops empty names and strips CR/LF characters to prevent HTTP header injection.
     public mutating func set(_ name: String, value: String) {
-        let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmedName.isEmpty else { return }
-        storage[trimmedName.lowercased()] = [Entry(originalName: trimmedName, value: value)]
+        let safeName = Self.sanitizeName(name)
+        guard !safeName.isEmpty else { return }
+        let safeValue = Self.sanitizeValue(value)
+        storage[safeName.lowercased()] = [Entry(originalName: safeName, value: safeValue)]
     }
 
-    /// Appends a header value without overwriting existing entries for `name`. Drops empty names.
+    /// Appends a header value without overwriting existing entries for `name`.
+    /// Drops empty names and strips CR/LF characters to prevent HTTP header injection.
     public mutating func add(_ name: String, value: String) {
-        let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmedName.isEmpty else { return }
-        storage[trimmedName.lowercased(), default: []].append(
-            Entry(originalName: trimmedName, value: value)
+        let safeName = Self.sanitizeName(name)
+        guard !safeName.isEmpty else { return }
+        let safeValue = Self.sanitizeValue(value)
+        storage[safeName.lowercased(), default: []].append(
+            Entry(originalName: safeName, value: safeValue)
         )
     }
 
@@ -143,5 +147,16 @@ public struct BlazeHeaders: Sendable, Equatable, Codable, ExpressibleByDictionar
                 urlRequest.addValue(pair.value, forHTTPHeaderField: pair.name)
             }
         }
+    }
+
+    private static func sanitizeName(_ name: String) -> String {
+        sanitizeValue(name).trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private static func sanitizeValue(_ value: String) -> String {
+        value
+            .replacingOccurrences(of: "\r", with: "")
+            .replacingOccurrences(of: "\n", with: "")
+            .replacingOccurrences(of: "\0", with: "")
     }
 }

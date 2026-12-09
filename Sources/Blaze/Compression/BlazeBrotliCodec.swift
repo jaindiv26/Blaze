@@ -4,17 +4,21 @@ import Foundation
 /// Brotli compression and decompression codec backed by Apple's native `Compression` framework.
 public enum BlazeBrotliCodec: Sendable {
     private static let chunkSize = 64 * 1024
+    public static let defaultMaxDecompressedSize = 64 * 1024 * 1024
 
     /// Compresses `data` using Brotli (`Algorithm.brotli`).
     public static func compress(_ data: Data) throws -> Data {
         if data.isEmpty { return Data() }
-        return try process(data, operation: .compress)
+        return try process(data, operation: .compress, maxOutputSize: Int.max)
     }
 
-    /// Decompresses Brotli-encoded `data` using `Algorithm.brotli`.
-    public static func decompress(_ data: Data) throws -> Data {
+    /// Decompresses Brotli-encoded `data` using `Algorithm.brotli` with decompression-bomb protection.
+    public static func decompress(
+        _ data: Data,
+        maxDecompressedSize: Int = defaultMaxDecompressedSize
+    ) throws -> Data {
         if data.isEmpty { return Data() }
-        return try process(data, operation: .decompress)
+        return try process(data, operation: .decompress, maxOutputSize: maxDecompressedSize)
     }
 
     /// Checks `Content-Encoding` header and decompresses when Brotli (`br`) is indicated,
@@ -22,7 +26,8 @@ public enum BlazeBrotliCodec: Sendable {
     public static func decompressIfNeeded(
         _ data: Data,
         contentEncoding: String?,
-        wasDecodedByTransport: Bool = false
+        wasDecodedByTransport: Bool = false,
+        maxDecompressedSize: Int = defaultMaxDecompressedSize
     ) throws -> Data {
         guard !wasDecodedByTransport, let contentEncoding, !data.isEmpty else {
             return data
@@ -33,50 +38,63 @@ public enum BlazeBrotliCodec: Sendable {
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
 
         if tokens.contains("br") || tokens.contains("brotli") {
-            return try decompress(data)
+            return try decompress(data, maxDecompressedSize: maxDecompressedSize)
         }
         return data
     }
 
-    private static func process(_ source: Data, operation: FilterOperation) throws -> Data {
+    private static func process(
+        _ source: Data,
+        operation: FilterOperation,
+        maxOutputSize: Int
+    ) throws -> Data {
         var output = Data()
-        switch operation {
-        case .compress:
+        if operation == .compress {
             output.reserveCapacity(max(64, source.count / 2))
-        case .decompress:
-            output.reserveCapacity(max(128, source.count * 2))
-        @unknown default:
-            break
+        } else {
+            output.reserveCapacity(max(128, min(maxOutputSize, source.count * 2)))
         }
 
-        let filter: OutputFilter
+        var exceededLimit = false
         do {
-            filter = try OutputFilter(operation, using: .brotli, bufferCapacity: chunkSize) { chunk in
-                if let chunk {
-                    output.append(chunk)
+            let filter = try OutputFilter(operation, using: .brotli, bufferCapacity: chunkSize) { chunk in
+                guard let chunk, !exceededLimit else { return }
+                if operation == .decompress, output.count + chunk.count > maxOutputSize {
+                    exceededLimit = true
+                    return
                 }
+                output.append(chunk)
             }
-        } catch {
-            throw BlazeError.compressionFailed("Failed to initialize Brotli \(operation) filter: \(error.localizedDescription)")
-        }
 
-        do {
             try source.withUnsafeBytes { rawBuffer in
-                guard let baseAddress = rawBuffer.baseAddress else { return }
-                let totalCount = rawBuffer.count
-                var offset = 0
-                while offset < totalCount {
-                    let count = min(chunkSize, totalCount - offset)
-                    let zeroCopySlice = Data(
-                        bytesNoCopy: UnsafeMutableRawPointer(mutating: baseAddress.advanced(by: offset)),
-                        count: count,
-                        deallocator: .none
-                    )
-                    try filter.write(zeroCopySlice)
-                    offset += count
+                if let baseAddress = rawBuffer.baseAddress {
+                    let totalCount = rawBuffer.count
+                    var offset = 0
+                    while offset < totalCount {
+                        let count = min(chunkSize, totalCount - offset)
+                        let zeroCopySlice = Data(
+                            bytesNoCopy: UnsafeMutableRawPointer(mutating: baseAddress.advanced(by: offset)),
+                            count: count,
+                            deallocator: .none
+                        )
+                        try filter.write(zeroCopySlice)
+                        if exceededLimit {
+                            throw BlazeError.compressionFailed(
+                                "Decompressed payload exceeded limit of \(maxOutputSize) bytes."
+                            )
+                        }
+                        offset += count
+                    }
                 }
             }
             try filter.finalize()
+            if exceededLimit {
+                throw BlazeError.compressionFailed(
+                    "Decompressed payload exceeded limit of \(maxOutputSize) bytes."
+                )
+            }
+        } catch let blazeError as BlazeError {
+            throw blazeError
         } catch {
             throw BlazeError.compressionFailed("Brotli \(operation) processing failed: \(error.localizedDescription)")
         }
@@ -88,15 +106,22 @@ public enum BlazeBrotliCodec: Sendable {
 /// `BlazePayloadCompressing` implementation backed by `BlazeBrotliCodec`.
 public struct BlazeBrotliCompressor: BlazePayloadCompressing, Sendable {
     public let contentEncodingToken = "br"
+    public let defaultMaxDecompressedSize: Int
 
-    public init() {}
+    public init(defaultMaxDecompressedSize: Int = BlazeBrotliCodec.defaultMaxDecompressedSize) {
+        self.defaultMaxDecompressedSize = defaultMaxDecompressedSize
+    }
 
     public func compress(_ data: Data) throws -> Data {
         try BlazeBrotliCodec.compress(data)
     }
 
     public func decompress(_ data: Data) throws -> Data {
-        try BlazeBrotliCodec.decompress(data)
+        try BlazeBrotliCodec.decompress(data, maxDecompressedSize: defaultMaxDecompressedSize)
+    }
+
+    public func decompress(_ data: Data, maxDecompressedSize: Int) throws -> Data {
+        try BlazeBrotliCodec.decompress(data, maxDecompressedSize: maxDecompressedSize)
     }
 
     public func decompressIfNeeded(
@@ -107,7 +132,22 @@ public struct BlazeBrotliCompressor: BlazePayloadCompressing, Sendable {
         try BlazeBrotliCodec.decompressIfNeeded(
             data,
             contentEncoding: contentEncoding,
-            wasDecodedByTransport: wasDecodedByTransport
+            wasDecodedByTransport: wasDecodedByTransport,
+            maxDecompressedSize: defaultMaxDecompressedSize
+        )
+    }
+
+    public func decompressIfNeeded(
+        _ data: Data,
+        contentEncoding: String?,
+        wasDecodedByTransport: Bool,
+        maxDecompressedSize: Int
+    ) throws -> Data {
+        try BlazeBrotliCodec.decompressIfNeeded(
+            data,
+            contentEncoding: contentEncoding,
+            wasDecodedByTransport: wasDecodedByTransport,
+            maxDecompressedSize: maxDecompressedSize
         )
     }
 }

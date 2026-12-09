@@ -18,11 +18,14 @@ public struct BlazeImage<Placeholder: View>: View {
     private let hostOverride: String?
     private let priority: BlazeExecutionPriority?
     private let contentMode: ContentMode
+    private let onFailure: (@MainActor @Sendable (any Error) -> Void)?
     private let placeholder: () -> Placeholder
 
     @Environment(\.displayScale) private var displayScale
     @State private var loadedImage: PlatformImage?
+    @State private var loadedIdentity = ""
     @State private var isVisible = false
+    @State private var needsReloadOnAppear = false
     @State private var reloadToken = 0
 
     public init(
@@ -35,6 +38,7 @@ public struct BlazeImage<Placeholder: View>: View {
         hostOverride: String? = nil,
         priority: BlazeExecutionPriority? = nil,
         contentMode: ContentMode = .fill,
+        onFailure: (@MainActor @Sendable (any Error) -> Void)? = nil,
         @ViewBuilder placeholder: @escaping () -> Placeholder
     ) {
         self.client = client
@@ -46,6 +50,7 @@ public struct BlazeImage<Placeholder: View>: View {
         self.hostOverride = hostOverride
         self.priority = priority
         self.contentMode = contentMode
+        self.onFailure = onFailure
         self.placeholder = placeholder
     }
 
@@ -55,7 +60,8 @@ public struct BlazeImage<Placeholder: View>: View {
                 width: max(0, proxy.size.width * displayScale),
                 height: max(0, proxy.size.height * displayScale)
             )
-            let loadKey = "\(path)|\(Int(pixelSize.width))x\(Int(pixelSize.height))|\(reloadToken)"
+            let assetIdentity = "\(path)|\(Int(pixelSize.width))x\(Int(pixelSize.height))"
+            let loadKey = "\(assetIdentity)|\(reloadToken)"
 
             ZStack {
                 if let loadedImage {
@@ -70,7 +76,8 @@ public struct BlazeImage<Placeholder: View>: View {
             .clipped()
             .onAppear {
                 isVisible = true
-                if loadedImage == nil {
+                if needsReloadOnAppear {
+                    needsReloadOnAppear = false
                     reloadToken &+= 1
                 }
             }
@@ -82,12 +89,19 @@ public struct BlazeImage<Placeholder: View>: View {
                     for: BlazeCDNClient.didPurgeMemoryNotification,
                     object: client
                 )
+                .receive(on: DispatchQueue.main)
             ) { _ in
                 if !isVisible {
                     loadedImage = nil
+                    needsReloadOnAppear = true
                 }
             }
             .task(id: loadKey) {
+                if loadedIdentity != assetIdentity {
+                    loadedImage = nil
+                    loadedIdentity = assetIdentity
+                    needsReloadOnAppear = false
+                }
                 let targetSize: CGSize? = (pixelSize.width > 0 && pixelSize.height > 0) ? pixelSize : nil
                 let request = BlazeCDNImageRequest(
                     path: path,
@@ -99,9 +113,14 @@ public struct BlazeImage<Placeholder: View>: View {
                     hostOverride: hostOverride,
                     priority: priority
                 )
-                if let result = try? await client.loadImage(request) {
+                do {
+                    let result = try await client.loadImage(request)
                     if !Task.isCancelled {
                         loadedImage = result.image
+                    }
+                } catch {
+                    if !Task.isCancelled {
+                        onFailure?(error)
                     }
                 }
             }
@@ -127,7 +146,8 @@ public extension BlazeImage where Placeholder == Color {
         headers: BlazeHeaders = BlazeHeaders(),
         hostOverride: String? = nil,
         priority: BlazeExecutionPriority? = nil,
-        contentMode: ContentMode = .fill
+        contentMode: ContentMode = .fill,
+        onFailure: (@MainActor @Sendable (any Error) -> Void)? = nil
     ) {
         self.init(
             client: client,
@@ -139,6 +159,7 @@ public extension BlazeImage where Placeholder == Color {
             hostOverride: hostOverride,
             priority: priority,
             contentMode: contentMode,
+            onFailure: onFailure,
             placeholder: { Color.gray.opacity(0.15) }
         )
     }

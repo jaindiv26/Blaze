@@ -12,11 +12,45 @@ public protocol BlazePayloadCompressing: Sendable {
     var contentEncodingToken: String { get }
     func compress(_ data: Data) throws -> Data
     func decompress(_ data: Data) throws -> Data
+    func decompress(_ data: Data, maxDecompressedSize: Int) throws -> Data
     func decompressIfNeeded(
         _ data: Data,
         contentEncoding: String?,
         wasDecodedByTransport: Bool
     ) throws -> Data
+    func decompressIfNeeded(
+        _ data: Data,
+        contentEncoding: String?,
+        wasDecodedByTransport: Bool,
+        maxDecompressedSize: Int
+    ) throws -> Data
+}
+
+public extension BlazePayloadCompressing {
+    func decompress(_ data: Data, maxDecompressedSize: Int) throws -> Data {
+        let decoded = try decompress(data)
+        if decoded.count > maxDecompressedSize {
+            throw BlazeError.compressionFailed("Decompressed payload exceeded limit of \(maxDecompressedSize) bytes.")
+        }
+        return decoded
+    }
+
+    func decompressIfNeeded(
+        _ data: Data,
+        contentEncoding: String?,
+        wasDecodedByTransport: Bool,
+        maxDecompressedSize: Int
+    ) throws -> Data {
+        let decoded = try decompressIfNeeded(
+            data,
+            contentEncoding: contentEncoding,
+            wasDecodedByTransport: wasDecodedByTransport
+        )
+        if decoded.count > maxDecompressedSize {
+            throw BlazeError.compressionFailed("Decompressed payload exceeded limit of \(maxDecompressedSize) bytes.")
+        }
+        return decoded
+    }
 }
 
 /// Cached HTTP response payload stored by `BlazeAPIResponseCaching`.
@@ -64,7 +98,12 @@ public protocol BlazeCircuitBreaking: Actor {
     func checkAvailability(for host: String) throws
     func recordSuccess(for host: String)
     func recordFailure(for host: String, statusCode: Int?)
+    func releaseProbe(for host: String)
     func reset(host: String?)
+}
+
+public extension BlazeCircuitBreaking {
+    func releaseProbe(for host: String) {}
 }
 
 /// Abstraction over per-host concurrency and sliding-window rate limiters.
@@ -82,4 +121,14 @@ public protocol BlazeMetricsTracking: Actor {
     func metric(for requestID: UUID) -> BlazeAPIMetric?
     func allMetrics() -> [BlazeAPIMetric]
     func clear()
+}
+
+/// Pluggable HTTP data transport abstraction enabling pure-Swift test doubles or custom network stacks
+/// without requiring global `URLProtocol` registration.
+public protocol BlazeNetworkTransport: Sendable {
+    func executeDataTask(
+        _ urlRequest: URLRequest,
+        priority: BlazeExecutionPriority,
+        progressHandler: @escaping @Sendable (BlazeTransferProgress) -> Void
+    ) async throws -> (data: Data, response: HTTPURLResponse, metrics: URLSessionTaskMetrics?)
 }

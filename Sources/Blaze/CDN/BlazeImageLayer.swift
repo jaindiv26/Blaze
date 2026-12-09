@@ -9,6 +9,7 @@ import UIKit
 public struct BlazeCDNImageRequest: Sendable, Equatable {
     public let path: String
     public let targetPixelSize: CGSize?
+    public let downsampleToTargetSize: Bool
     public let formatOverride: BlazeImageFormat?
     public let qualityOverride: Int?
     public let query: BlazeQueryBuilder
@@ -19,6 +20,7 @@ public struct BlazeCDNImageRequest: Sendable, Equatable {
     public init(
         path: String,
         targetPixelSize: CGSize? = nil,
+        downsampleToTargetSize: Bool = false,
         formatOverride: BlazeImageFormat? = nil,
         qualityOverride: Int? = nil,
         query: BlazeQueryBuilder = BlazeQueryBuilder(),
@@ -28,6 +30,7 @@ public struct BlazeCDNImageRequest: Sendable, Equatable {
     ) {
         self.path = path
         self.targetPixelSize = targetPixelSize
+        self.downsampleToTargetSize = downsampleToTargetSize
         self.formatOverride = formatOverride
         self.qualityOverride = qualityOverride
         self.query = query

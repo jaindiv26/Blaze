@@ -65,7 +65,7 @@ public struct BlazeInterceptorRequestContext: Sendable, Equatable {
 
     private static func sanitizeURL(_ url: URL, redactedQueryKeys: Set<String>) -> String {
         guard var components = URLComponents(url: url, resolvingAgainstBaseURL: false) else {
-            return url.path
+            return sanitizeControlCharacters(url.path)
         }
         components.user = nil
         components.password = nil
@@ -80,7 +80,19 @@ public struct BlazeInterceptorRequestContext: Sendable, Equatable {
                 return item
             }
         }
-        return components.string ?? "\(components.host ?? "")\(components.path)"
+        return sanitizeURLComponents(components)
+    }
+
+    internal static func sanitizeURLComponents(_ components: URLComponents) -> String {
+        let raw = components.string ?? components.path
+        return sanitizeControlCharacters(raw)
+    }
+
+    internal static func sanitizeControlCharacters(_ string: String) -> String {
+        string
+            .replacingOccurrences(of: "\r", with: "")
+            .replacingOccurrences(of: "\n", with: "")
+            .replacingOccurrences(of: "\0", with: "")
     }
 }
 
@@ -110,7 +122,8 @@ public struct BlazeNetworkLogEntry: Sendable, Equatable {
     ) {
         self.requestID = context.requestID
         self.method = context.method
-        self.endpoint = context.urlWithoutSensitiveQuery
+        let safeEndpoint = BlazeInterceptorRequestContext.sanitizeControlCharacters(context.urlWithoutSensitiveQuery)
+        self.endpoint = safeEndpoint
         self.status = status
         self.httpStatusCode = httpStatusCode
         self.errorType = errorType
@@ -119,7 +132,7 @@ public struct BlazeNetworkLogEntry: Sendable, Equatable {
         var parts: [String] = [
             "[Blaze]",
             context.method.rawValue,
-            context.urlWithoutSensitiveQuery,
+            safeEndpoint,
             "-> \(status.rawValue)"
         ]
         if let httpStatusCode {
@@ -138,7 +151,8 @@ public struct BlazeNetworkLogEntry: Sendable, Equatable {
                 timingParts.append(String(format: "render=%.2fms", renderMs))
             }
             if let proto = metric.transport?.networkProtocolName {
-                timingParts.append("proto=\(proto)")
+                let safeProto = BlazeInterceptorRequestContext.sanitizeControlCharacters(proto)
+                timingParts.append("proto=\(safeProto)")
             }
             timingParts.append("retries=\(metric.retryCount)")
             parts.append("metrics=(\(timingParts.joined(separator: ", ")))")
@@ -160,16 +174,13 @@ public protocol BlazeLogOutput: Sendable {
 
 /// Default `os.Logger`-backed output handler. Never records request or response payloads.
 public struct BlazeOSLogOutput: BlazeLogOutput {
-    private let subsystem: String
-    private let category: String
+    private let logger: Logger
 
     public init(subsystem: String = "com.blaze.networking", category: String = "API") {
-        self.subsystem = subsystem
-        self.category = category
+        self.logger = Logger(subsystem: subsystem, category: category)
     }
 
     public func write(_ entry: BlazeNetworkLogEntry) async {
-        let logger = Logger(subsystem: subsystem, category: category)
         switch entry.status {
         case .success:
             logger.info("\(entry.formattedMessage, privacy: .public)")

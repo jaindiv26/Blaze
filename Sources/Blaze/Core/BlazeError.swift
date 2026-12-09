@@ -93,6 +93,28 @@ public enum BlazeError: Error, Sendable, Equatable {
         return try? parser.decode(T.self, from: bodyData)
     }
 
+    /// Formats a `DecodingError` including exact coding path and failure context for diagnostics.
+    public static func describeDecodingError(_ error: DecodingError) -> String {
+        func formatPath(_ path: [any CodingKey]) -> String {
+            let formatted = path.map { key in
+                key.intValue.map { "[\($0)]" } ?? key.stringValue
+            }.joined(separator: ".")
+            return formatted.isEmpty ? "<root>" : formatted
+        }
+        var detail = error.localizedDescription
+        if case .keyNotFound(let key, let context) = error {
+            let path = formatPath(context.codingPath + [key])
+            detail = "Missing key '\(key.stringValue)' at '\(path)': \(context.debugDescription)"
+        } else if case .typeMismatch(let expected, let context) = error {
+            detail = "Type mismatch for \(expected) at '\(formatPath(context.codingPath))': \(context.debugDescription)"
+        } else if case .valueNotFound(let expected, let context) = error {
+            detail = "Missing value of type \(expected) at '\(formatPath(context.codingPath))': \(context.debugDescription)"
+        } else if case .dataCorrupted(let context) = error {
+            detail = "Data corrupted at '\(formatPath(context.codingPath))': \(context.debugDescription)"
+        }
+        return detail
+    }
+
     /// Classifies any Swift `Error` into a `BlazeError`.
     public static func classify(_ error: any Error) -> BlazeError {
         if let blazeError = error as? BlazeError {
@@ -104,8 +126,8 @@ public enum BlazeError: Error, Sendable, Equatable {
         if let urlError = error as? URLError {
             return urlError.code == .cancelled ? .cancelled : .networkFailure(urlError)
         }
-        if error is DecodingError {
-            return .decodingFailed(error.localizedDescription)
+        if let decodingError = error as? DecodingError {
+            return .decodingFailed(describeDecodingError(decodingError))
         }
         if error is EncodingError {
             return .encodingFailed(error.localizedDescription)

@@ -17,8 +17,12 @@ public struct BlazeSSEEvent: Sendable, Equatable {
     }
 }
 
-/// Incremental parser converting UTF-8 byte chunks or lines into `BlazeSSEEvent` records.
+/// Incremental WHATWG-compliant parser converting UTF-8 byte chunks (including split multi-byte sequences,
+/// BOM headers, and `\r\n`/`\r`/`\n` boundaries) into `BlazeSSEEvent` records.
 internal struct BlazeSSEParser: Sendable {
+    private var pendingBytes = Data()
+    private var strippedBOM = false
+    private var pendingCR = false
     private var buffer = ""
     private var currentID: String?
     private var currentEvent: String?
@@ -26,24 +30,19 @@ internal struct BlazeSSEParser: Sendable {
     private var currentRetryMs: Int?
 
     mutating func feed(_ chunk: Data) -> [BlazeSSEEvent] {
-        guard let text = String(data: chunk, encoding: .utf8), !text.isEmpty else {
-            return []
-        }
-        buffer += text.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
-
-        var events: [BlazeSSEEvent] = []
-        while let newlineIndex = buffer.firstIndex(of: "\n") {
-            let line = String(buffer[..<newlineIndex])
-            buffer.removeSubrange(...newlineIndex)
-            if let event = processLine(line) {
-                events.append(event)
-            }
-        }
-        return events
+        guard !chunk.isEmpty else { return [] }
+        pendingBytes.append(chunk)
+        let decoded = extractUTF8Text(flushingAll: false)
+        guard !decoded.isEmpty else { return [] }
+        appendNormalized(decoded)
+        return drainCompleteLines()
     }
 
     mutating func finish() -> [BlazeSSEEvent] {
-        var events: [BlazeSSEEvent] = []
+        pendingBytes.removeAll()
+        pendingCR = false
+
+        var events = drainCompleteLines()
         if !buffer.isEmpty {
             let tail = buffer
             buffer.removeAll()
@@ -51,6 +50,91 @@ internal struct BlazeSSEParser: Sendable {
         }
         if let finalEvent = flushEvent() {
             events.append(finalEvent)
+        }
+        return events
+    }
+
+    private mutating func extractUTF8Text(flushingAll: Bool) -> String {
+        guard !pendingBytes.isEmpty else { return "" }
+        if !strippedBOM {
+            if pendingBytes.starts(with: [0xEF, 0xBB, 0xBF]) {
+                pendingBytes.removeFirst(3)
+                strippedBOM = true
+            } else if !flushingAll,
+                      (pendingBytes == Data([0xEF]) || pendingBytes == Data([0xEF, 0xBB])) {
+                return ""
+            } else {
+                strippedBOM = true
+            }
+        }
+        guard !pendingBytes.isEmpty else { return "" }
+        if let valid = String(data: pendingBytes, encoding: .utf8) {
+            pendingBytes.removeAll(keepingCapacity: true)
+            return valid
+        }
+        if !flushingAll, let splitIndex = Self.incompleteTrailingUTF8Index(in: pendingBytes) {
+            let prefix = pendingBytes.prefix(splitIndex)
+            let remainder = Data(pendingBytes.dropFirst(splitIndex))
+            if let validPrefix = String(data: prefix, encoding: .utf8) {
+                pendingBytes = remainder
+                return validPrefix
+            }
+        }
+        pendingBytes.removeAll(keepingCapacity: true)
+        return ""
+    }
+
+    private static func incompleteTrailingUTF8Index(in data: Data) -> Int? {
+        let count = data.count
+        let maxLookback = min(3, count)
+        for offset in 1...maxLookback {
+            let idx = count - offset
+            let byte = data[data.startIndex + idx]
+            if (byte & 0xC0) == 0x80 {
+                continue
+            }
+            let expectedLength: Int
+            if (byte & 0xE0) == 0xC0, byte >= 0xC2 {
+                expectedLength = 2
+            } else if (byte & 0xF0) == 0xE0 {
+                expectedLength = 3
+            } else if (byte & 0xF8) == 0xF0, byte <= 0xF4 {
+                expectedLength = 4
+            } else {
+                return nil
+            }
+            return offset < expectedLength ? idx : nil
+        }
+        return nil
+    }
+
+    private mutating func appendNormalized(_ text: String) {
+        var input = text
+        if pendingCR {
+            if input.first == "\n" {
+                input.removeFirst()
+            }
+            pendingCR = false
+        }
+        if input.hasSuffix("\r") {
+            input.removeLast()
+            pendingCR = true
+            input.append("\n")
+        }
+        let normalized = input
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+        buffer += normalized
+    }
+
+    private mutating func drainCompleteLines() -> [BlazeSSEEvent] {
+        var events: [BlazeSSEEvent] = []
+        while let newlineIndex = buffer.firstIndex(of: "\n") {
+            let line = String(buffer[..<newlineIndex])
+            buffer.removeSubrange(...newlineIndex)
+            if let event = processLine(line) {
+                events.append(event)
+            }
         }
         return events
     }
@@ -83,10 +167,12 @@ internal struct BlazeSSEParser: Sendable {
             currentEvent = value
         case "id":
             if !value.contains("\0") {
-                currentID = value
+                currentID = value.isEmpty ? nil : value
             }
         case "retry":
-            if let ms = Int(value) {
+            if !value.isEmpty,
+               value.allSatisfy({ $0.isASCII && $0.isNumber }),
+               let ms = Int(value) {
                 currentRetryMs = ms
             }
         default:
@@ -96,7 +182,7 @@ internal struct BlazeSSEParser: Sendable {
     }
 
     private mutating func flushEvent() -> BlazeSSEEvent? {
-        guard !dataLines.isEmpty || currentEvent != nil || currentID != nil else {
+        guard !dataLines.isEmpty || currentEvent != nil else {
             currentRetryMs = nil
             return nil
         }
@@ -122,6 +208,15 @@ public enum BlazeWebSocketMessage: Sendable, Equatable {
     case data(Data)
 }
 
+/// Lifecycle state transitions observable on `BlazeWebSocketClient`.
+public enum BlazeWebSocketState: Sendable, Equatable {
+    case disconnected
+    case connecting
+    case connected(negotiatedProtocol: String?)
+    case reconnecting(attempt: Int)
+    case failed(BlazeError)
+}
+
 /// Segregated configuration protocol for `BlazeWebSocketClient` with optional capabilities OFF by default.
 public protocol BlazeWebSocketConfiguring: BlazeAuthConfiguring, BlazeUserAgentConfiguring {
     var url: URL { get }
@@ -134,6 +229,7 @@ public protocol BlazeWebSocketConfiguring: BlazeAuthConfiguring, BlazeUserAgentC
     var waitForConnectivityBeforeReconnect: Bool { get }
     var connectivityWaitTimeout: TimeInterval { get }
     var maximumMessageSize: Int { get }
+    var maxBufferedOutboundMessages: Int { get }
     var executionPriority: BlazeExecutionPriority { get }
     var protocolClasses: [AnyClass]? { get }
 }
@@ -148,12 +244,13 @@ public extension BlazeWebSocketConfiguring {
     var waitForConnectivityBeforeReconnect: Bool { false }
     var connectivityWaitTimeout: TimeInterval { 15.0 }
     var maximumMessageSize: Int { 16 * 1024 * 1024 }
+    var maxBufferedOutboundMessages: Int { 0 }
     var executionPriority: BlazeExecutionPriority { .userInitiated }
     var protocolClasses: [AnyClass]? { nil }
 }
 
 /// Concrete configuration for `BlazeWebSocketClient` conforming to `BlazeWebSocketConfiguring`.
-/// Optional heartbeat pings, auto-reconnect, connectivity wait, and global User-Agent default to OFF.
+/// Optional heartbeat pings, auto-reconnect, connectivity wait, outbound buffering, and global User-Agent default to OFF.
 public struct BlazeWebSocketConfiguration: BlazeWebSocketConfiguring, Sendable {
     public var url: URL
     public var headers: BlazeHeaders
@@ -165,6 +262,7 @@ public struct BlazeWebSocketConfiguration: BlazeWebSocketConfiguring, Sendable {
     public var waitForConnectivityBeforeReconnect: Bool
     public var connectivityWaitTimeout: TimeInterval
     public var maximumMessageSize: Int
+    public var maxBufferedOutboundMessages: Int
     public var executionPriority: BlazeExecutionPriority
     public var enableGlobalUserAgent: Bool
     public var userAgentConfigurationSetting: BlazeUserAgentConfiguration
@@ -187,6 +285,7 @@ public struct BlazeWebSocketConfiguration: BlazeWebSocketConfiguring, Sendable {
         waitForConnectivityBeforeReconnect: Bool = false,
         connectivityWaitTimeout: TimeInterval = 15.0,
         maximumMessageSize: Int = 16 * 1024 * 1024,
+        maxBufferedOutboundMessages: Int = 0,
         executionPriority: BlazeExecutionPriority = .userInitiated,
         enableGlobalUserAgent: Bool = false,
         userAgentConfiguration: BlazeUserAgentConfiguration = .default,
@@ -204,6 +303,7 @@ public struct BlazeWebSocketConfiguration: BlazeWebSocketConfiguring, Sendable {
         self.waitForConnectivityBeforeReconnect = waitForConnectivityBeforeReconnect
         self.connectivityWaitTimeout = max(0.2, connectivityWaitTimeout)
         self.maximumMessageSize = max(1024, maximumMessageSize)
+        self.maxBufferedOutboundMessages = max(0, maxBufferedOutboundMessages)
         self.executionPriority = executionPriority
         self.enableGlobalUserAgent = enableGlobalUserAgent
         self.userAgentConfigurationSetting = userAgentConfiguration
@@ -213,12 +313,61 @@ public struct BlazeWebSocketConfiguration: BlazeWebSocketConfiguring, Sendable {
     }
 }
 
+private final class BlazeWebSocketSessionDelegate: NSObject, URLSessionWebSocketDelegate, @unchecked Sendable {
+    var onOpen: (@Sendable (Int, String?) -> Void)?
+    var onClose: (@Sendable (Int, URLSessionWebSocketTask.CloseCode, Data?) -> Void)?
+
+    func urlSession(
+        _ session: URLSession,
+        webSocketTask: URLSessionWebSocketTask,
+        didOpenWithProtocol protocol: String?
+    ) {
+        onOpen?(webSocketTask.taskIdentifier, `protocol`)
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        webSocketTask: URLSessionWebSocketTask,
+        didCloseWith closeCode: URLSessionWebSocketTask.CloseCode,
+        reason: Data?
+    ) {
+        onClose?(webSocketTask.taskIdentifier, closeCode, reason)
+    }
+}
+
+/// Lock-protected single-shot gate ensuring `URLSessionWebSocketTask.sendPing` continuations
+/// always resume exactly once even when cancelled or when Foundation drops the pong callback.
+internal final class BlazePingContinuationBox: @unchecked Sendable {
+    private let lock = BlazeLock<(resumed: Bool, continuation: CheckedContinuation<Bool, Never>?)>((false, nil))
+
+    func attach(_ continuation: CheckedContinuation<Bool, Never>) -> Bool {
+        lock.withLock { state in
+            if state.resumed { return false }
+            state.continuation = continuation
+            return true
+        }
+    }
+
+    func resume(didFail: Bool) {
+        let cont = lock.withLock { state -> CheckedContinuation<Bool, Never>? in
+            if state.resumed { return nil }
+            state.resumed = true
+            let pending = state.continuation
+            state.continuation = nil
+            return pending
+        }
+        cont?.resume(returning: didFail)
+    }
+}
+
 /// Structured-concurrency WebSocket client built on `URLSessionWebSocketTask` with optional heartbeat pings,
-/// per-reconnect `BlazeRequestAdapter` middleware, optional auth refresh, and connectivity-aware reconnect backoff.
+/// negotiated subprotocol/state tracking, per-reconnect `BlazeRequestAdapter` middleware, optional auth refresh,
+/// optional outbound buffering, and connectivity-aware reconnect backoff.
 public actor BlazeWebSocketClient {
     public let configuration: any BlazeWebSocketConfiguring
     private let userAgentProvider: BlazeUserAgentProvider?
     private let session: URLSession
+    private let sessionDelegate: BlazeWebSocketSessionDelegate
     private let authCoordinator = BlazeAuthRefreshCoordinator()
     private var webSocketTask: URLSessionWebSocketTask?
     private var connectTask: Task<Void, Never>?
@@ -226,6 +375,18 @@ public actor BlazeWebSocketClient {
     private var pingLoopTask: Task<Void, Never>?
     private var isManuallyDisconnected = false
     private var subscribers: [UUID: AsyncThrowingStream<BlazeWebSocketMessage, Error>.Continuation] = [:]
+    private var stateSubscribers: [UUID: AsyncStream<BlazeWebSocketState>.Continuation] = [:]
+    private var currentState: BlazeWebSocketState = .disconnected
+    private var outboundBuffer: [BlazeWebSocketMessage] = []
+    private var lastCloseCode: URLSessionWebSocketTask.CloseCode?
+
+    public var connectionState: BlazeWebSocketState {
+        currentState
+    }
+
+    public var closeCode: URLSessionWebSocketTask.CloseCode? {
+        lastCloseCode
+    }
 
     public init(
         configuration: any BlazeWebSocketConfiguring,
@@ -249,11 +410,20 @@ public actor BlazeWebSocketClient {
         if let protocolClasses = configuration.protocolClasses {
             sessionConfig.protocolClasses = protocolClasses
         }
+        let delegate = BlazeWebSocketSessionDelegate()
+        self.sessionDelegate = delegate
         let delegateQueue = OperationQueue()
         delegateQueue.name = "com.blaze.websocket.urlsession"
         delegateQueue.qualityOfService = .utility
         delegateQueue.maxConcurrentOperationCount = 2
-        self.session = URLSession(configuration: sessionConfig, delegate: nil, delegateQueue: delegateQueue)
+        self.session = URLSession(configuration: sessionConfig, delegate: delegate, delegateQueue: delegateQueue)
+
+        delegate.onOpen = { [weak self] taskID, negotiatedProtocol in
+            Task { await self?.handleDelegateOpen(taskID: taskID, negotiatedProtocol: negotiatedProtocol) }
+        }
+        delegate.onClose = { [weak self] taskID, code, _ in
+            Task { await self?.handleDelegateClose(taskID: taskID, closeCode: code) }
+        }
     }
 
     deinit {
@@ -297,6 +467,8 @@ public actor BlazeWebSocketClient {
         pingLoopTask = nil
         webSocketTask?.cancel(with: code, reason: reason)
         webSocketTask = nil
+        outboundBuffer.removeAll()
+        updateState(.disconnected)
 
         let active = subscribers
         subscribers.removeAll()
@@ -305,20 +477,32 @@ public actor BlazeWebSocketClient {
         }
     }
 
-    /// Sends a UTF-8 text message.
+    /// Sends a UTF-8 text message (or buffers if `maxBufferedOutboundMessages > 0` while connecting/reconnecting).
     public func send(text: String) async throws {
-        guard let task = webSocketTask else {
-            throw BlazeError.networkFailure(URLError(.notConnectedToInternet))
-        }
-        try await task.send(.string(text))
+        try await sendMessage(.text(text))
     }
 
-    /// Sends a binary message.
+    /// Sends a binary message (or buffers if `maxBufferedOutboundMessages > 0` while connecting/reconnecting).
     public func send(data: Data) async throws {
+        try await sendMessage(.data(data))
+    }
+
+    private func sendMessage(_ message: BlazeWebSocketMessage) async throws {
         guard let task = webSocketTask else {
+            if configuration.maxBufferedOutboundMessages > 0,
+               !isManuallyDisconnected,
+               outboundBuffer.count < configuration.maxBufferedOutboundMessages {
+                outboundBuffer.append(message)
+                return
+            }
             throw BlazeError.networkFailure(URLError(.notConnectedToInternet))
         }
-        try await task.send(.data(data))
+        switch message {
+        case .text(let text):
+            try await task.send(.string(text))
+        case .data(let data):
+            try await task.send(.data(data))
+        }
     }
 
     /// Encodes and sends a JSON `Encodable` payload as a WebSocket text frame.
@@ -335,6 +519,52 @@ public actor BlazeWebSocketClient {
             continuation.onTermination = { _ in
                 Task { await self.removeSubscriber(id: id) }
             }
+        }
+    }
+
+    /// Subscribes to WebSocket connection lifecycle state transitions.
+    public func stateUpdates() -> AsyncStream<BlazeWebSocketState> {
+        let id = UUID()
+        return AsyncStream { continuation in
+            continuation.yield(self.currentState)
+            self.stateSubscribers[id] = continuation
+            continuation.onTermination = { _ in
+                Task { await self.removeStateSubscriber(id: id) }
+            }
+        }
+    }
+
+    internal func handleDelegateOpen(taskID: Int, negotiatedProtocol: String?) async {
+        guard webSocketTask?.taskIdentifier == taskID else { return }
+        updateState(.connected(negotiatedProtocol: negotiatedProtocol))
+        await flushOutboundBuffer()
+    }
+
+    internal func handleDelegateClose(taskID: Int, closeCode: URLSessionWebSocketTask.CloseCode) {
+        if webSocketTask?.taskIdentifier == taskID {
+            lastCloseCode = closeCode
+        }
+    }
+
+    private func flushOutboundBuffer() async {
+        guard !outboundBuffer.isEmpty, let task = webSocketTask else { return }
+        let pending = outboundBuffer
+        outboundBuffer.removeAll()
+        for message in pending {
+            switch message {
+            case .text(let text):
+                try? await task.send(.string(text))
+            case .data(let data):
+                try? await task.send(.data(data))
+            }
+        }
+    }
+
+    private func updateState(_ next: BlazeWebSocketState) {
+        guard currentState != next else { return }
+        currentState = next
+        for continuation in stateSubscribers.values {
+            continuation.yield(next)
         }
     }
 
@@ -357,6 +587,7 @@ public actor BlazeWebSocketClient {
     }
 
     private func startSocketTask(attempt: Int) async {
+        updateState(.connecting)
         do {
             let request = try await buildAdaptedRequest(attempt: attempt)
             if isManuallyDisconnected { return }
@@ -369,7 +600,9 @@ public actor BlazeWebSocketClient {
             startPingLoop(for: task)
             startReceiveLoop(for: task)
         } catch {
-            failSubscribers(with: BlazeError.classify(error))
+            let classified = BlazeError.classify(error)
+            updateState(.failed(classified))
+            failSubscribers(with: classified)
         }
     }
 
@@ -380,80 +613,131 @@ public actor BlazeWebSocketClient {
             return
         }
         let priority = configuration.executionPriority.taskPriority
-        pingLoopTask = Task(priority: priority) { [weak self] in
-            while !Task.isCancelled {
+        pingLoopTask = Task(priority: priority) { [weak task] in
+            while !Task.isCancelled, let activeTask = task, activeTask.state == .running {
                 try? await Task.sleep(for: .seconds(pingInterval))
-                if Task.isCancelled { break }
-                let failed: Bool = await withCheckedContinuation { continuation in
-                    task.sendPing { error in
-                        continuation.resume(returning: error != nil)
-                    }
+                if Task.isCancelled || activeTask.state != .running { break }
+
+                let failed = await Self.sendPingSafely(activeTask, timeout: max(pingInterval * 2.0, 1.0))
+                if failed {
+                    activeTask.cancel(with: .goingAway, reason: nil)
+                    break
                 }
-                if failed { break }
             }
-            _ = self
+        }
+    }
+
+    internal static func sendPingSafely(
+        _ task: URLSessionWebSocketTask,
+        timeout: TimeInterval
+    ) async -> Bool {
+        let box = BlazePingContinuationBox()
+        let timeoutTask = Task {
+            try? await Task.sleep(for: .seconds(timeout))
+            box.resume(didFail: true)
+        }
+        defer { timeoutTask.cancel() }
+
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                if !box.attach(continuation) {
+                    continuation.resume(returning: true)
+                    return
+                }
+                task.sendPing { error in
+                    box.resume(didFail: error != nil)
+                }
+            }
+        } onCancel: {
+            box.resume(didFail: true)
         }
     }
 
     private func startReceiveLoop(for task: URLSessionWebSocketTask) {
         receiveLoopTask?.cancel()
         let priority = configuration.executionPriority.taskPriority
-        receiveLoopTask = Task(priority: priority) {
+        receiveLoopTask = Task(priority: priority) { [weak self] in
             var reconnectAttempt = 0
             var currentTask = task
 
-            while !Task.isCancelled {
+            while !Task.isCancelled, let client = self {
+                let seenAuthGeneration = await client.authCoordinator.currentGeneration
                 do {
                     let message = try await currentTask.receive()
                     reconnectAttempt = 0
-                    let wrapped: BlazeWebSocketMessage
-                    switch message {
-                    case .string(let text):
-                        wrapped = .text(text)
-                    case .data(let data):
-                        wrapped = .data(data)
-                    @unknown default:
-                        continue
+                    if case .string(let text) = message {
+                        await client.yieldMessage(.text(text))
+                    } else if case .data(let data) = message {
+                        await client.yieldMessage(.data(data))
                     }
-                    yieldMessage(wrapped)
                 } catch {
-                    if isManuallyDisconnected || Task.isCancelled {
+                    if await client.isManuallyDisconnected || Task.isCancelled {
                         break
                     }
-                    guard configuration.autoReconnect,
-                          reconnectAttempt < configuration.maxReconnectAttempts else {
-                        failSubscribers(with: BlazeError.classify(error))
-                        break
-                    }
-
                     let classified = BlazeError.classify(error)
-                    if case .networkFailure(let urlError) = classified,
-                       urlError.code == .notConnectedToInternet,
-                       configuration.waitForConnectivityBeforeReconnect {
-                        try? await BlazeConnectivityWaiter.waitUntilReachable(
-                            timeout: configuration.connectivityWaitTimeout
-                        )
-                    } else {
-                        if let authHandler = configuration.authRefreshHandler {
-                            try? await authCoordinator.refreshIfNeeded(using: authHandler)
-                        }
-                        let delay = configuration.reconnectBaseDelay * pow(2.0, Double(reconnectAttempt))
-                        try? await Task.sleep(for: .seconds(delay))
+                    let httpStatus = (currentTask.response as? HTTPURLResponse)?.statusCode
+                    let canReconnect = await client.shouldAttemptReconnect(afterAttempt: reconnectAttempt)
+                    guard canReconnect else {
+                        await client.handleTerminalFailure(classified)
+                        break
                     }
 
                     reconnectAttempt += 1
-                    if isManuallyDisconnected || Task.isCancelled {
-                        break
-                    }
-                    if let nextTask = try? await rebuildTask(attempt: reconnectAttempt) {
+                    await client.updateState(.reconnecting(attempt: reconnectAttempt))
+
+                    if let nextTask = await client.performReconnectStep(
+                        attempt: reconnectAttempt,
+                        classifiedError: classified,
+                        httpStatus: httpStatus,
+                        seenAuthGeneration: seenAuthGeneration
+                    ) {
                         currentTask = nextTask
-                    } else {
-                        failSubscribers(with: classified)
-                        break
                     }
                 }
             }
         }
+    }
+
+    private func shouldAttemptReconnect(afterAttempt reconnectAttempt: Int) -> Bool {
+        configuration.autoReconnect && reconnectAttempt < configuration.maxReconnectAttempts
+    }
+
+    private func handleTerminalFailure(_ error: BlazeError) {
+        pingLoopTask?.cancel()
+        pingLoopTask = nil
+        updateState(.failed(error))
+        failSubscribers(with: error)
+    }
+
+    internal func performReconnectStep(
+        attempt: Int,
+        classifiedError: BlazeError,
+        httpStatus: Int?,
+        seenAuthGeneration: UInt64
+    ) async -> URLSessionWebSocketTask? {
+        if case .networkFailure(let urlError) = classifiedError,
+           urlError.code == .notConnectedToInternet,
+           configuration.waitForConnectivityBeforeReconnect {
+            try? await BlazeConnectivityWaiter.waitUntilReachable(
+                timeout: configuration.connectivityWaitTimeout
+            )
+        } else {
+            if let authHandler = configuration.authRefreshHandler,
+               let httpStatus,
+               authHandler.shouldAttemptRefresh(statusCode: httpStatus, headers: BlazeHeaders(), attempt: attempt - 1) {
+                try? await authCoordinator.refreshIfNeeded(
+                    using: authHandler,
+                    seenGeneration: seenAuthGeneration
+                )
+            }
+            let delay = configuration.reconnectBaseDelay * pow(2.0, Double(attempt - 1))
+            try? await Task.sleep(for: .seconds(delay))
+        }
+
+        if isManuallyDisconnected || Task.isCancelled {
+            return nil
+        }
+        return try? await rebuildTask(attempt: attempt)
     }
 
     private func rebuildTask(attempt: Int) async throws -> URLSessionWebSocketTask {
@@ -486,5 +770,9 @@ public actor BlazeWebSocketClient {
 
     private func removeSubscriber(id: UUID) {
         subscribers.removeValue(forKey: id)
+    }
+
+    private func removeStateSubscriber(id: UUID) {
+        stateSubscribers.removeValue(forKey: id)
     }
 }

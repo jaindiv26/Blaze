@@ -80,7 +80,7 @@ public struct BlazeMP4AssetRequest: Sendable, Equatable {
     public let codec: BlazeVideoCodec
     public let cachePolicy: BlazeCDNCachePolicy?
     public let priority: BlazeExecutionPriority?
-    /// When `false`, skips mapping/loading the file into memory (`result.data == nil`) for zero-RAM video playback via `localURL`/`avAsset`.
+    /// When `false`, skips reading file bytes into memory (`result.data == nil`) for low-RAM video playback via `localURL`/`avAsset`.
     public let loadDataIntoMemory: Bool
 
     public init(
@@ -131,21 +131,18 @@ public struct BlazeMP4AssetResult: @unchecked Sendable {
 
     /// Validates that an `AVAsset` carries an H.264 (`kCMVideoCodecType_H264` / `avc1`) video track.
     public static func inspectH264Codec(in asset: AVAsset) async -> Bool {
-        guard let tracks = try? await asset.loadTracks(withMediaType: .video), !tracks.isEmpty else {
-            return false
-        }
-        for track in tracks {
-            guard let descriptions = try? await track.load(.formatDescriptions) else {
-                continue
-            }
-            for desc in descriptions {
-                let subType = CMFormatDescriptionGetMediaSubType(desc)
-                if subType == kCMVideoCodecType_H264 {
+        do {
+            let tracks = try await asset.loadTracks(withMediaType: .video)
+            for track in tracks {
+                let descriptions = try await track.load(.formatDescriptions)
+                if descriptions.contains(where: { CMFormatDescriptionGetMediaSubType($0) == kCMVideoCodecType_H264 }) {
                     return true
                 }
             }
+            return false
+        } catch {
+            return false
         }
-        return false
     }
 }
 
@@ -179,7 +176,7 @@ public struct BlazeMP3AssetRequest: Sendable, Equatable {
     }
 }
 
-/// Loaded MP3 audio result with cached file URL and optional memory-mapped audio bytes.
+/// Loaded MP3 audio result with cached file URL and optional loaded audio bytes.
 public struct BlazeMP3AssetResult: @unchecked Sendable {
     public let resolvedURL: URL
     public let localURL: URL
