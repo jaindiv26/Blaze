@@ -6,7 +6,7 @@ import Foundation
 /// Only basic transport settings are active by default; advanced capabilities
 /// (Brotli, retries, caching, OOM purging, metrics, interceptor logging, User-Agent,
 /// HTTP/3, circuit breaker, rate limiting, coalescing) are toggled OFF unless explicitly enabled.
-/// JSON decoding defaults to `Foundation.JSONDecoder` in `DEBUG` and `ZippyJSONDecoder` in Release builds.
+/// JSON decoding defaults to native iOS 17+ `Foundation.JSONDecoder` unless `enableZippyJSON` is enabled.
 public struct BlazeConfiguration: BlazeClientConfiguring, Sendable {
     /// Default base URL for API requests. Can be updated dynamically at runtime via `BlazeClient.updateHost` / `updateBaseURL`.
     public var baseURL: URL
@@ -16,10 +16,12 @@ public struct BlazeConfiguration: BlazeClientConfiguring, Sendable {
     public var enableBrotliCompression: Bool
     /// Toggles Brotli compression on outbound request payloads (`Content-Encoding: br`).
     public var enableRequestBodyCompression: Bool
-    /// Toggles high-speed `ZippyJSONDecoder` vs standard `Foundation.JSONDecoder`.
+    /// Toggles optional `ZippyJSONDecoder` vs native iOS 17+ `Foundation.JSONDecoder`.
     public var enableZippyJSON: Bool
     /// JSON key & date decoding options.
     public var jsonDecodingOptions: BlazeJSONDecodingOptions
+    /// Optional upper bound (in bytes) on decoded/received API response bodies (`nil` = unlimited).
+    public var maxResponseBodyBytes: Int?
     /// Toggles API metrics tracking (init, network, parsing, rendering, and transport metrics).
     public var enableMetricsTracking: Bool
     /// Toggles sanitized interceptor logging (success/failure + error type + metrics; zero bodies).
@@ -136,6 +138,7 @@ public struct BlazeConfiguration: BlazeClientConfiguring, Sendable {
         enableRequestBodyCompression: Bool = false,
         enableZippyJSON: Bool = BlazeJSONParser.defaultUseZippyJSON,
         jsonDecodingOptions: BlazeJSONDecodingOptions = .default,
+        maxResponseBodyBytes: Int? = nil,
         enableMetricsTracking: Bool = false,
         enableInterceptorLogging: Bool = false,
         redactedQueryParameters: Set<String> = BlazeInterceptorRequestContext.defaultRedactedQueryKeys,
@@ -187,6 +190,7 @@ public struct BlazeConfiguration: BlazeClientConfiguring, Sendable {
         self.enableRequestBodyCompression = enableRequestBodyCompression
         self.enableZippyJSON = enableZippyJSON
         self.jsonDecodingOptions = jsonDecodingOptions
+        self.maxResponseBodyBytes = maxResponseBodyBytes.map { max(1, $0) }
         self.enableMetricsTracking = enableMetricsTracking
         self.enableInterceptorLogging = enableInterceptorLogging
         self.redactedQueryParameters = redactedQueryParameters

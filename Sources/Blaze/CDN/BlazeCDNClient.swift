@@ -220,7 +220,8 @@ public final class BlazeCDNClient: @unchecked Sendable {
         self.executor = resilientExecutor
 
         let namespace = Self.sanitizedNamespace(configuration.diskCacheNamespace)
-        self.ioQueue = DispatchQueue(label: "com.blaze.cdn.diskio.\(namespace)")
+        let cdnIOQueue = DispatchQueue(label: "com.blaze.cdn.diskio.\(namespace)")
+        self.ioQueue = cdnIOQueue
 
         let imgCache = ImageCache()
         imgCache.costLimit = configuration.memoryCacheSizeLimitBytes
@@ -233,8 +234,11 @@ public final class BlazeCDNClient: @unchecked Sendable {
         let dir = cacheRoot
             .appendingPathComponent("BlazeCDNAssets", isDirectory: true)
             .appendingPathComponent(namespace, isDirectory: true)
-        try? fileManager.createDirectory(at: dir, withIntermediateDirectories: true)
         self.diskCacheDirectory = dir
+        let fm = self.fileManager
+        cdnIOQueue.async {
+            try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        }
 
         let nukeExecutor: @Sendable (URLRequest, BlazeExecutionPriority) async throws -> (Data, HTTPURLResponse) = { req, reqPriority in
             let requestID = UUID()

@@ -379,7 +379,7 @@ public actor BlazeWebSocketClient {
     private var currentState: BlazeWebSocketState = .disconnected
     private var outboundBuffer: [BlazeWebSocketMessage] = []
     private var isSendingOutbound = false
-    private var outboundWaiters: [CheckedContinuation<Void, Never>] = []
+    private var outboundWaiters: [CoalescedWaiter<Void>] = []
     private var lastCloseCode: URLSessionWebSocketTask.CloseCode?
 
     public var connectionState: BlazeWebSocketState {
@@ -470,6 +470,13 @@ public actor BlazeWebSocketClient {
         webSocketTask?.cancel(with: code, reason: reason)
         webSocketTask = nil
         outboundBuffer.removeAll()
+
+        let pendingWaiters = outboundWaiters
+        outboundWaiters.removeAll()
+        for waiter in pendingWaiters {
+            _ = waiter.resume(with: .failure(BlazeError.cancelled))
+        }
+
         updateState(.disconnected)
 
         let active = subscribers
@@ -489,25 +496,44 @@ public actor BlazeWebSocketClient {
         try await sendMessage(.data(data))
     }
 
-    private func acquireSendTurn() async {
+    internal func acquireSendTurn() async throws {
         while isSendingOutbound {
-            await withCheckedContinuation { continuation in
-                outboundWaiters.append(continuation)
+            try Task.checkCancellation()
+            let waiter = CoalescedWaiter<Void>()
+            try await withTaskCancellationHandler {
+                try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                    waiter.attachOrCancel(continuation) {
+                        outboundWaiters.append(waiter)
+                    }
+                }
+            } onCancel: {
+                waiter.resume(with: .failure(CancellationError()))
+                Task { await self.removeOutboundWaiter(id: waiter.id) }
             }
         }
         isSendingOutbound = true
     }
 
-    private func releaseSendTurn() {
+    internal func releaseSendTurn() {
         isSendingOutbound = false
-        if !outboundWaiters.isEmpty {
+        while !outboundWaiters.isEmpty {
             let next = outboundWaiters.removeFirst()
-            next.resume()
+            if next.resume(with: .success(())) {
+                return
+            }
         }
     }
 
+    private func removeOutboundWaiter(id: UUID) {
+        outboundWaiters.removeAll { $0.id == id }
+    }
+
     private func sendMessage(_ message: BlazeWebSocketMessage) async throws {
-        await acquireSendTurn()
+        do {
+            try await acquireSendTurn()
+        } catch {
+            throw BlazeError.classify(error)
+        }
         defer { releaseSendTurn() }
 
         guard let task = webSocketTask else {
@@ -547,7 +573,7 @@ public actor BlazeWebSocketClient {
     /// Subscribes to WebSocket connection lifecycle state transitions.
     public func stateUpdates() -> AsyncStream<BlazeWebSocketState> {
         let id = UUID()
-        return AsyncStream { continuation in
+        return AsyncStream(bufferingPolicy: .bufferingNewest(16)) { continuation in
             continuation.yield(self.currentState)
             self.stateSubscribers[id] = continuation
             continuation.onTermination = { _ in
@@ -568,8 +594,12 @@ public actor BlazeWebSocketClient {
         }
     }
 
-    private func flushOutboundBuffer(forTaskIdentifier taskID: Int) async {
-        await acquireSendTurn()
+    internal func flushOutboundBuffer(forTaskIdentifier taskID: Int) async {
+        do {
+            try await acquireSendTurn()
+        } catch {
+            return
+        }
         defer { releaseSendTurn() }
         guard !outboundBuffer.isEmpty,
               let task = webSocketTask,
@@ -708,22 +738,27 @@ public actor BlazeWebSocketClient {
                     }
                     let classified = BlazeError.classify(error)
                     let httpStatus = (currentTask.response as? HTTPURLResponse)?.statusCode
-                    let canReconnect = await client.shouldAttemptReconnect(afterAttempt: reconnectAttempt)
-                    guard canReconnect else {
-                        await client.handleTerminalFailure(classified)
-                        break
+
+                    var reconnectedTask: URLSessionWebSocketTask?
+                    while await client.shouldAttemptReconnect(afterAttempt: reconnectAttempt),
+                          !(await client.isManuallyDisconnected),
+                          !Task.isCancelled {
+                        reconnectAttempt += 1
+                        await client.updateState(.reconnecting(attempt: reconnectAttempt))
+
+                        if let nextTask = await client.performReconnectStep(
+                            attempt: reconnectAttempt,
+                            classifiedError: classified,
+                            httpStatus: httpStatus,
+                            seenAuthGeneration: seenAuthGeneration
+                        ) {
+                            reconnectedTask = nextTask
+                            break
+                        }
                     }
 
-                    reconnectAttempt += 1
-                    await client.updateState(.reconnecting(attempt: reconnectAttempt))
-
-                    if let nextTask = await client.performReconnectStep(
-                        attempt: reconnectAttempt,
-                        classifiedError: classified,
-                        httpStatus: httpStatus,
-                        seenAuthGeneration: seenAuthGeneration
-                    ) {
-                        currentTask = nextTask
+                    if let reconnectedTask {
+                        currentTask = reconnectedTask
                     } else {
                         if !(await client.isManuallyDisconnected) && !Task.isCancelled {
                             await client.handleTerminalFailure(classified)
@@ -767,8 +802,9 @@ public actor BlazeWebSocketClient {
                     seenGeneration: seenAuthGeneration
                 )
             }
-            let delay = configuration.reconnectBaseDelay * pow(2.0, Double(attempt - 1))
-            try? await Task.sleep(for: .seconds(delay))
+            let baseDelay = min(60.0, configuration.reconnectBaseDelay * pow(2.0, Double(attempt - 1)))
+            let jitteredDelay = baseDelay * Double.random(in: 0.85...1.15)
+            try? await Task.sleep(for: .seconds(jitteredDelay))
         }
 
         if isManuallyDisconnected || Task.isCancelled {

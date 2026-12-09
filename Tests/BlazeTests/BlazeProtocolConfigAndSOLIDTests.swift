@@ -86,7 +86,7 @@ private final class SpyCompressor: BlazePayloadCompressing, @unchecked Sendable 
 
 @Suite("Blaze Segregated Protocol Configuration & SOLID/DIP")
 struct BlazeProtocolConfigAndSOLIDTests {
-    @Test("Minimal BlazeClientConfiguring defaults all optional capabilities OFF and selects Foundation JSONDecoder in DEBUG")
+    @Test("Minimal BlazeClientConfiguring defaults all optional capabilities OFF and defaults to Foundation JSONDecoder")
     func minimalAPIConfigDefaults() {
         let minimal = MinimalAPIConfig(baseURL: URL(string: "https://api.example.com")!)
         let structConfig = BlazeConfiguration(baseURL: URL(string: "https://api.example.com")!)
@@ -96,6 +96,7 @@ struct BlazeProtocolConfigAndSOLIDTests {
             #expect(config.enableHTTP3 == false)
             #expect(config.enableBrotliResponseDecompression == false)
             #expect(config.enableBrotliRequestBodyCompression == false)
+            #expect(config.maxResponseBodyBytes == nil)
             #expect(config.captureBackendErrorBody == false)
             #expect(config.exponentialBackoffPolicy == nil)
             #expect(config.networkRetryPolicy == nil)
@@ -113,19 +114,10 @@ struct BlazeProtocolConfigAndSOLIDTests {
             #expect(config.interceptors.isEmpty)
             #expect(config.userAgentConfiguration == nil)
             #expect(config.backgroundSessionIdentifier == nil)
-
-            #if DEBUG
             #expect(config.useZippyJSON == false)
-            #else
-            #expect(config.useZippyJSON == true)
-            #endif
         }
 
-        #if DEBUG
         #expect(BlazeJSONParser.defaultUseZippyJSON == false)
-        #else
-        #expect(BlazeJSONParser.defaultUseZippyJSON == true)
-        #endif
     }
 
     @Test("Minimal BlazeCDNClientConfiguring and BlazeWebSocketConfiguring default all optional capabilities OFF")

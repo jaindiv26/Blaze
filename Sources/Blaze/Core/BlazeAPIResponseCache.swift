@@ -139,7 +139,10 @@ internal final class BlazeAPIDiskCache: @unchecked Sendable {
             .appendingPathComponent(finalNS, isDirectory: true)
         self.directory = dir
         if self.maxBytes > 0 {
-            try? fileManager.createDirectory(at: dir, withIntermediateDirectories: true)
+            let fm = self.fileManager
+            ioQueue.async {
+                try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
+            }
         }
     }
 
@@ -192,8 +195,14 @@ internal final class BlazeAPIDiskCache: @unchecked Sendable {
                   let metaToWrite = encryptIfNeeded(encodedMeta) else {
                 return
             }
-            try? dataToWrite.write(to: dataURL, options: [.atomic])
-            try? metaToWrite.write(to: metaURL, options: [.atomic])
+            try? dataToWrite.write(
+                to: dataURL,
+                options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication]
+            )
+            try? metaToWrite.write(
+                to: metaURL,
+                options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication]
+            )
             touch(dataURL)
             pruneIfNeeded(excluding: dataURL)
         }

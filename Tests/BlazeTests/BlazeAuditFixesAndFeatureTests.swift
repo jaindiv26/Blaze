@@ -204,11 +204,15 @@ private final class AuditLoopbackWSServer: @unchecked Sendable {
         }
     }
 
-    func stop() {
+    func dropAllConnections() {
         connectionsLock.withLock { conns in
             for c in conns { c.cancel() }
             conns.removeAll()
         }
+    }
+
+    func stop() {
+        dropAllConnections()
         listener.cancel()
     }
 }
@@ -227,17 +231,25 @@ private final class AuditMockTransactionMetrics: URLSessionTaskTransactionMetric
     private let proto: String?
     private let rxBytes: Int64
     private let decodedBytes: Int64
+    private let fetchType: URLSessionTaskMetrics.ResourceFetchType
 
-    init(networkProtocolName: String?, received: Int64, afterDecoding: Int64) {
+    init(
+        networkProtocolName: String?,
+        received: Int64,
+        afterDecoding: Int64,
+        fetchType: URLSessionTaskMetrics.ResourceFetchType = .networkLoad
+    ) {
         self.proto = networkProtocolName
         self.rxBytes = received
         self.decodedBytes = afterDecoding
+        self.fetchType = fetchType
         super.init()
     }
 
     override var networkProtocolName: String? { proto }
     override var countOfResponseBodyBytesReceived: Int64 { rxBytes }
     override var countOfResponseBodyBytesAfterDecoding: Int64 { decodedBytes }
+    override var resourceFetchType: URLSessionTaskMetrics.ResourceFetchType { fetchType }
 }
 
 private final class AuditMockTaskMetrics: URLSessionTaskMetrics, @unchecked Sendable {
@@ -268,6 +280,18 @@ private struct AuditModelB: Codable, Sendable, Equatable {
 private struct AuditNDJSONRecord: Codable, Sendable, Equatable {
     let id: Int
     let createdAt: Date?
+}
+
+private struct AuditDateRecord: Codable, Sendable, Equatable {
+    let userName: String
+    let createdAt: Date
+}
+
+private struct AuditDynamicKey: CodingKey, Sendable {
+    var stringValue: String
+    var intValue: Int?
+    init?(stringValue: String) { self.stringValue = stringValue; self.intValue = nil }
+    init?(intValue: Int) { self.intValue = intValue; self.stringValue = "\(intValue)" }
 }
 
 private struct AuditGetRequest<R: Decodable & Sendable>: BlazeRequest {
@@ -305,6 +329,48 @@ private struct AuditFailingAdapter: BlazeRequestAdapter {
         }
         if context.attempt == 1, let onAttempt1Start {
             await onAttempt1Start()
+        }
+        return request
+    }
+}
+
+private final class AuditSwitchableTokenAdapter: BlazeRequestAdapter, BlazeAuthRefreshHandler, @unchecked Sendable {
+    private let tokenLock: BlazeLock<String>
+    private let nextTokenOnRefresh: String
+
+    init(initialToken: String, nextTokenOnRefresh: String = "refreshed-token") {
+        self.tokenLock = BlazeLock(initialToken)
+        self.nextTokenOnRefresh = nextTokenOnRefresh
+    }
+
+    func setToken(_ token: String) {
+        tokenLock.setValue(token)
+    }
+
+    func adapt(_ request: URLRequest, context: BlazeAdapterContext) async throws -> URLRequest {
+        var mutable = request
+        mutable.setValue("Bearer \(tokenLock.value)", forHTTPHeaderField: "Authorization")
+        return mutable
+    }
+
+    func shouldAttemptRefresh(statusCode: Int, headers: BlazeHeaders, attempt: Int) -> Bool {
+        statusCode == 401 && attempt == 0
+    }
+
+    func refreshCredentials() async throws {
+        tokenLock.setValue(nextTokenOnRefresh)
+    }
+}
+
+private struct AuditFailOnlyAttemptOneAdapter: BlazeRequestAdapter {
+    let failedOnce = BlazeLock(false)
+    let attemptsSeen = BlazeLock<[Int]>([])
+
+    func adapt(_ request: URLRequest, context: BlazeAdapterContext) async throws -> URLRequest {
+        attemptsSeen.withLock { $0.append(context.attempt) }
+        if context.attempt == 1 && !failedOnce.value {
+            failedOnce.setValue(true)
+            throw BlazeError.cancelled
         }
         return request
     }
@@ -419,7 +485,7 @@ struct BlazeAuditFixesAndFeatureTests {
         dummySession.invalidateAndCancel()
     }
 
-    @Test("wasResponseDecodedByTransport checks exact decoded byte count vs wire bytes")
+    @Test("wasResponseDecodedByTransport checks the final network transaction and rejects empty metrics")
     func transportDecodingDetection() {
         let compressedTx = AuditMockTransactionMetrics(
             networkProtocolName: "h2",
@@ -431,9 +497,21 @@ struct BlazeAuditFixesAndFeatureTests {
             received: 120,
             afterDecoding: 120
         )
+        let nonNetworkTx = AuditMockTransactionMetrics(
+            networkProtocolName: "h2",
+            received: 10,
+            afterDecoding: 50,
+            fetchType: .localCache
+        )
         #expect(BlazeClient.wasResponseDecodedByTransport(AuditMockTaskMetrics(transactions: [compressedTx]), deliveredByteCount: 120) == true)
         #expect(BlazeClient.wasResponseDecodedByTransport(AuditMockTaskMetrics(transactions: [compressedTx]), deliveredByteCount: 80) == false)
         #expect(BlazeClient.wasResponseDecodedByTransport(AuditMockTaskMetrics(transactions: [equalTx]), deliveredByteCount: 120) == false)
+        // Redirect hop was compressed, final hop was not -> returns false
+        #expect(BlazeClient.wasResponseDecodedByTransport(AuditMockTaskMetrics(transactions: [compressedTx, equalTx]), deliveredByteCount: 120) == false)
+        // Fallback to .last when no transaction is .networkLoad
+        #expect(BlazeClient.wasResponseDecodedByTransport(AuditMockTaskMetrics(transactions: [nonNetworkTx]), deliveredByteCount: 50) == true)
+        // Empty transactions -> returns false
+        #expect(BlazeClient.wasResponseDecodedByTransport(AuditMockTaskMetrics(transactions: []), deliveredByteCount: 10) == false)
     }
 
     @Test("BlazeExponentialBackoffPolicy supports full, equal, symmetric, and none jitter strategies")
@@ -560,6 +638,45 @@ struct BlazeAuditFixesAndFeatureTests {
         }
     }
 
+    @Test("BlazeResilientExecutor does not trip circuit breaker on offline errors and releases half-open probes")
+    func offlineErrorsDoNotTripCircuitBreaker() async throws {
+        let breaker = BlazeCircuitBreaker(
+            policy: BlazeCircuitBreakerPolicy(failureThreshold: 1, cooldownDuration: 5.0)
+        )
+        let executor = BlazeResilientExecutor(
+            baseURL: URL(string: "https://offline-breaker.test")!,
+            exponentialBackoffPolicy: nil,
+            networkRetryPolicy: nil,
+            requestAdapters: [],
+            authRefreshHandler: nil,
+            authCoordinator: BlazeAuthRefreshCoordinator(),
+            circuitBreaker: breaker,
+            rateLimiter: nil,
+            interceptors: [],
+            redactedQueryParameters: [],
+            metricsTracker: BlazeMetricTracker(isEnabled: false)
+        )
+
+        for code: URLError.Code in [.notConnectedToInternet, .internationalRoamingOff, .dataNotAllowed] {
+            do {
+                _ = try await executor.execute(
+                    requestID: UUID(),
+                    method: .get,
+                    baseRequest: URLRequest(url: URL(string: "https://offline-breaker.test/items")!),
+                    allowsRetry: false,
+                    allow304: false,
+                    captureBackendErrorBody: false
+                ) { _ -> BlazeAttemptOutcome<Int> in
+                    throw URLError(code)
+                }
+                Issue.record("Expected offline error")
+            } catch let failure as BlazeResilientFailure {
+                #expect(failure.error.errorType == .network)
+            }
+            #expect(await breaker.currentState(for: "offline-breaker.test") == .closed)
+        }
+    }
+
     @Test("BlazeClient fast-path cache hit records BlazeAPIMetric(isCacheHit: true), honors Vary: * and Pragma: no-cache")
     func clientCacheMetricsAndHeaders() async throws {
         #expect(BlazeClient.shouldSkipCacheStorage(
@@ -642,6 +759,185 @@ struct BlazeAuditFixesAndFeatureTests {
         #expect(cachedNoMetric.metric == nil)
     }
 
+    @Test("Adapter-injected Authorization isolates API cache keys, coalescing keys, and post-401 refreshed cache storage")
+    func adapterCacheAndCoalescingIsolation() async throws {
+        let host = "adapter-cache-\(UUID().uuidString.lowercased()).test"
+        let serverCalls = BlazeLock(0)
+        MockURLProtocol.register(host: host) { req in
+            let auth = req.value(forHTTPHeaderField: "Authorization") ?? "none"
+            if req.url?.path == "/refreshable" && auth == "Bearer expired-token" {
+                let res = HTTPURLResponse(url: req.url!, statusCode: 401, httpVersion: nil, headerFields: nil)!
+                return (res, Data())
+            }
+            serverCalls.withLock { $0 += 1 }
+            let res = HTTPURLResponse(
+                url: req.url!,
+                statusCode: 200,
+                httpVersion: "HTTP/1.1",
+                headerFields: ["Cache-Control": "max-age=60"]
+            )!
+            return (res, Data(#"{"name":"\#(auth)"}"#.utf8))
+        }
+        defer { MockURLProtocol.unregister(host: host) }
+
+        let tokenAdapter = AuditSwitchableTokenAdapter(initialToken: "user-A", nextTokenOnRefresh: "fresh-user-token")
+        let client = BlazeClient(
+            configuration: BlazeConfiguration(
+                baseURL: URL(string: "https://\(host)")!,
+                enableRequestCoalescing: true,
+                defaultCachePolicy: .returnCacheDataElseLoad(maxAge: 60),
+                responseCacheMemoryLimitBytes: 1024 * 64,
+                protocolClasses: [MockURLProtocol.self],
+                requestAdapters: [tokenAdapter],
+                authRefreshHandler: tokenAdapter
+            )
+        )
+
+        let userA = try await client.request(AuditGetRequest<AuditModelA>(path: "/profile"))
+        #expect(userA.name == "Bearer user-A")
+
+        tokenAdapter.setToken("user-B")
+        let userB = try await client.request(AuditGetRequest<AuditModelA>(path: "/profile"))
+        #expect(userB.name == "Bearer user-B")
+        #expect(serverCalls.value == 2)
+
+        // Switching back to user-A must hit user-A's isolated cache without touching the server
+        tokenAdapter.setToken("user-A")
+        let userACached = try await client.request(AuditGetRequest<AuditModelA>(path: "/profile"))
+        #expect(userACached.name == "Bearer user-A")
+        #expect(serverCalls.value == 2)
+
+        // Post-401 refresh caches under the refreshed Authorization header (finalHeaders), not the expired token
+        tokenAdapter.setToken("expired-token")
+        let refreshed = try await client.request(AuditGetRequest<AuditModelA>(path: "/refreshable"))
+        #expect(refreshed.name == "Bearer fresh-user-token")
+        let refreshedCached = try await client.request(AuditGetRequest<AuditModelA>(path: "/refreshable"))
+        #expect(refreshedCached.name == "Bearer fresh-user-token")
+        #expect(serverCalls.value == 3)
+    }
+
+    @Test("BlazeClient enforces maxResponseBodyBytes on both raw and Brotli-decompressed payloads")
+    func maxResponseBodyBytesEnforcement() async throws {
+        let host = "max-bytes-\(UUID().uuidString.lowercased()).test"
+        let uncompressed = Data(#"{"name":"\#(String(repeating: "a", count: 512))"}"#.utf8)
+        let compressed = try BlazeBrotliCodec.compress(uncompressed)
+        #expect(compressed.count < uncompressed.count)
+
+        MockURLProtocol.register(host: host) { req in
+            if req.url?.path == "/compressed" {
+                let res = HTTPURLResponse(
+                    url: req.url!,
+                    statusCode: 200,
+                    httpVersion: "HTTP/1.1",
+                    headerFields: ["Content-Encoding": "br"]
+                )!
+                return (res, compressed)
+            }
+            let res = HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: nil)!
+            return (res, uncompressed)
+        }
+        defer { MockURLProtocol.unregister(host: host) }
+
+        let client = BlazeClient(
+            configuration: BlazeConfiguration(
+                baseURL: URL(string: "https://\(host)")!,
+                enableBrotliCompression: true,
+                maxResponseBodyBytes: compressed.count,
+                protocolClasses: [MockURLProtocol.self]
+            )
+        )
+
+        await #expect(throws: BlazeError.self) {
+            _ = try await client.request(AuditGetRequest<AuditModelA>(path: "/raw"))
+        }
+        await #expect(throws: BlazeError.self) {
+            _ = try await client.request(AuditGetRequest<AuditModelA>(path: "/compressed"))
+        }
+    }
+
+    @Test("measureRender preserves @MainActor caller isolation on both BlazeClient and BlazeMetricTracker")
+    @MainActor
+    func measureRenderPreservesMainActorIsolation() async throws {
+        let tracker = BlazeMetricTracker(isEnabled: true)
+        let client = BlazeClient(
+            configuration: BlazeConfiguration(baseURL: URL(string: "https://render.test")!, enableMetricsTracking: true),
+            metricsTracker: tracker
+        )
+        let reqID = UUID()
+        let cResult = await client.measureRender(requestID: reqID) {
+            MainActor.assertIsolated()
+            return 101
+        }
+        let tResult = await tracker.measureRender(requestID: reqID) {
+            MainActor.assertIsolated()
+            return 202
+        }
+        #expect(cResult == 101)
+        #expect(tResult == 202)
+    }
+
+    @Test("BlazeJSONParser pools standard JSONDecoders safely across strategies and handles custom strategies")
+    func jsonParserStandardPoolCoverage() async throws {
+        let payload = Data(#"{"user_name":"blaze","created_at":"2026-01-01T00:00:00Z"}"#.utf8)
+        let parser = BlazeJSONParser(
+            useZippyJSON: false,
+            options: BlazeJSONDecodingOptions(keyDecodingStrategy: .convertFromSnakeCase, dateDecodingStrategy: .iso8601)
+        )
+
+        // Concurrent decodes (> pool cap of 4) exercising pool hit, miss, and cap-4 return path
+        try await withThrowingTaskGroup(of: AuditDateRecord.self) { group in
+            for _ in 0..<8 {
+                group.addTask {
+                    try parser.decode(AuditDateRecord.self, from: payload)
+                }
+            }
+            for try await decoded in group {
+                #expect(decoded.userName == "blaze")
+            }
+        }
+
+        // Custom key + custom/formatted date strategies bypass standardDecoderPool cleanly
+        let epochPayload = Data(#"{"user_name":"epoch","created_at":1700000000}"#.utf8)
+        let customKeyParser = BlazeJSONParser(
+            useZippyJSON: false,
+            options: BlazeJSONDecodingOptions(
+                keyDecodingStrategy: .custom { keys in
+                    let raw = keys.last?.stringValue ?? ""
+                    let mapped = raw == "user_name" ? "userName" : (raw == "created_at" ? "createdAt" : raw)
+                    return AuditDynamicKey(stringValue: mapped)!
+                },
+                dateDecodingStrategy: .secondsSince1970
+            )
+        )
+        #expect(try customKeyParser.decode(AuditDateRecord.self, from: epochPayload).userName == "epoch")
+
+        let customDateParser = BlazeJSONParser(
+            useZippyJSON: false,
+            options: BlazeJSONDecodingOptions(
+                keyDecodingStrategy: .convertFromSnakeCase,
+                dateDecodingStrategy: .custom { decoder in
+                    let container = try decoder.singleValueContainer()
+                    let ts = try container.decode(Double.self)
+                    return Date(timeIntervalSince1970: ts)
+                }
+            )
+        )
+        #expect(try customDateParser.decode(AuditDateRecord.self, from: epochPayload).userName == "epoch")
+
+        // Also cover remaining pooled enum modes (millisecondsSince1970 & deferredToDate + useDefaultKeys)
+        struct SimpleTimestamp: Codable { let createdAt: Date }
+        let msParser = BlazeJSONParser(
+            useZippyJSON: false,
+            options: BlazeJSONDecodingOptions(keyDecodingStrategy: .useDefaultKeys, dateDecodingStrategy: .millisecondsSince1970)
+        )
+        #expect(try msParser.decode(SimpleTimestamp.self, from: Data(#"{"createdAt":1000}"#.utf8)).createdAt.timeIntervalSince1970 == 1.0)
+        let defParser = BlazeJSONParser(
+            useZippyJSON: false,
+            options: BlazeJSONDecodingOptions(keyDecodingStrategy: .useDefaultKeys, dateDecodingStrategy: .deferredToDate)
+        )
+        _ = try defParser.decode(SimpleTimestamp.self, from: Data(#"{"createdAt":0}"#.utf8))
+    }
+
     @Test("BlazeInFlightCoalescer isolates same key across different Response types and fans out progress to all callers")
     func coalescerTypeIsolationAndProgressFanout() async throws {
         let coalescer = BlazeInFlightCoalescer()
@@ -716,7 +1012,7 @@ struct BlazeAuditFixesAndFeatureTests {
         #expect(try Data(contentsOf: dest) == Data("DOWNLOADED".utf8))
         #expect(dlAttempt.value == 2)
 
-        // Real loopback HTTP server upload covering handle.progress yield (BlazeClient+Transfers L80-81)
+        // Real loopback HTTP server upload covering handle.progress yield
         let server = try LoopbackHTTPUploadServer()
         defer { server.stop() }
         let uploadClient = BlazeClient(
@@ -801,9 +1097,9 @@ struct BlazeAuditFixesAndFeatureTests {
         }
     }
 
-    @Test("BlazeWebSocketClient handles failed reconnect rebuild, manual disconnect during rebuildTask, and disconnect mid-flush")
+    @Test("BlazeWebSocketClient retries reconnect across multiple attempts, cancels queued outbound waiters cleanly, and handles flush")
     func webSocketReconnectAndFlushEdges() async throws {
-        // 1. Rebuild failure when performReconnectStep returns nil -> triggers handleTerminalFailure
+        // 1. Rebuild failure when all reconnect attempts return nil -> triggers handleTerminalFailure
         let failingWS = BlazeWebSocketClient(
             configuration: BlazeWebSocketConfiguration(
                 url: URL(string: "ws://127.0.0.1:1/ws")!,
@@ -826,7 +1122,42 @@ struct BlazeAuditFixesAndFeatureTests {
         #expect(observedFailed)
         await failingWS.disconnect()
 
-        // 2. Manual disconnect mid-rebuildTask (covers L787 throw BlazeError.cancelled)
+        // 2. Multi-attempt reconnect succeeds on attempt 2 after attempt 1 fails
+        let server = try AuditLoopbackWSServer()
+        defer { server.stop() }
+        let transientAdapter = AuditFailOnlyAttemptOneAdapter()
+        let recoveringWS = BlazeWebSocketClient(
+            configuration: BlazeWebSocketConfiguration(
+                url: URL(string: "ws://127.0.0.1:\(server.port)/chat")!,
+                autoReconnect: true,
+                maxReconnectAttempts: 2,
+                reconnectBaseDelay: 0.01,
+                waitForConnectivityBeforeReconnect: false,
+                requestAdapters: [transientAdapter]
+            )
+        )
+        let recoverStates = await recoveringWS.stateUpdates()
+        let sawInitialConnect = BlazeLock(false)
+        let watchTask = Task {
+            for await st in recoverStates {
+                if case .connected = st {
+                    if !sawInitialConnect.value {
+                        sawInitialConnect.setValue(true)
+                        server.dropAllConnections()
+                    } else {
+                        break
+                    }
+                }
+            }
+        }
+        await recoveringWS.connect()
+        try? await Task.sleep(for: .milliseconds(350))
+        watchTask.cancel()
+        await recoveringWS.disconnect()
+        #expect(transientAdapter.attemptsSeen.value.contains(1))
+        #expect(transientAdapter.attemptsSeen.value.contains(2))
+
+        // 3. Manual disconnect mid-rebuildTask
         let rebuildBox = BlazeLock<BlazeWebSocketClient?>(nil)
         let raceWS = BlazeWebSocketClient(
             configuration: BlazeWebSocketConfiguration(
@@ -850,9 +1181,7 @@ struct BlazeAuditFixesAndFeatureTests {
         )
         #expect(taskResult == nil)
 
-        // 3. Flush outbound buffer interrupted mid-loop by disconnect (covers L583 break)
-        let server = try AuditLoopbackWSServer()
-        defer { server.stop() }
+        // 4. Flush outbound buffer + deterministic send-turn waiter queueing, cancellation & disconnect cleanup
         let ws = BlazeWebSocketClient(
             configuration: BlazeWebSocketConfiguration(
                 url: URL(string: "ws://127.0.0.1:\(server.port)/chat")!,
@@ -865,17 +1194,50 @@ struct BlazeAuditFixesAndFeatureTests {
             try? await ws.send(text: "\(i):\(big)")
         }
         let openStates = await ws.stateUpdates()
-        Task {
+        let connectedGate = BlazeLock(false)
+        let waiterTask = Task {
             for await st in openStates {
                 if case .connected = st {
+                    connectedGate.setValue(true)
                     await ws.disconnect()
                     break
                 }
             }
         }
         await ws.connect()
-        try? await Task.sleep(for: .milliseconds(80))
-        await ws.disconnect()
+        _ = await waiterTask.value
+
+        // Deterministically hold the outbound send turn so waiters suspend inside outboundWaiters
+        let queueWS = BlazeWebSocketClient(
+            configuration: BlazeWebSocketConfiguration(
+                url: URL(string: "ws://127.0.0.1:\(server.port)/chat")!,
+                autoReconnect: false,
+                maxBufferedOutboundMessages: 10
+            )
+        )
+        try await queueWS.acquireSendTurn()
+
+        // Suspended waiter #1: cancelled while waiting in outboundWaiters -> hits onCancel + removeOutboundWaiter
+        let cancelledSend = Task {
+            try await queueWS.send(text: "cancelled-waiter")
+        }
+        try await Task.sleep(for: .milliseconds(25))
+        cancelledSend.cancel()
+        _ = try? await cancelledSend.value
+        try await Task.sleep(for: .milliseconds(25))
+
+        // Suspended waiter #2 & flush task: remain queued until disconnect() fails pendingWaiters + flushOutboundBuffer catch
+        let disconnectedSend = Task {
+            try await queueWS.send(text: "disconnected-waiter")
+        }
+        let blockedFlush = Task {
+            await queueWS.flushOutboundBuffer(forTaskIdentifier: -1)
+        }
+        try await Task.sleep(for: .milliseconds(25))
+        await queueWS.disconnect()
+        _ = try? await disconnectedSend.value
+        await blockedFlush.value
+        await queueWS.releaseSendTurn()
     }
 
     @Test("BlazeMediaPrefetchManager enforces Low Power Mode, constrained network, and updatePolicy")
@@ -1019,8 +1381,8 @@ struct BlazeAuditFixesAndFeatureTests {
         #expect(fired.value == 1)
     }
 
-    @Test("BlazeUserAgentProvider sanitizes internal whitespace in product tokens while preserving rawCustomSuffixes")
-    func userAgentWhitespaceSanitization() {
+    @Test("BlazeUserAgentProvider sanitizes internal whitespace and reacts to cellular radio changes only when cellular is active")
+    func userAgentWhitespaceAndRadioChange() async throws {
         let provider = BlazeUserAgentProvider(
             configuration: BlazeUserAgentConfiguration(
                 appName: "Staff Bow",
@@ -1038,6 +1400,33 @@ struct BlazeAuditFixesAndFeatureTests {
         #expect(ua.contains("Network/Wi_Fi"))
         #expect(ua.contains("Region_Name/US_East"))
         #expect(ua.hasSuffix("(Mobile; iOS)"))
+
+        let dynamicProvider = BlazeUserAgentProvider(
+            configuration: .default,
+            startMonitoring: true
+        )
+        dynamicProvider.applyPathStatus(isSatisfied: true, isWiFi: true, isWiredEthernet: false, isCellular: false)
+        #expect(dynamicProvider.networkType == "WiFi")
+        // Non-cellular active -> radio change must not override WiFi
+        dynamicProvider.refreshCellularNetworkTypeIfActive(resolvedCellularGeneration: "5G")
+        #expect(dynamicProvider.networkType == "WiFi")
+
+        // Cellular active -> radio change updates detected network type and invalidates cached UA
+        dynamicProvider.applyPathStatus(isSatisfied: true, isWiFi: false, isWiredEthernet: false, isCellular: true)
+        dynamicProvider.refreshCellularNetworkTypeIfActive(resolvedCellularGeneration: "5G")
+        #expect(dynamicProvider.networkType == "5G")
+        // Idempotent repeat call hits early-return guard branch when radio type hasn't changed
+        dynamicProvider.refreshCellularNetworkTypeIfActive(resolvedCellularGeneration: "5G")
+        #expect(dynamicProvider.userAgentString().contains("Network/5G"))
+
+        // Default nil parameter triggers live CoreTelephony resolution fallback
+        dynamicProvider.refreshCellularNetworkTypeIfActive()
+        #expect(!dynamicProvider.networkType.isEmpty)
+
+        // Notification observer fires refreshCellularNetworkTypeIfActive safely while provider is alive
+        NotificationCenter.default.post(name: .CTServiceRadioAccessTechnologyDidChange, object: nil)
+        try await Task.sleep(for: .milliseconds(30))
+        _ = dynamicProvider.userAgentString()
     }
 
     @Test("BlazeHeaders deterministic multi-value, subscript, mergingDefaults, and apply(to:) coverage")

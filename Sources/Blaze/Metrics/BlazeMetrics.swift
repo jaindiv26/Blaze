@@ -165,7 +165,7 @@ public actor BlazeMetricTracker: BlazeMetricsTracking {
     /// Creates an `AsyncStream` delivering recorded and render-updated metrics.
     public func metricsStream() -> AsyncStream<BlazeAPIMetric> {
         let id = UUID()
-        return AsyncStream { continuation in
+        return AsyncStream(bufferingPolicy: .bufferingNewest(maxStoredMetrics)) { continuation in
             self.registerContinuation(id: id, continuation: continuation)
             continuation.onTermination = { _ in
                 Task { await self.removeContinuation(id: id) }
@@ -192,7 +192,11 @@ public actor BlazeMetricTracker: BlazeMetricsTracking {
 
     /// Measures synchronous view/layout work on caller's isolation and attaches `renderingTimeMs` to `requestID`.
     @discardableResult
-    nonisolated public func measureRender<T>(requestID: UUID, work: () throws -> T) async rethrows -> T {
+    public func measureRender<T>(
+        requestID: UUID,
+        isolation: isolated (any Actor)? = #isolation,
+        work: () throws -> T
+    ) async rethrows -> T {
         let start = ContinuousClock.now
         let value = try work()
         let ms = start.duration(to: .now).milliseconds

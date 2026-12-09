@@ -50,14 +50,37 @@ public struct BlazeJSONDecodingOptions: Sendable {
     public static let `default` = BlazeJSONDecodingOptions()
 }
 
-/// Toggleable JSON decoder choosing between high-performance `ZippyJSONDecoder`
-/// and standard `Foundation.JSONDecoder`.
+/// Toggleable JSON decoder choosing between native iOS 17+ `Foundation.JSONDecoder` (default)
+/// and optional `ZippyJSONDecoder`.
 public struct BlazeJSONParser: BlazeJSONDecoding, Sendable {
-    #if DEBUG
     public static let defaultUseZippyJSON = false
-    #else
-    public static let defaultUseZippyJSON = true
-    #endif
+
+    private enum StandardPoolKey: Hashable, Sendable {
+        enum KeyMode: Hashable, Sendable { case useDefaultKeys, convertFromSnakeCase }
+        enum DateMode: Hashable, Sendable { case deferredToDate, secondsSince1970, millisecondsSince1970, iso8601 }
+
+        case config(KeyMode, DateMode)
+
+        init?(_ options: BlazeJSONDecodingOptions) {
+            let keyMode: KeyMode
+            switch options.keyDecodingStrategy {
+            case .useDefaultKeys: keyMode = .useDefaultKeys
+            case .convertFromSnakeCase: keyMode = .convertFromSnakeCase
+            case .custom: return nil
+            }
+            let dateMode: DateMode
+            switch options.dateDecodingStrategy {
+            case .deferredToDate: dateMode = .deferredToDate
+            case .secondsSince1970: dateMode = .secondsSince1970
+            case .millisecondsSince1970: dateMode = .millisecondsSince1970
+            case .iso8601: dateMode = .iso8601
+            case .formatted, .custom: return nil
+            }
+            self = .config(keyMode, dateMode)
+        }
+    }
+
+    private static let standardDecoderPool = BlazeLock<[StandardPoolKey: [JSONDecoder]]>([:])
 
     public let useZippyJSON: Bool
     public let options: BlazeJSONDecodingOptions
@@ -88,6 +111,27 @@ public struct BlazeJSONParser: BlazeJSONDecoding, Sendable {
                 let decoder = ZippyJSONDecoder()
                 decoder.keyDecodingStrategy = Self.zippyKeyStrategy(options.keyDecodingStrategy)
                 decoder.dateDecodingStrategy = Self.zippyDateStrategy(options.dateDecodingStrategy)
+                return try decoder.decode(type, from: data)
+            } else if let poolKey = StandardPoolKey(options) {
+                let decoder: JSONDecoder = Self.standardDecoderPool.withLock { pool in
+                    if var list = pool[poolKey], let popped = list.popLast() {
+                        pool[poolKey] = list
+                        return popped
+                    }
+                    let created = JSONDecoder()
+                    created.keyDecodingStrategy = Self.standardKeyStrategy(options.keyDecodingStrategy)
+                    created.dateDecodingStrategy = Self.standardDateStrategy(options.dateDecodingStrategy)
+                    return created
+                }
+                defer {
+                    Self.standardDecoderPool.withLock { pool in
+                        var list = pool[poolKey, default: []]
+                        if list.count < 4 {
+                            list.append(decoder)
+                            pool[poolKey] = list
+                        }
+                    }
+                }
                 return try decoder.decode(type, from: data)
             } else {
                 let decoder = JSONDecoder()

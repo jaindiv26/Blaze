@@ -67,14 +67,31 @@ public final class BlazeUserAgentProvider: @unchecked Sendable {
     private struct ProviderState: Sendable {
         var config: BlazeUserAgentConfiguration
         var detectedNetworkType: String
+        var isCellularActive: Bool
         var cachedHeaderString: String?
+    }
+
+    private struct UncheckedObserverToken: @unchecked Sendable {
+        let raw: any NSObjectProtocol
     }
 
     private let stateLock: BlazeLock<ProviderState>
     private let monitor: NWPathMonitor
     private let monitorQueue = DispatchQueue(label: "com.blaze.useragent.nwpath", qos: .background)
+    private let notificationTokensLock = BlazeLock<[UncheckedObserverToken]>([])
     #if canImport(CoreTelephony) && !targetEnvironment(macCatalyst)
     private static let telephonyLock = BlazeLock<CTTelephonyNetworkInfo?>(nil)
+
+    private static func sharedTelephonyNetworkInfo() -> CTTelephonyNetworkInfo {
+        telephonyLock.withLock { cached in
+            if let existing = cached {
+                return existing
+            }
+            let created = CTTelephonyNetworkInfo()
+            cached = created
+            return created
+        }
+    }
     #endif
 
     public init(configuration: BlazeUserAgentConfiguration = .default, startMonitoring: Bool = true) {
@@ -83,6 +100,7 @@ public final class BlazeUserAgentProvider: @unchecked Sendable {
             ProviderState(
                 config: configuration,
                 detectedNetworkType: initialNet,
+                isCellularActive: false,
                 cachedHeaderString: nil
             )
         )
@@ -91,19 +109,91 @@ public final class BlazeUserAgentProvider: @unchecked Sendable {
         if configuration.networkTypeOverride == nil && startMonitoring {
             let lock = self.stateLock
             self.monitor.pathUpdateHandler = { path in
-                let nextType = Self.resolveNetworkType(for: path)
-                lock.withLock { state in
-                    guard state.detectedNetworkType != nextType else { return }
-                    state.detectedNetworkType = nextType
-                    state.cachedHeaderString = nil
-                }
+                Self.applyPathStatus(
+                    to: lock,
+                    isSatisfied: path.status == .satisfied,
+                    isWiFi: path.usesInterfaceType(.wifi),
+                    isWiredEthernet: path.usesInterfaceType(.wiredEthernet),
+                    isCellular: path.usesInterfaceType(.cellular)
+                )
             }
             self.monitor.start(queue: monitorQueue)
+
+            #if canImport(CoreTelephony) && !targetEnvironment(macCatalyst)
+            _ = Self.sharedTelephonyNetworkInfo()
+            let telephonyQueue = OperationQueue()
+            telephonyQueue.name = "com.blaze.useragent.telephony"
+            telephonyQueue.qualityOfService = .background
+            telephonyQueue.maxConcurrentOperationCount = 1
+            let token = NotificationCenter.default.addObserver(
+                forName: .CTServiceRadioAccessTechnologyDidChange,
+                object: nil,
+                queue: telephonyQueue
+            ) { [weak self] _ in
+                self?.refreshCellularNetworkTypeIfActive()
+            }
+            self.notificationTokensLock.withLock { $0.append(UncheckedObserverToken(raw: token)) }
+            #endif
         }
     }
 
     deinit {
         monitor.cancel()
+        let tokens = notificationTokensLock.withLock { list -> [UncheckedObserverToken] in
+            let copy = list
+            list.removeAll()
+            return copy
+        }
+        for token in tokens {
+            NotificationCenter.default.removeObserver(token.raw)
+        }
+    }
+
+    internal func applyPathStatus(
+        isSatisfied: Bool,
+        isWiFi: Bool,
+        isWiredEthernet: Bool,
+        isCellular: Bool
+    ) {
+        Self.applyPathStatus(
+            to: stateLock,
+            isSatisfied: isSatisfied,
+            isWiFi: isWiFi,
+            isWiredEthernet: isWiredEthernet,
+            isCellular: isCellular
+        )
+    }
+
+    private static func applyPathStatus(
+        to lock: BlazeLock<ProviderState>,
+        isSatisfied: Bool,
+        isWiFi: Bool,
+        isWiredEthernet: Bool,
+        isCellular: Bool
+    ) {
+        let nextType = resolveNetworkType(
+            isSatisfied: isSatisfied,
+            isWiFi: isWiFi,
+            isWiredEthernet: isWiredEthernet,
+            isCellular: isCellular
+        )
+        let cellular = isSatisfied && !isWiFi && !isWiredEthernet && isCellular
+        lock.withLock { state in
+            state.isCellularActive = cellular
+            guard state.detectedNetworkType != nextType else { return }
+            state.detectedNetworkType = nextType
+            state.cachedHeaderString = nil
+        }
+    }
+
+    internal func refreshCellularNetworkTypeIfActive(resolvedCellularGeneration: String? = nil) {
+        stateLock.withLock { state in
+            guard state.config.networkTypeOverride == nil, state.isCellularActive else { return }
+            let nextType = resolvedCellularGeneration ?? Self.resolveCellularGeneration()
+            guard state.detectedNetworkType != nextType else { return }
+            state.detectedNetworkType = nextType
+            state.cachedHeaderString = nil
+        }
     }
 
     /// Dynamically adds or updates a structured key/value token (e.g., `"Device"` / `"iPhone17,1"`).
@@ -233,15 +323,6 @@ public final class BlazeUserAgentProvider: @unchecked Sendable {
         return String(decoding: bytes, as: UTF8.self)
     }
 
-    private static func resolveNetworkType(for path: NWPath) -> String {
-        resolveNetworkType(
-            isSatisfied: path.status == .satisfied,
-            isWiFi: path.usesInterfaceType(.wifi),
-            isWiredEthernet: path.usesInterfaceType(.wiredEthernet),
-            isCellular: path.usesInterfaceType(.cellular)
-        )
-    }
-
     internal static func resolveNetworkType(
         isSatisfied: Bool,
         isWiFi: Bool,
@@ -275,14 +356,11 @@ public final class BlazeUserAgentProvider: @unchecked Sendable {
 
     internal static func resolveCellularGeneration() -> String {
         #if canImport(CoreTelephony) && !targetEnvironment(macCatalyst)
-        let selectedTech: String? = telephonyLock.withLock { cached in
-            let info = cached ?? CTTelephonyNetworkInfo()
-            cached = info
-            return selectRadioTechnology(
-                dataServiceIdentifier: info.dataServiceIdentifier,
-                radioTechnologiesByService: info.serviceCurrentRadioAccessTechnology
-            )
-        }
+        let info = sharedTelephonyNetworkInfo()
+        let selectedTech = selectRadioTechnology(
+            dataServiceIdentifier: info.dataServiceIdentifier,
+            radioTechnologiesByService: info.serviceCurrentRadioAccessTechnology
+        )
         return resolveCellularGeneration(radioTechnology: selectedTech)
         #else
         return "4G"

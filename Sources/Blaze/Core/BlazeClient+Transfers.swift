@@ -55,7 +55,7 @@ extension BlazeClient {
         let cancellationKey = request.cancellationKey
 
         let progressLock = BlazeLock<AsyncStream<BlazeTransferProgress>.Continuation?>(nil)
-        let progressStream = AsyncStream<BlazeTransferProgress> { continuation in
+        let progressStream = AsyncStream<BlazeTransferProgress>(bufferingPolicy: .bufferingNewest(64)) { continuation in
             progressLock.setValue(continuation)
             continuation.onTermination = { _ in
                 progressLock.setValue(nil)
@@ -116,7 +116,7 @@ extension BlazeClient {
         let cancellationKey = request.cancellationKey
 
         let progressLock = BlazeLock<AsyncStream<BlazeTransferProgress>.Continuation?>(nil)
-        let progressStream = AsyncStream<BlazeTransferProgress> { continuation in
+        let progressStream = AsyncStream<BlazeTransferProgress>(bufferingPolicy: .bufferingNewest(64)) { continuation in
             progressLock.setValue(continuation)
             continuation.onTermination = { _ in
                 progressLock.setValue(nil)

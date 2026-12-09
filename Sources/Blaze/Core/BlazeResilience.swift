@@ -417,7 +417,7 @@ public final class BlazeConnectivityMonitor: @unchecked Sendable {
     /// Streams current and future `BlazeConnectivityStatus` updates.
     public func updates() -> AsyncStream<BlazeConnectivityStatus> {
         let id = UUID()
-        return AsyncStream { continuation in
+        return AsyncStream(bufferingPolicy: .bufferingNewest(16)) { continuation in
             let snapshot = self.stateLock.value
             continuation.yield(snapshot.status)
             if snapshot.lifecycle == .stopped {

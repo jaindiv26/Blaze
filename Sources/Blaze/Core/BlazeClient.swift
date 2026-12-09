@@ -240,7 +240,7 @@ public final class BlazeClient: @unchecked Sendable {
         let cancellationKey = request.cancellationKey
 
         let progressLock = BlazeLock<AsyncStream<BlazeTransferProgress>.Continuation?>(nil)
-        let progressStream = AsyncStream<BlazeTransferProgress> { continuation in
+        let progressStream = AsyncStream<BlazeTransferProgress>(bufferingPolicy: .bufferingNewest(64)) { continuation in
             progressLock.setValue(continuation)
             continuation.onTermination = { _ in
                 progressLock.setValue(nil)
@@ -268,8 +268,7 @@ public final class BlazeClient: @unchecked Sendable {
             }
 
             if self.configuration.enableRequestCoalescing, request.method == .get, request.body == nil {
-                let targetURL = try self.resolveURL(for: request)
-                let coalescingKey = self.cacheKey(for: request, resolvedURL: targetURL)
+                let coalescingKey = try await self.resolveCoalescingKey(for: request, requestID: requestID)
                 return try await self.coalescer.run(
                     key: coalescingKey,
                     priority: priority.taskPriority,
@@ -353,9 +352,13 @@ public final class BlazeClient: @unchecked Sendable {
         await metrics.recordRenderingTime(requestID: requestID, durationMs: durationMs)
     }
 
-    /// Measures rendering work for `requestID` and attaches `renderingTimeMs` to the stored metric.
+    /// Measures rendering work for `requestID` on the caller's actor isolation and attaches `renderingTimeMs` to the stored metric.
     @discardableResult
-    public func measureRender<T>(requestID: UUID, work: () throws -> T) async rethrows -> T {
+    public func measureRender<T>(
+        requestID: UUID,
+        isolation: isolated (any Actor)? = #isolation,
+        work: () throws -> T
+    ) async rethrows -> T {
         let start = ContinuousClock.now
         let value = try work()
         let ms = start.duration(to: .now).milliseconds
@@ -439,9 +442,30 @@ public final class BlazeClient: @unchecked Sendable {
         return try request.query.buildURL(baseURL: resolvedBaseURL, relativePath: request.path)
     }
 
-    internal func cacheKey<R: BlazeRequest>(for request: R, resolvedURL: URL) -> String {
-        let effectiveHeaders = configuration.commonHeaders.merging(request.headers)
-        let headerPart = effectiveHeaders.sortedPairs
+    private func resolveCoalescingKey<R: BlazeRequest>(for request: R, requestID: UUID) async throws -> String {
+        if !executor.requestAdapters.isEmpty {
+            let baseRequest = try buildURLRequest(request, includeEncodedBody: false)
+            let adapted = try await executor.adaptRequest(
+                baseRequest,
+                requestID: requestID,
+                method: request.method,
+                attempt: 0
+            )
+            let endpoint = BlazeRuntimeSupport.targetEndpoint(for: adapted, fallbackBaseURL: configuration.baseURL)
+            let adaptedHeaders = BlazeHeaderExtractor.extract(from: adapted.allHTTPHeaderFields)
+            return cacheKey(for: request, resolvedURL: endpoint.url, effectiveHeaders: adaptedHeaders)
+        }
+        let targetURL = try resolveURL(for: request)
+        return cacheKey(for: request, resolvedURL: targetURL)
+    }
+
+    internal func cacheKey<R: BlazeRequest>(
+        for request: R,
+        resolvedURL: URL,
+        effectiveHeaders: BlazeHeaders? = nil
+    ) -> String {
+        let mergedHeaders = effectiveHeaders ?? configuration.commonHeaders.merging(request.headers)
+        let headerPart = mergedHeaders.sortedPairs
             .map { "\($0.name.lowercased())=\($0.value)" }
             .joined(separator: ";")
         let responseTypeName = String(reflecting: R.Response.self)
@@ -456,10 +480,33 @@ public final class BlazeClient: @unchecked Sendable {
         progressHandler: @escaping @Sendable (BlazeTransferProgress) -> Void
     ) async throws -> BlazeResponse<R.Response> {
         let initStart = ContinuousClock.now
+        let effectiveCachePolicy = (request.method == .get && request.body == nil)
+            ? (request.cachePolicy ?? configuration.defaultCachePolicy)
+            : .networkOnly
 
         let baseURLRequest: URLRequest
+        let resolvedCacheKey: String?
         do {
             baseURLRequest = try buildURLRequest(request)
+            if effectiveCachePolicy != .networkOnly {
+                if !executor.requestAdapters.isEmpty {
+                    let adapted = try await executor.adaptRequest(
+                        baseURLRequest,
+                        requestID: requestID,
+                        method: request.method,
+                        attempt: 0
+                    )
+                    let endpoint = BlazeRuntimeSupport.targetEndpoint(for: adapted, fallbackBaseURL: configuration.baseURL)
+                    let adaptedHeaders = BlazeHeaderExtractor.extract(from: adapted.allHTTPHeaderFields)
+                    resolvedCacheKey = cacheKey(for: request, resolvedURL: endpoint.url, effectiveHeaders: adaptedHeaders)
+                } else {
+                    let endpoint = BlazeRuntimeSupport.targetEndpoint(for: baseURLRequest, fallbackBaseURL: configuration.baseURL)
+                    let baseHeaders = BlazeHeaderExtractor.extract(from: baseURLRequest.allHTTPHeaderFields)
+                    resolvedCacheKey = cacheKey(for: request, resolvedURL: endpoint.url, effectiveHeaders: baseHeaders)
+                }
+            } else {
+                resolvedCacheKey = nil
+            }
         } catch {
             let classified = BlazeError.classify(error)
             let initMs = initStart.duration(to: .now).milliseconds
@@ -489,13 +536,6 @@ public final class BlazeClient: @unchecked Sendable {
         }
 
         let initMs = initStart.duration(to: .now).milliseconds
-        let effectiveCachePolicy = (request.method == .get && request.body == nil)
-            ? (request.cachePolicy ?? configuration.defaultCachePolicy)
-            : .networkOnly
-        let resolvedURL = BlazeRuntimeSupport.targetEndpoint(for: baseURLRequest, fallbackBaseURL: configuration.baseURL).url
-        let resolvedCacheKey = (effectiveCachePolicy != .networkOnly)
-            ? cacheKey(for: request, resolvedURL: resolvedURL)
-            : nil
 
         // Fast-path RAM -> Disk cache hit respecting client & HTTP Cache-Control max-age / no-cache
         if let resolvedCacheKey,
@@ -647,8 +687,13 @@ public final class BlazeClient: @unchecked Sendable {
                     options: request.jsonDecodingOptions
                 )
                 let mergedHeaders = cached.headers.merging(result.headers)
-                if let cacheKey,
+                if cacheKey != nil,
                    !Self.shouldSkipCacheStorage(headers: mergedHeaders, statusCode: cached.statusCode, policy: cachePolicy) {
+                    let storeKey = self.cacheKey(
+                        for: request,
+                        resolvedURL: result.finalURL,
+                        effectiveHeaders: result.finalHeaders
+                    )
                     responseCache.store(
                         BlazeCachedAPIResponse(
                             data: cached.data,
@@ -659,7 +704,7 @@ public final class BlazeClient: @unchecked Sendable {
                             etag: result.headers["ETag"] ?? cached.etag,
                             lastModified: result.headers["Last-Modified"] ?? cached.lastModified
                         ),
-                        for: cacheKey
+                        for: storeKey
                     )
                 }
                 let metric = await executor.recordSuccess(
@@ -686,6 +731,9 @@ public final class BlazeClient: @unchecked Sendable {
                 )
 
             case .success(let (rawData, responseURL)):
+                if let maxBytes = configuration.maxResponseBodyBytes, rawData.count > maxBytes {
+                    throw BlazeError.decodingFailed("Response body exceeded limit of \(maxBytes) bytes.")
+                }
                 let wasDecodedByTransport = Self.wasResponseDecodedByTransport(
                     result.rawMetrics,
                     deliveredByteCount: rawData.count
@@ -697,13 +745,21 @@ public final class BlazeClient: @unchecked Sendable {
                         contentEncoding: result.headers["Content-Encoding"],
                         wasDecodedByTransport: wasDecodedByTransport
                     )
+                    if let maxBytes = configuration.maxResponseBodyBytes, decompressedData.count > maxBytes {
+                        throw BlazeError.decodingFailed("Decompressed response body exceeded limit of \(maxBytes) bytes.")
+                    }
                 } else {
                     decompressedData = rawData
                 }
 
-                if let cacheKey,
+                if cacheKey != nil,
                    cachePolicy != .networkOnly,
                    !Self.shouldSkipCacheStorage(headers: result.headers, statusCode: result.statusCode, policy: cachePolicy) {
+                    let storeKey = self.cacheKey(
+                        for: request,
+                        resolvedURL: result.finalURL,
+                        effectiveHeaders: result.finalHeaders
+                    )
                     responseCache.store(
                         BlazeCachedAPIResponse(
                             data: decompressedData,
@@ -714,7 +770,7 @@ public final class BlazeClient: @unchecked Sendable {
                             etag: result.headers["ETag"],
                             lastModified: result.headers["Last-Modified"]
                         ),
-                        for: cacheKey
+                        for: storeKey
                     )
                 }
 
@@ -862,12 +918,13 @@ public final class BlazeClient: @unchecked Sendable {
         deliveredByteCount: Int
     ) -> Bool {
         guard let metrics else { return false }
-        return metrics.transactionMetrics.contains { tx in
-            tx.networkProtocolName != nil &&
+        let lastTx = metrics.transactionMetrics.last { $0.resourceFetchType == .networkLoad }
+            ?? metrics.transactionMetrics.last
+        guard let tx = lastTx else { return false }
+        return tx.networkProtocolName != nil &&
             tx.countOfResponseBodyBytesReceived > 0 &&
             tx.countOfResponseBodyBytesAfterDecoding > 0 &&
             tx.countOfResponseBodyBytesAfterDecoding != tx.countOfResponseBodyBytesReceived &&
             tx.countOfResponseBodyBytesAfterDecoding == Int64(deliveredByteCount)
-        }
     }
 }

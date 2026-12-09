@@ -1,4 +1,5 @@
 import Foundation
+import os
 
 /// Shared runtime helpers DRY-consolidated across `BlazeClient`, `BlazeCDNClient`, and `BlazeResilientExecutor`.
 internal enum BlazeRuntimeSupport {
@@ -66,6 +67,8 @@ internal struct BlazeResilientResult<Output: Sendable>: Sendable {
     let networkTimeMs: Double
     let backoffWaitTimeMs: Double
     let lastContext: BlazeInterceptorRequestContext
+    let finalURL: URL
+    let finalHeaders: BlazeHeaders
 
     init(
         resolution: Resolution,
@@ -76,7 +79,9 @@ internal struct BlazeResilientResult<Output: Sendable>: Sendable {
         retryCount: Int,
         networkTimeMs: Double,
         backoffWaitTimeMs: Double = 0,
-        lastContext: BlazeInterceptorRequestContext
+        lastContext: BlazeInterceptorRequestContext,
+        finalURL: URL? = nil,
+        finalHeaders: BlazeHeaders = BlazeHeaders()
     ) {
         self.resolution = resolution
         self.statusCode = statusCode
@@ -87,6 +92,8 @@ internal struct BlazeResilientResult<Output: Sendable>: Sendable {
         self.networkTimeMs = networkTimeMs
         self.backoffWaitTimeMs = backoffWaitTimeMs
         self.lastContext = lastContext
+        self.finalURL = finalURL ?? URL(string: "https://localhost")!
+        self.finalHeaders = finalHeaders
     }
 
     func unwrappedSuccess() throws -> Output {
@@ -113,8 +120,10 @@ internal struct BlazeResilientFailure: Error, Sendable {
 
 /// Shared DRY resilience engine handling request adaptation, interceptor hooks, circuit breaking,
 /// rate limiting, single-flight `401` credential refresh, exponential backoff, overall retry budgets,
-/// and connectivity-aware retries across both `BlazeClient` and `BlazeCDNClient`.
+/// `OSSignposter` intervals, and connectivity-aware retries across both `BlazeClient` and `BlazeCDNClient`.
 internal struct BlazeResilientExecutor: Sendable {
+    private static let signposter = OSSignposter(subsystem: "com.blaze.networking", category: "Requests")
+
     let baseURL: URL
     let exponentialBackoffPolicy: BlazeExponentialBackoffPolicy?
     let networkRetryPolicy: BlazeNetworkRetryPolicy?
@@ -199,6 +208,10 @@ internal struct BlazeResilientExecutor: Sendable {
         captureBackendErrorBody: Bool,
         performAttempt: @Sendable (URLRequest) async throws -> BlazeAttemptOutcome<Output>
     ) async throws -> BlazeResilientResult<Output> {
+        let signpostID = Self.signposter.makeSignpostID()
+        let signpostState = Self.signposter.beginInterval("ResilientExecute", id: signpostID)
+        defer { Self.signposter.endInterval("ResilientExecute", signpostState) }
+
         let networkStart = ContinuousClock.now
         let deadline: ContinuousClock.Instant? = overallTimeout.map { networkStart + .seconds($0) }
         var backendRetryCount = 0
@@ -299,7 +312,9 @@ internal struct BlazeResilientExecutor: Sendable {
                         retryCount: totalRetries,
                         networkTimeMs: networkStart.duration(to: .now).milliseconds,
                         backoffWaitTimeMs: backoffWaitTimeMs,
-                        lastContext: context
+                        lastContext: context,
+                        finalURL: targetEndpoint.url,
+                        finalHeaders: resolvedHeaders
                     )
 
                 case .httpStatus(let statusCode, let responseHeaders, let bodyData, let rawMetrics):
@@ -319,7 +334,9 @@ internal struct BlazeResilientExecutor: Sendable {
                             retryCount: totalRetries,
                             networkTimeMs: networkStart.duration(to: .now).milliseconds,
                             backoffWaitTimeMs: backoffWaitTimeMs,
-                            lastContext: context
+                            lastContext: context,
+                            finalURL: targetEndpoint.url,
+                            finalHeaders: resolvedHeaders
                         )
                     }
 
@@ -380,8 +397,16 @@ internal struct BlazeResilientExecutor: Sendable {
                 let classified = BlazeError.classify(error)
 
                 if case .networkFailure(let urlError) = classified {
+                    let isLocalOfflineError =
+                        urlError.code == .notConnectedToInternet ||
+                        urlError.code == .internationalRoamingOff ||
+                        urlError.code == .dataNotAllowed
                     if let breaker = circuitBreaker, !host.isEmpty, passedBreakerCheck {
-                        await breaker.recordFailure(for: host, statusCode: nil)
+                        if isLocalOfflineError {
+                            await breaker.releaseProbe(for: host)
+                        } else {
+                            await breaker.recordFailure(for: host, statusCode: nil)
+                        }
                     }
                     if allowsRetry,
                        let networkRetry = networkRetryPolicy,
