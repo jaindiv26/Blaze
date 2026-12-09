@@ -1,33 +1,42 @@
+<div align="center">
+
 # Blaze
 
-A Swift 6, strict-concurrency networking, streaming, and CDN media package for **iOS 17+**.
+**A Swift 6, strict-concurrency networking, streaming, and CDN media SDK for iOS 17+.**
 
-Blaze combines an isolated REST/streaming/WebSocket API client (`BlazeClient`, `BlazeWebSocketClient`) with an isolated, Nuke-backed CDN media pipeline (`BlazeCDNClient`, `BlazeImage`, `BlazeMediaPrefetchManager`)—built for high throughput, zero header bleed, zero body logging, zero SSL pinning, and automatic OOM memory purging.
+[![Swift 6.0](https://img.shields.io/badge/Swift-6.0-orange.svg)](https://swift.org)
+[![Platforms](https://img.shields.io/badge/Platforms-iOS%2017%2B-blue.svg)](https://developer.apple.com/ios/)
+[![Strict Concurrency](https://img.shields.io/badge/Concurrency-Strict-brightgreen.svg)](https://docs.swift.org/swift-book/documentation/the-swift-programming-language/concurrency/)
+[![License](https://img.shields.io/badge/License-MIT-lightgrey.svg)](LICENSE)
+
+[30-Second Quick Start](#quick-start) • [Architecture](#architecture) • [API Client](#core-api-client) • [Streaming & WebSockets](#streaming-downloads-sse--websockets) • [CDN & Prefetching](#cdn-media-layer--prefetching) • [Testing](#testing--mocking)
+
+</div>
 
 ---
 
-## Table of Contents
+Blaze separates your **REST / Streaming / WebSocket traffic** ([`BlazeClient`](Sources/Blaze/Core/BlazeClient.swift), [`BlazeWebSocketClient`](Sources/Blaze/Core/BlazeStreamingAndWebSocket.swift)) from your **Nuke-backed CDN media pipeline** ([`BlazeCDNClient`](Sources/Blaze/CDN/BlazeCDNClient.swift), [`BlazeImage`](Sources/Blaze/CDN/BlazeImageView.swift), [`BlazeMediaPrefetchManager`](Sources/Blaze/CDN/BlazeMediaPrefetcher.swift)). Every optional capability—caching, encryption at rest, retries, Brotli, HTTP/3, circuit breaking, rate limiting, metrics, and OOM purging—is **off by default** and configurable through SOLID/ISP protocols.
 
-- [Installation](#installation)
-- [1. Client Setup & Central Configuration](#1-client-setup--central-configuration)
-- [2. Strongly-Typed Requests, Empty Responses & Ad-Hoc Calls](#2-strongly-typed-requests-empty-responses--ad-hoc-calls)
-- [3. Headers, Query Builder, Content Types & Brotli Compression](#3-headers-query-builder-content-types--brotli-compression)
-- [4. Request Adaptation, Single-Flight 401 Auth Refresh & Coalescing](#4-request-adaptation-single-flight-401-auth-refresh--coalescing)
-- [5. Explicit Request Cancellation, Progress & Debouncing](#5-explicit-request-cancellation-progress--debouncing)
-- [6. Two-Tier API Caching (RAM + Disk) & Backend Error Decoding](#6-two-tier-api-caching-ram--disk--backend-error-decoding)
-- [7. Resilience: Redirects, Retries, Circuit Breaker, Rate Limiting & Host Switching](#7-resilience-redirects-retries-circuit-breaker-rate-limiting--host-switching)
-- [8. Lifecycle Metrics, Sanitized Interceptors & Dynamic User-Agent](#8-lifecycle-metrics-sanitized-interceptors--dynamic-user-agent)
-- [9. Streaming Uploads, Resumable Downloads, SSE & WebSockets](#9-streaming-uploads-resumable-downloads-sse--websockets)
-- [10. CDN Media Layer (`BlazeCDNClient` & `BlazeImage`)](#10-cdn-media-layer-blazecdnclient--blazeimage)
-- [11. App-Launch & Action-Triggered Media Prefetching](#11-app-launch--action-triggered-media-prefetching)
-- [12. Automatic OOM / Low-Memory Purging](#12-automatic-oom--low-memory-purging)
-- [13. Testing & Mocking (`protocolClasses`)](#13-testing--mocking-protocolclasses)
+---
+
+## Feature Matrix
+
+| Pillar | What Blaze Gives You | Jump To |
+| :--- | :--- | :--- |
+| **Strict Isolation** | Zero header/cookie bleed across requests or between API and CDN sessions | [Headers & Builders](#requests-headers-queries--compression) |
+| **SOLID & Default-Off** | Protocol-segregated `BlazeClientConfiguring` / `BlazeCDNClientConfiguring` + DIP testability | [Configuration](#configuration--architecture) |
+| **Auth & Coalescing** | Single-flight `401` token refresh, request adaptation, and identical `GET` flight sharing | [Auth & Cancellation](#auth-coalescing-cancellation--debouncing) |
+| **Encrypted Caching** | RAM + Disk LRU API cache with `ETag` (`304`), `cacheScope`, and optional AES-GCM encryption | [Caching & Errors](#two-tier-encrypted-caching--error-decoding) |
+| **Resilience** | Exponential backoff + `Retry-After`, per-host circuit breaker, rate limiter, cross-origin scrubbing | [Resilience & Routing](#resilience--runtime-routing) |
+| **Real-Time & Transfers** | Disk-streamed multipart uploads, resumable/background downloads, SSE (`Last-Event-ID`), WebSockets | [Streaming & WS](#streaming-downloads-sse--websockets) |
+| **CDN & SwiftUI Media** | Auto pixel-bucketed `BlazeImage` (`AVIF` iOS 18+ / `WebP`), GIF, zero-RAM `avc1` MP4, MP3, PDF | [CDN Media](#cdn-media-layer--prefetching) |
+| **OOM & Telemetry** | Automatic RAM cache purge on memory pressure + DNS/TCP/TLS/TTFB/HTTP3/render metrics | [Observability](#observability--privacy) · [OOM](#automatic-oom-purging) |
 
 ---
 
 ## Installation
 
-Add **Blaze** to your `Package.swift` (or via Xcode **Package Dependencies**):
+Add **Blaze** in Xcode (**File → Add Package Dependencies…**) or in `Package.swift`:
 
 ```swift
 dependencies: [
@@ -36,260 +45,265 @@ dependencies: [
 targets: [
     .target(
         name: "YourApp",
-        dependencies: [
-            .product(name: "Blaze", package: "Blaze")
-        ]
+        dependencies: [.product(name: "Blaze", package: "Blaze")]
     )
 ]
 ```
 
-> **Requirements:** Swift 6.0+, iOS 17.0+ (macOS 14+ supported for shared SwiftPM tests).
+> **Requirements:** Swift 6.0+ · iOS 17.0+ · Zero SSL pinning (`sslPinningEnabled == false`).
 
 ---
 
-## 1. Client Setup & Central Configuration
+## Quick Start
 
-Blaze follows **Interface Segregation (ISP)** and **default-off opt-in configuration**:
-- Only basic HTTP transport (`baseURL`, headers, timeouts, priority, redirect policy) is active by default.
-- All optional capabilities—Brotli compression, HTTP/3, retries, caching, OOM memory purging, metrics, interceptor logging, global `User-Agent`, circuit breaking, rate limiting, request coalescing, and backend error body capture—default to **OFF** (`false` / `nil` / `0` / `.networkOnly`) until explicitly enabled.
-- **JSON Parser Default:** Uses `Foundation.JSONDecoder` (`useZippyJSON == false`) in `#if DEBUG` builds for readable diagnostics, and `ZippyJSONDecoder` (`useZippyJSON == true`) in `#else` (production/release) builds by default.
-
-### Protocol-Driven Configuration (`BlazeClientConfiguring`) & Dependency Inversion
-
-Conform lightweight custom config types directly to `BlazeClientConfiguring` (composed from `BlazeBaseConfiguring`, `BlazeTransportProtocolConfiguring`, `BlazeCompressionConfiguring`, `BlazeDecodingConfiguring`, `BlazeRetryConfiguring`, `BlazeCachingConfiguring`, `BlazeResilienceConfiguring`, `BlazeAuthConfiguring`, `BlazeObservabilityConfiguring`, `BlazeUserAgentConfiguring`, and `BlazeBackgroundSessionConfiguring`)—or use the concrete `BlazeConfiguration` struct:
-
-```swift
-// Minimal protocol-driven setup (only baseURL required; optional features stay OFF)
-struct MinimalAPIConfig: BlazeClientConfiguring {
-    let baseURL = URL(string: "https://api.example.com")!
-}
-let minimalClient = BlazeClient(configuration: MinimalAPIConfig())
-
-// Custom abstractions via Dependency Inversion (DIP)
-let customClient = BlazeClient(
-    configuration: MinimalAPIConfig(),
-    jsonDecoder: CustomJSONDecoder(),
-    compressor: CustomBrotliCompressor(),
-    responseCache: CustomResponseCache(),
-    circuitBreaker: customBreaker,
-    rateLimiter: customLimiter,
-    metricsTracker: customTracker
-)
-```
-
-Or opt into specific capabilities via `BlazeConfiguration`:
+Go from zero to strongly-typed networking and pixel-bucketed SwiftUI CDN images in a few lines:
 
 ```swift
 import Blaze
-import Foundation
+import SwiftUI
 
-let config = BlazeConfiguration(
+// 1. Minimal client (only baseURL required — all optional features start OFF)
+struct APIConfig: BlazeClientConfiguring {
+    let baseURL = URL(string: "https://api.example.com")!
+}
+let api = BlazeClient(configuration: APIConfig())
+
+// 2. Define a typed endpoint
+struct User: Decodable, Sendable {
+    let id: String
+    let name: String
+}
+
+struct FetchUser: BlazeRequest {
+    typealias Response = User
+    let id: String
+    let method: BlazeHTTPMethod = .get
+    var path: String { "/v1/users/\(id)" }
+}
+
+// 3. Call with async/await (response metadata or unwrapped model)
+let response = try await api.send(FetchUser(id: "42"))
+let user: User = try await api.request(FetchUser(id: "42"))
+
+// 4. Ad-hoc one-liner with 204 No Content
+_ = try await api.send(AnyBlazeRequest<BlazeEmptyResponse>(
+    method: .post,
+    path: "/v1/ping",
+    idempotencyKey: UUID().uuidString
+))
+
+// 5. Drop-in SwiftUI CDN Image (auto displayScale pixel bucketing + AVIF/WebP + OOM reload)
+let cdn = BlazeCDNClient(configuration: BlazeCDNConfiguration(
+    baseURL: URL(string: "https://cdn.example.com")!,
+    bucketPolicy: .default
+))
+
+struct ProfileAvatar: View {
+    var body: some View {
+        BlazeImage(client: cdn, path: "/avatars/42.png") {
+            ProgressView()
+        }
+        .frame(width: 64, height: 64)
+        .clipShape(Circle())
+    }
+}
+```
+
+---
+
+## Architecture
+
+```mermaid
+flowchart LR
+    Req["BlazeRequest / CDN Request"] --> Build["Headers + QueryBuilder + Encoders + Brotli"]
+    Build --> Flight["Debouncer / In-Flight Coalescer"]
+    Flight --> Cache{"Two-Tier Cache / Nuke Cache"}
+    Cache -- "Fresh Hit" --> Out["BlazeResponse + Metrics"]
+    Cache -- "Miss / Stale / 304" --> Guard["CircuitBreaker + RateLimiter"]
+    Guard --> Exec["BlazeResilientExecutor (Adapters + Retries + Single-Flight 401)"]
+    Exec --> Wire["Isolated URLSession / BlazeNetworkTransport"]
+    Wire --> Decode["Brotli Decode + JSON / ZippyJSON / Media"]
+    Decode --> Out
+    Exec -.-> Obs["BlazeMetricTracker + Redacted BlazeNetworkLogger"]
+```
+
+---
+
+## Core API Client
+
+### Configuration & Architecture
+
+Only transport essentials (`baseURL`, headers, timeouts, priority, redirect policy) are active by default. Enable production features cleanly via `BlazeConfiguration` or compose your own config with `BlazeClientConfiguring`:
+
+```swift
+import Blaze
+import CryptoKit
+
+let prodConfig = BlazeConfiguration(
     baseURL: URL(string: "https://api.example.com")!,
-    commonHeaders: [
-        "X-App-Platform": "iOS",
-        "Accept-Language": "en-US"
-    ],
-    enableBrotliCompression: true,
-    enableRequestBodyCompression: false,
-    enableZippyJSON: true,
+    commonHeaders: ["X-App-Platform": "iOS"],
+    enableBrotliCompression: true,                 // Accept-Encoding & response br decoding
+    enableZippyJSON: true,                         // Defaults: Foundation in DEBUG, ZippyJSON in Release
     jsonDecodingOptions: BlazeJSONDecodingOptions(
         keyDecodingStrategy: .convertFromSnakeCase,
         dateDecodingStrategy: .iso8601
     ),
     enableMetricsTracking: true,
-    enableInterceptorLogging: true,
-    redactedQueryParameters: ["token", "api_key", "secret"],
+    enableInterceptorLogging: true,                // Logs URL/status/timings only — never bodies
     enableExponentialBackoffRetry: true,
-    exponentialBackoffPolicy: .default,
     enableNetworkAutoRetry: true,
-    networkRetryPolicy: .default,
     enableGlobalUserAgent: true,
     enableHTTP3: true,
     enableRequestCoalescing: true,
-    defaultDebounceInterval: .milliseconds(300),
-    defaultCachePolicy: .networkOnly,
     responseCacheMemoryLimitBytes: 16 * 1024 * 1024,
     enablePersistentResponseCache: true,
     responseCacheDiskLimitBytes: 50 * 1024 * 1024,
-    responseCacheNamespace: "prod-api",
+    cacheEncryptionKey: SymmetricKey(size: .bits256), // Optional AES-GCM encryption at rest
     enableAutomaticMemoryWarningPurge: true,
     redirectPolicy: .followSameHostOnly,
     circuitBreakerPolicy: BlazeCircuitBreakerPolicy(failureThreshold: 5, cooldownDuration: 30),
     rateLimiterPolicy: BlazeRateLimiterPolicy(maxConcurrentRequestsPerHost: 6, maxRequestsPerWindow: 30, windowDuration: 1.0),
     captureBackendErrorBody: true,
-    defaultPriority: .utility,
-    requestTimeout: 30,
-    resourceTimeout: 60,
     requestAdapters: [AuthTokenAdapter()],
     authRefreshHandler: AuthSessionRefresher(),
-    logOutputs: [BlazeOSLogOutput(subsystem: "com.example.app", category: "Network")]
+    logOutputs: [BlazeOSLogOutput(subsystem: "com.example.app", category: "Network")],
+    metricSinks: [AnalyticsMetricSink()]
 )
 
-let apiClient = BlazeClient(configuration: config)
+// Pass `startNetworkMonitor: true` if dynamic User-Agent network-type detection is enabled
+let apiClient = BlazeClient(configuration: prodConfig, startNetworkMonitor: true)
 ```
 
-> **TLS Guarantee:** Blaze performs standard OS TLS validation with **no SSL pinning** (`config.sslPinningEnabled == false`).
+<details>
+<summary><strong>Explore: Segregated Configuration Protocols (ISP) & Custom Injection (DIP)</strong></summary>
+
+`BlazeClientConfiguring` composes 11 opt-in capability protocols (`BlazeBaseConfiguring`, `BlazeTransportProtocolConfiguring`, `BlazeCompressionConfiguring`, `BlazeDecodingConfiguring`, `BlazeRetryConfiguring`, `BlazeCachingConfiguring`, `BlazeResilienceConfiguring`, `BlazeAuthConfiguring`, `BlazeObservabilityConfiguring`, `BlazeUserAgentConfiguring`, `BlazeBackgroundSessionConfiguring`). Similarly, `BlazeCDNClientConfiguring` composes 10 CDN-specific protocols.
+
+You can also swap core engine components via `BlazeClient.init`:
+
+```swift
+let customClient = BlazeClient(
+    configuration: APIConfig(),
+    jsonDecoder: CustomJSONDecoder(),       // conforms to BlazeJSONDecoding
+    compressor: CustomBrotliCompressor(), // conforms to BlazePayloadCompressing
+    responseCache: CustomResponseCache(), // conforms to BlazeAPIResponseCaching
+    circuitBreaker: customBreaker,        // conforms to BlazeCircuitBreaking
+    rateLimiter: customLimiter,           // conforms to BlazeRateLimiting
+    metricsTracker: customTracker,        // conforms to BlazeMetricsTracking
+    transport: customTransport            // conforms to BlazeNetworkTransport
+)
+```
+
+</details>
 
 ---
 
-## 2. Strongly-Typed Requests, Empty Responses & Ad-Hoc Calls
+### Requests, Headers, Queries & Compression
 
-Define endpoints cleanly by conforming to `BlazeRequest`, or build quick one-offs with `AnyBlazeRequest`:
-
-```swift
-struct UserProfile: Decodable, Sendable {
-    let id: String
-    let displayName: String
-    let createdAt: Date
-}
-
-struct FetchProfileRequest: BlazeRequest {
-    typealias Response = UserProfile
-
-    let userID: String
-    let method: BlazeHTTPMethod = .get
-    var path: String { "/v1/users/\(userID)" }
-    var executionPriority: BlazeExecutionPriority? { .userInitiated }
-    var cachePolicy: BlazeAPICachePolicy? { .revalidateETag }
-}
-
-// Get full response metadata (status code, headers, requestID, lifecycle metrics)
-let response: BlazeResponse<UserProfile> = try await apiClient.send(
-    FetchProfileRequest(userID: "u_42")
-)
-print("User: \(response.value.displayName), status: \(response.statusCode)")
-
-// Or unwrap the decoded model directly
-let profile: UserProfile = try await apiClient.request(
-    FetchProfileRequest(userID: "u_42")
-)
-```
-
-### Non-Idempotent `POST` with `Idempotency-Key` & `204 No Content`
-
-`BlazeHTTPMethod` automatically enables safe retries for idempotent methods (`.get`, `.head`, `.put`, `.delete`, `.options`) and disables retries for `.post`/`.patch` unless an `idempotencyKey` (or `allowsRetry = true`) is provided. Use `BlazeEmptyResponse` for `204 No Content`, `205`, or `HEAD` endpoints:
+- **Safe Retry Rules:** `BlazeHTTPMethod` retries idempotent verbs (`.get`, `.head`, `.put`, `.delete`, `.options`) automatically and skips `.post`/`.patch` unless an `idempotencyKey` (or `allowsRetry = true`) is provided.
+- **Injection-Safe Headers (`BlazeHeaders`):** Case-insensitive value type isolated per request; strips `\r`, `\n`, and `\0` automatically.
+- **Deterministic Queries (`BlazeQueryBuilder`):** Drops empty/whitespace values, escapes `+`, sorts query items alphabetically for maximum cache hits.
+- **Brotli Codec (`BlazeBrotliCodec`):** Compresses outbound bodies (`compressBody: true`) and enforces `defaultMaxDecompressedSize` (64 MB) decompression-bomb protection.
 
 ```swift
-struct CreateMessagePayload: Encodable, Sendable {
-    let chatID: String
-    let text: String
-}
+var headers: BlazeHeaders = ["X-Trace-Id": UUID().uuidString]
+headers.set("Accept", value: "application/vnd.api+json") // replaces case-insensitively
+headers.add("X-Flag", value: "a")                      // appends multi-value header
+headers.add("X-Flag", value: "b")
 
-let sendReq = AnyBlazeRequest<BlazeEmptyResponse>(
-    method: .post,
-    path: "/v1/messages",
-    body: .encodable(CreateMessagePayload(chatID: "c_1", text: "Hello!")),
-    idempotencyKey: UUID().uuidString // Safely allows automatic retries on 5xx / timeout
-)
-
-let ack = try await apiClient.send(sendReq)
-print("Sent with status \(ack.statusCode)") // 204
-```
-
----
-
-## 3. Headers, Query Builder, Content Types & Brotli Compression
-
-### Isolated Multi-Value Headers (`BlazeHeaders`)
-
-Headers are immutable value types merged per request—mutating headers on one request never leaks into `commonHeaders` or sibling requests:
-
-```swift
-var headers: BlazeHeaders = [
-    "X-Trace-Id": UUID().uuidString
-]
-headers.set("Accept", value: "application/vnd.api+json") // Replaces existing key (case-insensitive)
-headers.add("X-Feature-Flag", value: "liquid-glass")      // Appends repeated header values
-headers.add("X-Feature-Flag", value: "stream-v2")
-```
-
-### Fluent Query Builder (`BlazeQueryBuilder`)
-
-Automatically drops empty/whitespace key-value pairs, escapes `+` cleanly, and sorts query parameters alphabetically for deterministic cache keys:
-
-```swift
 let query = BlazeQueryBuilder()
     .addingPathComponent("v2")
-    .addingPathComponent("search")
-    .adding("q", "swift concurrency+actors")
-    .adding("empty", "   ")          // Automatically dropped
-    .adding("limit", 25)
-    .setting("sort", "recent")
+    .adding("q", "swift actors+async")
+    .adding("unused", "   ") // dropped automatically
+    .setting("limit", "25")
 
-// -> /v2/search/items?limit=25&q=swift%20concurrency%2Bactors&sort=recent
-let req = AnyBlazeRequest<[String]>(
-    method: .get,
-    path: "/items",
-    query: query
+// JSON object tree + outbound Brotli compression
+let eventReq = AnyBlazeRequest<BlazeEmptyResponse>(
+    method: .post,
+    path: "/events",
+    headers: headers,
+    query: query,
+    body: .jsonObject(["event": .string("open"), "ms": .int(120)]),
+    compressBody: true
 )
 ```
 
-### Content Types & Outbound Brotli Compression
-
-Blaze supports JSON, untyped JSON object trees, URL-encoded forms, streaming multipart uploads, plain text, binary octets, and custom `BlazeBodyEncoder` implementations—plus per-request outbound Brotli (`Content-Encoding: br`):
+<details>
+<summary><strong>Explore: Form-URLEncoded, Multipart Uploads & Custom Encoders</strong></summary>
 
 ```swift
-// 1. Untyped JSON object tree with outbound Brotli body compression
-let jsonTreeReq = AnyBlazeRequest<BlazeEmptyResponse>(
-    method: .post,
-    path: "/v1/telemetry",
-    contentType: .json,
-    body: .jsonObject([
-        "event": .string("screen_view"),
-        "durationMs": .int(142),
-        "coldStart": .bool(false)
-    ]),
-    compressBody: true
-)
-
-// 2. URL-encoded form submission
-let formReq = AnyBlazeRequest<AuthTokens>(
+// 1. URL-encoded form submission
+let loginReq = AnyBlazeRequest<AuthTokens>(
     method: .post,
     path: "/oauth/token",
     contentType: .formURLEncoded,
-    body: .formFields([
-        ("grant_type", "refresh_token"),
-        ("refresh_token", savedRefreshToken)
-    ])
+    body: .formFields([("grant_type", "refresh_token"), ("refresh_token", token)])
 )
 
-// 3. Multipart form-data mixing JSON metadata and a disk file URL
-let multipartReq = AnyBlazeRequest<UploadReceipt>(
+// 2. Multipart form-data (streamed from disk via client.upload without loading files into RAM)
+let uploadReq = AnyBlazeRequest<UploadReceipt>(
     method: .post,
     path: "/v1/attachments",
     contentType: .multipartFormData(),
     body: .multipartParts([
-        BlazeMultipartPart(name: "caption", data: Data("Architecture diagram".utf8)),
-        BlazeMultipartPart(name: "file", filename: "diagram.png", mimeType: "image/png", fileURL: localImageURL)
+        BlazeMultipartPart(name: "caption", data: Data("Diagram".utf8)),
+        BlazeMultipartPart(name: "file", filename: "diagram.png", mimeType: "image/png", fileURL: imageURL)
     ])
 )
 
-// 4. Custom BlazeBodyEncoder (e.g., XML or MessagePack)
+// 3. Custom BlazeBodyEncoder (e.g. MessagePack / Protobuf / XML)
 struct MessagePackEncoder: BlazeBodyEncoder {
     let contentTypeHeader = "application/msgpack"
     func encode(_ body: BlazeRequestBody) throws -> Data {
         guard case .data(let raw) = body else {
-            throw BlazeError.encodingFailed("Expected binary MessagePack payload.")
+            throw BlazeError.encodingFailed("Expected binary payload.")
         }
         return raw
     }
 }
 
-let customReq = AnyBlazeRequest<BlazeEmptyResponse>(
+let binaryReq = AnyBlazeRequest<BlazeEmptyResponse>(
     method: .post,
-    path: "/v1/binary-events",
+    path: "/v1/telemetry",
     contentType: .custom(encoder: MessagePackEncoder()),
     body: .data(packedBytes)
 )
 ```
 
-You can also call `BlazeBrotliCodec.compress(_:)` / `BlazeBrotliCodec.decompress(_:)` directly when working with custom binary payloads.
+</details>
 
 ---
 
-## 4. Request Adaptation, Single-Flight 401 Auth Refresh & Coalescing
+### Auth, Coalescing, Cancellation & Debouncing
 
-`BlazeRequestAdapter` injects fresh headers or signatures before every attempt, while `BlazeAuthRefreshHandler` ensures concurrent `401 Unauthorized` responses trigger **exactly one** token refresh before replaying every waiting caller:
+1. **Adapters & Single-Flight `401` Refresh:** Concurrent `401 Unauthorized` responses coalesce onto a single `refreshCredentials()` task, then replay all queued callers cleanly.
+2. **In-Flight Coalescing (`enableRequestCoalescing: true`):** Concurrent identical `GET` requests share one network task; cancelling one caller leaves other callers alive, and only cancels the upstream task if *all* callers cancel.
+3. **Cancellation Handles & Debouncing:** Cancel by `handle.cancel()`, `cancelRequest(id:)`, `cancelRequests(withKey:)`, or `cancelAllRequests()`, or collapse search keystrokes via `sendDebounced(...)`.
+
+```swift
+// Search-as-you-type: superseded keystrokes fail cleanly with BlazeError.cancelled
+func search(_ queryText: String) {
+    Task {
+        let req = AnyBlazeRequest<[SearchResult]>(
+            path: "/v1/search",
+            query: BlazeQueryBuilder().adding("q", queryText),
+            cancellationKey: "search-bar"
+        )
+        do {
+            let results = try await apiClient.sendDebounced(
+                req,
+                key: "search-bar",
+                duration: .milliseconds(300),
+                cancelInFlight: true
+            )
+            render(results.value)
+        } catch BlazeError.cancelled { /* superseded */ }
+    }
+}
+```
+
+<details>
+<summary><strong>Explore: AuthAdapter, Single-Flight 401 Refresher & Enqueue Progress</strong></summary>
 
 ```swift
 final class AuthTokenAdapter: BlazeRequestAdapter, @unchecked Sendable {
@@ -309,505 +323,263 @@ final class AuthSessionRefresher: BlazeAuthRefreshHandler, @unchecked Sendable {
     }
 
     func refreshCredentials() async throws {
-        // Concurrent 401 failures automatically coalesce onto this single task
         try await TokenStore.shared.refreshAccessToken()
     }
 }
-```
 
-When `enableRequestCoalescing: true` is set on `BlazeConfiguration`, identical concurrent `GET` requests share a single underlying network flight automatically.
-
----
-
-## 5. Explicit Request Cancellation, Progress & Debouncing
-
-### Cancellable Request Handles & Transfer Progress
-
-Use `client.enqueue(_:)` to track progress, cancel by handle, cancel by `requestID`, cancel a group via `cancellationKey`, or cancel all active requests:
-
-```swift
-let handle = apiClient.enqueue(
-    AnyBlazeRequest<[SearchResult]>(
-        method: .get,
-        path: "/v1/search",
-        query: BlazeQueryBuilder().adding("q", "swift"),
-        cancellationKey: "user-search"
-    )
-)
-
-// Observe incremental byte progress
+// Track live transfer progress and cancel anytime
+let handle = apiClient.enqueue(AnyBlazeRequest<[Item]>(path: "/v1/items", cancellationKey: "feed"))
 Task {
-    for await progress in handle.progress {
-        print("Progress: \(Int(progress.fractionCompleted * 100))%")
-    }
+    for await p in handle.progress { print("\(Int(p.fractionCompleted * 100))%") }
 }
-
-// Cancel individually, by key, or globally:
-handle.cancel()
-// OR: apiClient.cancelRequest(id: handle.requestID)
-// OR: await apiClient.cancelRequests(withKey: "user-search")
-// OR: await apiClient.cancelAllRequests()
-
-do {
-    let response = try await handle.value
-    print(response.value)
-} catch BlazeError.cancelled {
-    print("Search was superseded or cancelled.")
-}
+// handle.cancel()  |  await apiClient.cancelRequests(withKey: "feed")  |  await apiClient.cancelAllRequests()
+let response = try await handle.value
 ```
 
-### Search-as-You-Type Debouncing (`sendDebounced`)
-
-Collapses rapid bursts within a configurable `Duration`; superseded callers fail cleanly with `BlazeError.cancelled`, and only the final request hits the network:
-
-```swift
-func onSearchTextChanged(_ queryText: String) {
-    Task {
-        let req = AnyBlazeRequest<[SearchResult]>(
-            method: .get,
-            path: "/v1/search",
-            query: BlazeQueryBuilder().adding("q", queryText),
-            cancellationKey: "search-bar"
-        )
-        do {
-            let response = try await apiClient.sendDebounced(
-                req,
-                key: "search-bar",
-                duration: .milliseconds(300),
-                cancelInFlight: true
-            )
-            updateUI(response.value)
-        } catch BlazeError.cancelled {
-            // Expected for superseded keystrokes
-        }
-    }
-}
-```
+</details>
 
 ---
 
-## 6. Two-Tier API Caching (RAM + Disk) & Backend Error Decoding
+### Two-Tier Encrypted Caching & Error Decoding
 
-### API Caching (`BlazeAPICachePolicy`)
-
-Enable `enablePersistentResponseCache: true` in `BlazeConfiguration` so cached API responses persist across cold launches and survive OOM RAM purges:
+Persist API responses across cold launches and OOM RAM purges (`enablePersistentResponseCache: true`), optionally encrypted with CryptoKit AES-GCM (`cacheEncryptionKey`) and isolated per account (`cacheScope`), and safely decode structured non-2xx backend errors without leaking payloads to logs:
 
 ```swift
-// Serve RAM cache (or disk cache after OOM/restart) if younger than 60s
-let feedReq = AnyBlazeRequest<[FeedItem]>(
-    method: .get,
+// Cache hit if younger than 60s, scoped per signed-in user
+let feed = try await apiClient.request(AnyBlazeRequest<[FeedItem]>(
     path: "/v1/feed",
-    cachePolicy: .returnCacheDataElseLoad(maxAge: 60)
-)
+    cachePolicy: .returnCacheDataElseLoad(maxAge: 60),
+    cacheScope: currentUserID
+))
 
-// Conditional ETag revalidation: sends If-None-Match and reuses cached payload on HTTP 304
-let configReq = AnyBlazeRequest<RemoteConfig>(
-    method: .get,
-    path: "/v1/remote-config",
+// Conditional ETag revalidation (sends If-None-Match, reuses cached body on 304 Not Modified)
+let config = try await apiClient.request(AnyBlazeRequest<RemoteConfig>(
+    path: "/v1/config",
     cachePolicy: .revalidateETag
-)
+))
 
-let feed = try await apiClient.request(feedReq)
-```
-
-### Structured Backend Error Decoding
-
-When the server returns a non-2xx JSON error payload, `BlazeError.backendFailure` keeps the raw bytes strictly out of logs while letting callers decode them safely:
-
-```swift
-struct APIErrorEnvelope: Decodable {
-    let code: String
-    let message: String
-}
+// Structured backend error decoding
+struct APIErrorEnvelope: Decodable { let code: String; let message: String }
 
 do {
     _ = try await apiClient.send(submitOrderRequest)
 } catch let error as BlazeError {
-    if let serverError = error.decodeBackendError(as: APIErrorEnvelope.self) {
-        showAlert(title: serverError.code, message: serverError.message)
+    if let apiError = error.decodeBackendError(as: APIErrorEnvelope.self) {
+        showAlert(title: apiError.code, message: apiError.message)
     } else {
-        print("Failed (\(error.errorType.rawValue)), status=\(error.statusCode ?? -1)")
+        print("Error: \(error.errorType.rawValue) status=\(error.statusCode ?? -1)")
     }
 }
 ```
 
 ---
 
-## 7. Resilience: Redirects, Retries, Circuit Breaker, Rate Limiting & Host Switching
+### Resilience & Runtime Routing
 
-### Policy & Connectivity Monitoring
-
-- **Redirect Policies (`BlazeRedirectPolicy`)**: `.followAll`, `.followSameHostOnly`, `.deny`
-- **Exponential Backoff (`BlazeExponentialBackoffPolicy`)**: Retries retryable `5xx`/`429`/`408` status codes with jitter and honors `Retry-After` headers (seconds or RFC 9110 HTTP-date).
-- **Network Auto-Retry (`BlazeNetworkRetryPolicy`)**: Retries transient `URLError`s and can wait on `NWPathMonitor` when `.notConnectedToInternet` occurs.
-- **Circuit Breaker (`BlazeCircuitBreakerPolicy`)**: Opens per host after consecutive failures and fails fast with `BlazeError.circuitBreakerOpen(host:)` until `cooldownDuration` elapses.
-- **Rate Limiter (`BlazeRateLimiterPolicy`)**: Caps simultaneous in-flight requests and sliding-window request dispatch rate per host.
-
-Monitor live reachability changes anywhere in your app with `BlazeConnectivityMonitor`:
+- **Cross-Origin Redirect Protection:** `BlazeRedirectPolicy.followAll` automatically strips `Authorization`, `Cookie`, and `Proxy-Authorization` headers on cross-origin hops; `.followSameHostOnly` and `.deny` restrict hops further.
+- **Retry & Congestion Control:** Exponential backoff honors `Retry-After` (seconds or RFC 9110 dates); `BlazeCircuitBreaker` fails fast with `BlazeError.circuitBreakerOpen(host:)`; `BlazeRateLimiter` bounds concurrent and sliding-window calls per host.
+- **Runtime Failover & Connectivity:** Swap hosts atomically or observe live reachability via `BlazeConnectivityMonitor`.
 
 ```swift
-let connectivity = BlazeConnectivityMonitor()
-
-Task {
-    for await status in connectivity.updates() {
-        print("Connected=\(status.isConnected), interface=\(status.interfaceType.rawValue), constrained=\(status.isConstrained)")
-    }
-}
-```
-
-### Runtime Host & Base URL Switching
-
-Switch regions, failover hosts, or staging environments atomically at runtime (or override per request):
-
-```swift
-// Global runtime switch
+// Global failover or staging switch at runtime
 try apiClient.updateHost("api-eu.example.com")
-// Or swap scheme + base URL completely
 apiClient.updateBaseURL(URL(string: "https://staging-api.example.com")!)
 
-// Per-request override without changing the global base URL
-let regionalPing = AnyBlazeRequest<BlazeEmptyResponse>(
-    method: .head,
-    path: "/health",
-    hostOverride: "edge-ap-south.example.com"
-)
+// Per-request edge override without mutating shared baseURL
+let ping = AnyBlazeRequest<BlazeEmptyResponse>(method: .head, path: "/health", hostOverride: "edge-ap.example.com")
+
+// Live reachability stream
+let connectivity = BlazeConnectivityMonitor()
+Task {
+    for await status in connectivity.updates() {
+        print("connected=\(status.isConnected) via \(status.interfaceType.rawValue)")
+    }
+}
 ```
 
 ---
 
-## 8. Lifecycle Metrics, Sanitized Interceptors & Dynamic User-Agent
+## Streaming, Downloads, SSE & WebSockets
 
-### Metrics Tracking & UI Render Timing
-
-Every `BlazeResponse` exposes its `BlazeAPIMetric` (`initTimeMs`, `networkTimeMs`, `parsingTimeMs`, `renderingTimeMs`, `retryCount`, and `BlazeTransportMetrics` with HTTP protocol `h3`/`h2`, DNS, TCP, TLS, TTFB, and wire bytes). You can also stream all metrics or measure SwiftUI/UIKit render latency:
+Stream large uploads straight from disk, pause/resume downloads with opaque `resumeData`, consume `text/event-stream` (`Last-Event-ID` auto-reconnect), or connect with the actor-isolated [`BlazeWebSocketClient`](Sources/Blaze/Core/BlazeStreamingAndWebSocket.swift):
 
 ```swift
-// Stream all completed API & CDN metrics
-Task {
-    for await metric in await apiClient.metrics.metricsStream() {
-        print("[\(metric.method.rawValue) \(metric.path)] net=\(metric.networkTimeMs)ms parse=\(metric.parsingTimeMs)ms proto=\(metric.transport?.networkProtocolName ?? "unknown")")
-    }
+// 1. Disk-streamed multipart upload (zero whole-file RAM buffering)
+let upload = apiClient.upload(multipartUploadRequest)
+let receipt = try await upload.value
+// Call `apiClient.cleanupStaleTemporaryUploadFiles()` on launch to reap orphaned crash temp files
+
+// 2. Pause & resume large file downloads
+let download = apiClient.download(fileRequest, to: destinationURL)
+let resumeData = await download.cancelProducingResumeData()
+let resumed = apiClient.download(fileRequest, to: destinationURL, resumeData: resumeData)
+let saved = try await resumed.value
+
+// 3. Server-Sent Events (LLM token streams, live tickers) with Last-Event-ID auto-reconnect
+for try await event in apiClient.streamSSE(sseRequest, autoReconnect: true, maxReconnectAttempts: 5) {
+    print("[\(event.event ?? "message")] \(event.data)")
 }
 
-// Measure and attach UI rendering latency back onto the request's metric
-let response = try await apiClient.send(FetchProfileRequest(userID: "u_42"))
-await apiClient.measureRender(requestID: response.requestID) {
-    renderProfileView(with: response.value)
-}
-```
-
-### Privacy-First Interceptor Logging & Custom Sinks
-
-`BlazeNetworkLogger` logs **only** method, sanitized URL (redacting query keys like `token`, `api_key`, `secret`), outcome (`SUCCESS`/`FAILURE`), `errorType`, HTTP status code, and timings—**never request or response bodies**. Attach custom `BlazeInterceptor` or `BlazeLogOutput` handlers:
-
-```swift
-struct AnalyticsLogOutput: BlazeLogOutput {
-    func write(_ entry: BlazeNetworkLogEntry) async {
-        print(entry.formattedMessage)
-    }
-}
-```
-
-### Dynamic Global `User-Agent`
-
-Blaze monitors `NWPathMonitor` / `CoreTelephony` (`WiFi`, `5G`, `4G`, `3G`, `2G`) to maintain an always-current `User-Agent` header, and lets you inject custom device/locale tokens at runtime:
-
-```swift
-// Requires `enableGlobalUserAgent: true` (or non-nil `userAgentConfiguration`)
-apiClient.userAgentProvider?.addToken(key: "Device", value: "iPhone17,1")
-apiClient.userAgentProvider?.addCustomSuffix("Scale/3.0")
-```
-
----
-
-## 9. Streaming Uploads, Resumable Downloads, SSE & WebSockets
-
-### Memory-Safe Disk-to-Socket Multipart Uploads (`client.upload`)
-
-Streams large files or multipart payloads directly from disk via `URLSession.uploadTask(with:fromFile:)` without buffering whole files in RAM:
-
-```swift
-let uploadReq = AnyBlazeRequest<UploadReceipt>(
-    method: .post,
-    path: "/v1/videos/upload",
-    contentType: .multipartFormData(),
-    body: .multipartParts([
-        BlazeMultipartPart(name: "title", data: Data("Demo Clip".utf8)),
-        BlazeMultipartPart(name: "video", filename: "clip.mp4", mimeType: "video/mp4", fileURL: videoFileURL)
-    ]),
-    executionPriority: .background
-)
-
-let uploadHandle = apiClient.upload(uploadReq)
-Task {
-    for await progress in uploadHandle.progress {
-        print("Uploaded \(Int(progress.fractionCompleted * 100))%")
-    }
-}
-let receipt = try await uploadHandle.value
-```
-
-### Resumable File Downloads & Background Sessions (`client.download`)
-
-```swift
-let downloadReq = AnyBlazeRequest<BlazeEmptyResponse>(
-    method: .get,
-    path: "/v1/exports/archive.zip"
-)
-
-let downloadHandle = apiClient.download(downloadReq, to: destinationFileURL)
-
-// Pause cleanly and capture opaque resumeData
-let resumeData = await downloadHandle.cancelProducingResumeData()
-
-// Resume later from where it left off
-let resumedHandle = apiClient.download(downloadReq, to: destinationFileURL, resumeData: resumeData)
-let result = try await resumedHandle.value
-print("Saved to \(result.fileURL.path)")
-
-// Forward iOS AppDelegate background URLSession events when using `backgroundSessionIdentifier`
-apiClient.handleBackgroundSessionEvents(completionHandler: systemCompletionHandler)
-```
-
-### Chunked Byte Streams & Server-Sent Events (`streamBytes` / `streamSSE`)
-
-```swift
-// Raw chunked byte stream
-let streamReq = AnyBlazeRequest<Data>(method: .get, path: "/v1/logs/tail")
-for try await chunk in apiClient.streamBytes(streamReq) {
-    print("Received \(chunk.count) bytes")
-}
-
-// Server-Sent Events (text/event-stream) — ideal for LLM token streaming or live feeds
-let sseReq = AnyBlazeRequest<Data>(
-    method: .post,
-    path: "/v1/ai/chat/stream",
-    body: .jsonObject(["prompt": .string("Explain Swift actors")])
-)
-for try await event in apiClient.streamSSE(sseReq) {
-    print("[\(event.event ?? "message") #\(event.id ?? "-")] \(event.data)")
-}
-```
-
-### WebSockets (`BlazeWebSocketClient`)
-
-Actor-isolated WebSocket client with heartbeat pings, `BlazeRequestAdapter` & single-flight `401` `authRefreshHandler` on every reconnect, and connectivity-aware exponential backoff:
-
-```swift
-let wsConfig = BlazeWebSocketConfiguration(
-    url: URL(string: "wss://realtime.example.com/v1/ws")!,
-    subprotocols: ["chat.v1"],
+// 4. WebSocket client (heartbeat pings + offline buffer + 401 refresh on reconnect)
+let socket = BlazeWebSocketClient(configuration: BlazeWebSocketConfiguration(
+    url: URL(string: "wss://realtime.example.com/ws")!,
     pingInterval: 20,
     autoReconnect: true,
-    maxReconnectAttempts: 5,
     waitForConnectivityBeforeReconnect: true,
     requestAdapters: [AuthTokenAdapter()],
     authRefreshHandler: AuthSessionRefresher()
-)
-
-let socket = BlazeWebSocketClient(configuration: wsConfig)
+))
 await socket.connect()
+try await socket.sendJSON(ChatPing())
+for try await msg in await socket.messages() { print(msg) }
+```
 
-Task {
-    for try await message in await socket.messages() {
-        switch message {
-        case .text(let jsonText):
-            print("WS text:", jsonText)
-        case .data(let binary):
-            print("WS binary bytes:", binary.count)
-        }
+<details>
+<summary><strong>Explore: Background URLSession Wiring (`AppDelegate`)</strong></summary>
+
+Configure `backgroundSessionIdentifier` (and optional `sharedContainerIdentifier` / `onBackgroundDownloadCompleted`) on `BlazeConfiguration`, then forward system wakeups in `AppDelegate`:
+
+```swift
+func application(
+    _ application: UIApplication,
+    handleEventsForBackgroundURLSession identifier: String,
+    completionHandler: @escaping () -> Void
+) {
+    if identifier == apiClient.configuration.backgroundSessionIdentifier {
+        apiClient.handleBackgroundSessionEvents(completionHandler: completionHandler)
+    }
+}
+```
+
+</details>
+
+---
+
+## Observability & Privacy
+
+- **Zero Body Logging:** `BlazeNetworkLogger` records **only** method, query-redacted URL (`token`, `api_key`, `secret`, `password`, etc.), outcome, `errorType`, status code, and stage timings.
+- **Full Transport Telemetry:** `BlazeAPIMetric` breaks down `initTimeMs`, `networkTimeMs`, `parsingTimeMs`, `renderingTimeMs`, `retryCount`, and `BlazeTransportMetrics` (`h3`/`h2`, DNS, TCP, TLS, TTFB, wire bytes).
+- **Dynamic `User-Agent`:** Inject custom runtime metadata (`addToken` / `addCustomSuffix`) alongside live network-type tokens (`WiFi`, `5G`, `4G`).
+
+```swift
+// Custom metric sink + UI render timing
+struct AnalyticsMetricSink: BlazeMetricSink {
+    func didRecord(_ metric: BlazeAPIMetric) async {
+        print("[\(metric.method.rawValue) \(metric.path)] proto=\(metric.transport?.networkProtocolName ?? "-") total=\(metric.totalTimeMs)ms")
     }
 }
 
-struct ChatPing: Encodable { let type = "ping" }
-try await socket.sendJSON(ChatPing())
-try await socket.send(text: "Hello WebSocket!")
-await socket.disconnect()
+let response = try await apiClient.send(FetchUser(id: "42"))
+await apiClient.measureRender(requestID: response.requestID) {
+    renderProfile(response.value)
+}
+
+// Stream all completed metrics directly from the default tracker
+if let tracker = apiClient.metrics as? BlazeMetricTracker {
+    Task {
+        for await metric in await tracker.metricsStream() { print(metric) }
+    }
+}
 ```
 
 ---
 
-## 10. CDN Media Layer (`BlazeCDNClient` & `BlazeImage`)
+## CDN Media Layer & Prefetching
 
-`BlazeCDNClient` is **completely isolated** from `BlazeClient`—configured via `BlazeCDNClientConfiguring` (or `BlazeCDNConfiguration`) with optional caching, bucketing, HTTP/3, retries, metrics, User-Agent, and OOM purging all OFF by default. It maintains its own `URLSession` (`urlCache = nil` to avoid double disk caching alongside Nuke's `DataCache`), isolated CDN-only headers, and shares the unified resilience engine for adapters, `401` refresh, retries, and LRU disk cache eviction.
+`BlazeCDNClient` owns an **isolated** `URLSession` (`urlCache = nil`, zero cookie/header sharing with `BlazeClient`), a Nuke `ImagePipeline` + `DataCache`, disk-streamed binary delivery for MP4/MP3/Documents, and shares `BlazeResilientExecutor` for retries, adapters, `401` refresh, and metrics:
 
 ```swift
-let cdnConfig = BlazeCDNConfiguration(
+let cdn = BlazeCDNClient(configuration: BlazeCDNConfiguration(
     baseURL: URL(string: "https://cdn.example.com")!,
     headers: ["X-CDN-Tenant": "staffbow"], // Strictly isolated from API headers
-    bucketPolicy: BlazeImageBucketPolicy(
-        buckets: [120, 240, 360, 480, 720, 1080, 1440],
-        defaultQuality: 82
-    ),
+    bucketPolicy: .default,                // Snaps dimensions into [120, 240, 360, 480, 720, 1080, 1440]
     defaultCachePolicy: .returnCacheDataElseLoad(maxAge: nil),
-    diskCacheNamespace: "media-prod",
+    cacheKeyProvider: { url in
+        // Strip signed query params (?sig=...&exp=...) so cache entries stay stable
+        var c = URLComponents(url: url, resolvingAgainstBaseURL: false)
+        c?.queryItems = c?.queryItems?.filter { $0.name != "sig" && $0.name != "exp" }
+        return c?.url?.absoluteString ?? url.absoluteString
+    },
     memoryCacheSizeLimitBytes: 64 * 1024 * 1024,
     diskCacheSizeLimitBytes: 250 * 1024 * 1024,
     enableAutomaticMemoryWarningPurge: true
-)
-
-let cdnClient = BlazeCDNClient(configuration: cdnConfig)
+))
 ```
 
-### SwiftUI `BlazeImage` (Auto Pixel-Bucketing, AVIF/WebP & OOM Reload)
-
-`BlazeImage` reads its exact rendered frame × `@Environment(\.displayScale)`, snaps into the nearest CDN width/height bucket, negotiates **`AVIF` on iOS 18+** (or **`WebP` below iOS 18**), releases offscreen bitmaps automatically on OOM warnings, and reloads seamlessly from disk when scrolling back on screen:
-
 ```swift
-import Blaze
-import SwiftUI
+// Programmatic Images (AVIF on iOS 18+, WebP < iOS 18), GIFs, Zero-RAM H.264 MP4s, MP3 & PDFs
+let img = try await cdn.loadImage(BlazeCDNImageRequest(path: "/cover.png", targetPixelSize: CGSize(width: 320, height: 320)))
+let gif = try await cdn.loadGIF(path: "/stickers/wave.gif")
+let mp4 = try await cdn.loadMP4(BlazeMP4AssetRequest(path: "/clips/intro.mp4", loadDataIntoMemory: false)) // stream via mp4.avAsset
+let pdf = try await cdn.loadDocument(BlazeDocumentRequest(path: "/docs/guide.pdf", documentType: .pdf, loadDataIntoMemory: false))
 
-struct AvatarRow: View {
-    let cdn: BlazeCDNClient
+// App-Launch (disk-only, background priority) & Action-Triggered Prefetching
+await BlazeMediaPrefetchManager.shared.configure(with: cdn)
+await BlazeMediaPrefetchManager.shared.registerAppLaunchAssets([
+    .image(BlazeCDNImageRequest(path: "/brand/logo", targetPixelSize: CGSize(width: 240, height: 240))),
+    .mp3(BlazeMP3AssetRequest(path: "/sfx/chime.mp3", loadDataIntoMemory: false))
+])
+await BlazeMediaPrefetchManager.shared.registerAction("open_chat", assets: [
+    .gif(path: "/stickers/wave.gif"),
+    .document(BlazeDocumentRequest(path: "/docs/welcome.pdf", documentType: .pdf, loadDataIntoMemory: false))
+])
 
-    var body: some View {
-        BlazeImage(client: cdn, path: "/avatars/maya.png") {
-            ProgressView()
-        }
-        .frame(width: 64, height: 64)
-        .clipShape(Circle())
-    }
-}
-```
-
-### Programmatic Images, Animated GIFs, Zero-RAM MP4 (`avc1`), MP3 & Documents
-
-```swift
-// 1. Programmatic CDN Image (AVIF on iOS 18+, WebP < iOS 18, bucketed to 360px)
-let imgResult = try await cdnClient.loadImage(
-    BlazeCDNImageRequest(
-        path: "/photos/cover",
-        targetPixelSize: CGSize(width: 320, height: 320),
-        priority: .userInitiated
-    )
-)
-print("Loaded format=\(imgResult.selectedFormat.rawValue), bucketW=\(imgResult.bucketedSize.width ?? 0)")
-
-// 2. Animated GIF via Nuke
-let gifResult = try await cdnClient.loadGIF(path: "/stickers/celebrate.gif")
-// Use gifResult.gifData with your GIF renderer, or gifResult.previewImage as a still frame
-
-// 3. MP4 Video (H.264 / avc1) streamed directly to disk via URLSessionDownloadTask
-//    Set loadDataIntoMemory: false for zero-RAM playback via AVPlayer(url:) or avAsset
-let mp4Result = try await cdnClient.loadMP4(
-    BlazeMP4AssetRequest(
-        path: "/clips/intro.mp4",
-        cachePolicy: .returnCacheDataElseLoad(maxAge: 3600),
-        loadDataIntoMemory: false
-    )
-)
-let playerItem = AVPlayerItem(asset: mp4Result.avAsset)
-print("H.264 verified: \(mp4Result.usesH264Codec), cached at: \(mp4Result.localURL?.path ?? "-")")
-
-// 4. MP3 Audio (disk-streamed, ETag revalidation)
-let mp3Result = try await cdnClient.loadMP3(
-    BlazeMP3AssetRequest(
-        path: "/audio/voice_note.mp3",
-        cachePolicy: .revalidateETag,
-        loadDataIntoMemory: false
-    )
-)
-
-// 5. PDF / Office Documents (pdf, txt, csv, json, doc, docx, xls, xlsx, ppt, pptx, zip, custom)
-let pdfResult = try await cdnClient.loadDocument(
-    BlazeDocumentRequest(
-        path: "/docs/handbook.pdf",
-        documentType: .pdf,
-        cachePolicy: .revalidateETag,
-        loadDataIntoMemory: false
-    )
-)
-// Pass pdfResult.localURL directly to PDFKit / QuickLook without loading bytes into RAM
+BlazeMediaPrefetchManager.shared.scheduleAppLaunchPrefetch()
+BlazeMediaPrefetchManager.shared.scheduleActionPrefetch(for: "open_chat")
 ```
 
 ---
 
-## 11. App-Launch & Action-Triggered Media Prefetching
+## Automatic OOM Purging
 
-Register launch assets (warmed to `.diskCache` at `.background` priority to avoid launch RAM spikes) and contextual action assets (warmed on user navigation):
-
-```swift
-@main
-struct StaffBowApp: App {
-    let cdnClient: BlazeCDNClient
-
-    init() {
-        let cdn = BlazeCDNClient(
-            configuration: BlazeCDNConfiguration(baseURL: URL(string: "https://cdn.example.com")!)
-        )
-        self.cdnClient = cdn
-
-        Task {
-            let prefetcher = BlazeMediaPrefetchManager.shared
-            await prefetcher.configure(with: cdn)
-            await prefetcher.registerAppLaunchAssets([
-                .image(BlazeCDNImageRequest(path: "/brand/logo", targetPixelSize: CGSize(width: 240, height: 240))),
-                .mp3(BlazeMP3AssetRequest(path: "/sfx/chime.mp3", loadDataIntoMemory: false))
-            ])
-            await prefetcher.registerAction("open_chat_list", assets: [
-                .image(BlazeCDNImageRequest(path: "/avatars/u1", targetPixelSize: CGSize(width: 120, height: 120))),
-                .gif(path: "/stickers/wave.gif"),
-                .document(BlazeDocumentRequest(path: "/docs/welcome.pdf", documentType: .pdf, loadDataIntoMemory: false))
-            ])
-            await prefetcher.runAppLaunchPrefetch()
-        }
-    }
-
-    var body: some Scene {
-        WindowGroup {
-            ContentView()
-                .onAppear {
-                    // Fire-and-forget nonisolated helper for UI actions
-                    BlazeMediaPrefetchManager.shared.scheduleActionPrefetch(for: "open_chat_list")
-                }
-        }
-    }
-}
-```
-
----
-
-## 12. Automatic OOM / Low-Memory Purging
-
-When `enableAutomaticMemoryWarningPurge` is enabled (`true`, opt-in), both `BlazeClient` and `BlazeCDNClient` listen to `UIApplication.didReceiveMemoryWarningNotification` and kernel `DispatchSource` memory pressure events (`.warning` and `.critical`):
+When `enableAutomaticMemoryWarningPurge: true` is opted into, Blaze observes `UIApplication.didReceiveMemoryWarningNotification` and kernel `DispatchSource` memory-pressure events (`.warning` / `.critical`) to drop RAM while keeping disk caches intact:
 
 | Layer | Purged Immediately on OOM / Manual Purge | Preserved on Disk |
-|---|---|---|
-| **API (`BlazeClient`)** | In-memory `BlazeResponseCache`, `URLCache`, metric history | `BlazeAPIDiskCache` (`enablePersistentResponseCache`) |
-| **CDN (`BlazeCDNClient`)** | Nuke `ImageCache`, active `ImagePrefetcher`, `URLCache`, metric history, offscreen `BlazeImage` bitmaps | Nuke `DataCache` & disk-cached `.mp4`/`.mp3`/`.pdf` files |
-
-You can also trigger or observe purges manually:
+| :--- | :--- | :--- |
+| **API (`BlazeClient`)** | In-memory `BlazeResponseCache`, metric history | `BlazeAPIDiskCache` (`enablePersistentResponseCache`) |
+| **CDN (`BlazeCDNClient`)** | Nuke `ImageCache`, active `ImagePrefetcher`, metric history, offscreen `BlazeImage` bitmaps | Nuke `DataCache` & disk-cached `.mp4` / `.mp3` / `.pdf` files |
 
 ```swift
-// Manually free all in-memory caches while keeping disk caches intact
 apiClient.purgeInMemoryAssets(reason: .manual)
 cdnClient.purgeInMemoryAssets(reason: .manual)
-
-// Observe purges anywhere (BlazeImage does this automatically for offscreen bitmaps)
-NotificationCenter.default.addObserver(
-    forName: BlazeCDNClient.didPurgeMemoryNotification,
-    object: cdnClient,
-    queue: .main
-) { note in
-    print("CDN purged RAM caches, reason:", note.userInfo?["reason"] ?? "unknown")
-}
 ```
 
 ---
 
-## 13. Testing & Mocking (`protocolClasses`)
+## Testing & Mocking
 
-Both `BlazeConfiguration` and `BlazeCDNConfiguration` expose `protocolClasses` so unit and UI tests can inject custom `URLProtocol` stubs without touching live servers:
+Use pure-Swift [`BlazeNetworkTransport`](Sources/Blaze/Core/BlazeAbstractions.swift) injection for parallel, zero-global-state unit tests—or `protocolClasses` (`[MockURLProtocol.self]`) when exercising the full `URLSession` stack:
 
 ```swift
-let testConfig = BlazeConfiguration(
-    baseURL: URL(string: "https://mock.blaze.test")!,
-    enableMetricsTracking: true,
-    enableInterceptorLogging: false,
-    protocolClasses: [MockURLProtocol.self]
+// Option 1: Pure-Swift `BlazeNetworkTransport` mock (concurrency-safe, no global URLProtocol)
+struct StubTransport: BlazeNetworkTransport {
+    let stub: @Sendable (URLRequest) throws -> (Data, HTTPURLResponse)
+
+    func executeDataTask(
+        _ urlRequest: URLRequest,
+        priority: BlazeExecutionPriority,
+        progressHandler: @escaping @Sendable (BlazeTransferProgress) -> Void
+    ) async throws -> (data: Data, response: HTTPURLResponse, metrics: URLSessionTaskMetrics?) {
+        let (data, response) = try stub(urlRequest)
+        return (data, response, nil)
+    }
+}
+
+let stubClient = BlazeClient(
+    configuration: APIConfig(),
+    transport: StubTransport { req in
+        (Data(#"{"id":"42","name":"Maya"}"#.utf8),
+         HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!)
+    }
 )
 
-let testClient = BlazeClient(configuration: testConfig, startNetworkMonitor: false)
+// Option 2: `URLProtocol` stubbing on BlazeConfiguration or BlazeCDNConfiguration
+let urlProtocolClient = BlazeClient(
+    configuration: BlazeConfiguration(
+        baseURL: URL(string: "https://mock.blaze.test")!,
+        protocolClasses: [MockURLProtocol.self]
+    )
+)
 ```
 
 ---
