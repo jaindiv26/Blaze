@@ -361,8 +361,8 @@ internal final class BlazePingContinuationBox: @unchecked Sendable {
 }
 
 /// Structured-concurrency WebSocket client built on `URLSessionWebSocketTask` with optional heartbeat pings,
-/// negotiated subprotocol/state tracking, per-reconnect `BlazeRequestAdapter` middleware, optional auth refresh,
-/// optional outbound buffering, and connectivity-aware reconnect backoff.
+/// serialized FIFO outbound message delivery, negotiated subprotocol/state tracking, per-reconnect
+/// `BlazeRequestAdapter` middleware, optional auth refresh, optional outbound buffering, and connectivity-aware reconnect backoff.
 public actor BlazeWebSocketClient {
     public let configuration: any BlazeWebSocketConfiguring
     private let userAgentProvider: BlazeUserAgentProvider?
@@ -378,6 +378,8 @@ public actor BlazeWebSocketClient {
     private var stateSubscribers: [UUID: AsyncStream<BlazeWebSocketState>.Continuation] = [:]
     private var currentState: BlazeWebSocketState = .disconnected
     private var outboundBuffer: [BlazeWebSocketMessage] = []
+    private var isSendingOutbound = false
+    private var outboundWaiters: [CheckedContinuation<Void, Never>] = []
     private var lastCloseCode: URLSessionWebSocketTask.CloseCode?
 
     public var connectionState: BlazeWebSocketState {
@@ -415,7 +417,7 @@ public actor BlazeWebSocketClient {
         let delegateQueue = OperationQueue()
         delegateQueue.name = "com.blaze.websocket.urlsession"
         delegateQueue.qualityOfService = .utility
-        delegateQueue.maxConcurrentOperationCount = 2
+        delegateQueue.maxConcurrentOperationCount = 1
         self.session = URLSession(configuration: sessionConfig, delegate: delegate, delegateQueue: delegateQueue)
 
         delegate.onOpen = { [weak self] taskID, negotiatedProtocol in
@@ -487,7 +489,27 @@ public actor BlazeWebSocketClient {
         try await sendMessage(.data(data))
     }
 
+    private func acquireSendTurn() async {
+        while isSendingOutbound {
+            await withCheckedContinuation { continuation in
+                outboundWaiters.append(continuation)
+            }
+        }
+        isSendingOutbound = true
+    }
+
+    private func releaseSendTurn() {
+        isSendingOutbound = false
+        if !outboundWaiters.isEmpty {
+            let next = outboundWaiters.removeFirst()
+            next.resume()
+        }
+    }
+
     private func sendMessage(_ message: BlazeWebSocketMessage) async throws {
+        await acquireSendTurn()
+        defer { releaseSendTurn() }
+
         guard let task = webSocketTask else {
             if configuration.maxBufferedOutboundMessages > 0,
                !isManuallyDisconnected,
@@ -537,7 +559,7 @@ public actor BlazeWebSocketClient {
     internal func handleDelegateOpen(taskID: Int, negotiatedProtocol: String?) async {
         guard webSocketTask?.taskIdentifier == taskID else { return }
         updateState(.connected(negotiatedProtocol: negotiatedProtocol))
-        await flushOutboundBuffer()
+        await flushOutboundBuffer(forTaskIdentifier: taskID)
     }
 
     internal func handleDelegateClose(taskID: Int, closeCode: URLSessionWebSocketTask.CloseCode) {
@@ -546,11 +568,20 @@ public actor BlazeWebSocketClient {
         }
     }
 
-    private func flushOutboundBuffer() async {
-        guard !outboundBuffer.isEmpty, let task = webSocketTask else { return }
+    private func flushOutboundBuffer(forTaskIdentifier taskID: Int) async {
+        await acquireSendTurn()
+        defer { releaseSendTurn() }
+        guard !outboundBuffer.isEmpty,
+              let task = webSocketTask,
+              task.taskIdentifier == taskID else {
+            return
+        }
         let pending = outboundBuffer
         outboundBuffer.removeAll()
         for message in pending {
+            if isManuallyDisconnected || webSocketTask !== task {
+                break
+            }
             switch message {
             case .text(let text):
                 try? await task.send(.string(text))
@@ -590,6 +621,7 @@ public actor BlazeWebSocketClient {
         updateState(.connecting)
         do {
             let request = try await buildAdaptedRequest(attempt: attempt)
+            try Task.checkCancellation()
             if isManuallyDisconnected { return }
             let task = session.webSocketTask(with: request)
             task.maximumMessageSize = configuration.maximumMessageSize
@@ -692,6 +724,11 @@ public actor BlazeWebSocketClient {
                         seenAuthGeneration: seenAuthGeneration
                     ) {
                         currentTask = nextTask
+                    } else {
+                        if !(await client.isManuallyDisconnected) && !Task.isCancelled {
+                            await client.handleTerminalFailure(classified)
+                        }
+                        break
                     }
                 }
             }
@@ -745,6 +782,10 @@ public actor BlazeWebSocketClient {
         pingLoopTask?.cancel()
 
         let request = try await buildAdaptedRequest(attempt: attempt)
+        try Task.checkCancellation()
+        if isManuallyDisconnected {
+            throw BlazeError.cancelled
+        }
         let task = session.webSocketTask(with: request)
         task.maximumMessageSize = configuration.maximumMessageSize
         task.priority = configuration.executionPriority.urlSessionTaskPriority

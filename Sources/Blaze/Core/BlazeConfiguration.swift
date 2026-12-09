@@ -34,6 +34,8 @@ public struct BlazeConfiguration: BlazeClientConfiguring, Sendable {
     public var enableNetworkAutoRetry: Bool
     /// Configuration for network-error retries.
     public var networkRetryPolicySetting: BlazeNetworkRetryPolicy
+    /// Optional overall retry cap across backend, network, and credential refresh attempts.
+    public var maxTotalRetries: Int?
     /// Toggles the automatic global `User-Agent` header injection.
     public var enableGlobalUserAgent: Bool
     /// Global User-Agent tokens and overrides.
@@ -62,6 +64,10 @@ public struct BlazeConfiguration: BlazeClientConfiguring, Sendable {
     public var enableAutomaticMemoryWarningPurge: Bool
     /// HTTP redirect policy (`followAll`, `followSameHostOnly`, `deny`).
     public var redirectPolicy: BlazeRedirectPolicy
+    /// Additional header names (case-insensitive) stripped when crossing origins on redirect.
+    public var additionalSensitiveRedirectHeaders: Set<String>
+    /// Optional authentication / TLS challenge hook (`nil` enforces default OS TLS validation without pinning).
+    public var authenticationChallengeHandler: BlazeAuthenticationChallengeHandler?
     /// Optional per-host circuit breaker policy.
     public var circuitBreakerPolicy: BlazeCircuitBreakerPolicy?
     /// Optional per-host concurrency and rate limiter policy.
@@ -81,6 +87,14 @@ public struct BlazeConfiguration: BlazeClientConfiguring, Sendable {
     public var resourceTimeout: TimeInterval
     /// Configures `URLSessionConfiguration.waitsForConnectivity`.
     public var waitsForConnectivity: Bool
+    /// Configures `URLSessionConfiguration.allowsConstrainedNetworkAccess` (Low Data Mode).
+    public var allowsConstrainedNetworkAccess: Bool
+    /// Configures `URLSessionConfiguration.allowsExpensiveNetworkAccess`.
+    public var allowsExpensiveNetworkAccess: Bool
+    /// Configures `URLSessionConfiguration.allowsCellularAccess`.
+    public var allowsCellularAccess: Bool
+    /// Configures `URLSessionConfiguration.httpMaximumConnectionsPerHost`.
+    public var httpMaximumConnectionsPerHost: Int
     /// Custom `URLProtocol` classes (e.g., for offline mocking & tests).
     public var protocolClasses: [AnyClass]?
     /// Asynchronous request adapters invoked before every attempt (e.g., Bearer injection).
@@ -94,7 +108,7 @@ public struct BlazeConfiguration: BlazeClientConfiguring, Sendable {
     /// Custom metric sinks used when `enableMetricsTracking` is enabled.
     public var metricSinks: [any BlazeMetricSink]
 
-    /// Explicitly guarantees NO SSL pinning is enforced by Blaze (standard OS TLS validation only).
+    /// Explicitly guarantees NO SSL pinning is enforced by Blaze by default (standard OS TLS validation only).
     public let sslPinningEnabled: Bool = false
 
     // MARK: - Protocol Bridging (`BlazeClientConfiguring`)
@@ -129,6 +143,7 @@ public struct BlazeConfiguration: BlazeClientConfiguring, Sendable {
         exponentialBackoffPolicy: BlazeExponentialBackoffPolicy = .default,
         enableNetworkAutoRetry: Bool = false,
         networkRetryPolicy: BlazeNetworkRetryPolicy = .default,
+        maxTotalRetries: Int? = nil,
         enableGlobalUserAgent: Bool = false,
         userAgentConfiguration: BlazeUserAgentConfiguration = .default,
         enableHTTP3: Bool = false,
@@ -143,6 +158,8 @@ public struct BlazeConfiguration: BlazeClientConfiguring, Sendable {
         cacheEncryptionKey: SymmetricKey? = nil,
         enableAutomaticMemoryWarningPurge: Bool = false,
         redirectPolicy: BlazeRedirectPolicy = .followAll,
+        additionalSensitiveRedirectHeaders: Set<String> = [],
+        authenticationChallengeHandler: BlazeAuthenticationChallengeHandler? = nil,
         circuitBreakerPolicy: BlazeCircuitBreakerPolicy? = nil,
         rateLimiterPolicy: BlazeRateLimiterPolicy? = nil,
         backgroundSessionIdentifier: String? = nil,
@@ -153,6 +170,10 @@ public struct BlazeConfiguration: BlazeClientConfiguring, Sendable {
         requestTimeout: TimeInterval = 30,
         resourceTimeout: TimeInterval = 60,
         waitsForConnectivity: Bool = false,
+        allowsConstrainedNetworkAccess: Bool = true,
+        allowsExpensiveNetworkAccess: Bool = true,
+        allowsCellularAccess: Bool = true,
+        httpMaximumConnectionsPerHost: Int = 6,
         protocolClasses: [AnyClass]? = nil,
         requestAdapters: [any BlazeRequestAdapter] = [],
         authRefreshHandler: (any BlazeAuthRefreshHandler)? = nil,
@@ -173,6 +194,7 @@ public struct BlazeConfiguration: BlazeClientConfiguring, Sendable {
         self.exponentialBackoffPolicySetting = exponentialBackoffPolicy
         self.enableNetworkAutoRetry = enableNetworkAutoRetry
         self.networkRetryPolicySetting = networkRetryPolicy
+        self.maxTotalRetries = maxTotalRetries.map { max(0, $0) }
         self.enableGlobalUserAgent = enableGlobalUserAgent
         self.userAgentConfigurationSetting = userAgentConfiguration
         self.enableHTTP3 = enableHTTP3
@@ -187,6 +209,8 @@ public struct BlazeConfiguration: BlazeClientConfiguring, Sendable {
         self.cacheEncryptionKey = cacheEncryptionKey
         self.enableAutomaticMemoryWarningPurge = enableAutomaticMemoryWarningPurge
         self.redirectPolicy = redirectPolicy
+        self.additionalSensitiveRedirectHeaders = additionalSensitiveRedirectHeaders
+        self.authenticationChallengeHandler = authenticationChallengeHandler
         self.circuitBreakerPolicy = circuitBreakerPolicy
         self.rateLimiterPolicy = rateLimiterPolicy
         self.backgroundSessionIdentifier = backgroundSessionIdentifier
@@ -197,6 +221,10 @@ public struct BlazeConfiguration: BlazeClientConfiguring, Sendable {
         self.requestTimeout = requestTimeout
         self.resourceTimeout = resourceTimeout
         self.waitsForConnectivity = waitsForConnectivity
+        self.allowsConstrainedNetworkAccess = allowsConstrainedNetworkAccess
+        self.allowsExpensiveNetworkAccess = allowsExpensiveNetworkAccess
+        self.allowsCellularAccess = allowsCellularAccess
+        self.httpMaximumConnectionsPerHost = max(1, httpMaximumConnectionsPerHost)
         self.protocolClasses = protocolClasses
         self.requestAdapters = requestAdapters
         self.authRefreshHandler = authRefreshHandler

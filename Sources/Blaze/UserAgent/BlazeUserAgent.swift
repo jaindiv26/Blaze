@@ -108,8 +108,8 @@ public final class BlazeUserAgentProvider: @unchecked Sendable {
 
     /// Dynamically adds or updates a structured key/value token (e.g., `"Device"` / `"iPhone17,1"`).
     public func addToken(key: String, value: String) {
-        let trimmedKey = Self.sanitizeToken(key)
-        let trimmedValue = Self.sanitizeToken(value)
+        let trimmedKey = Self.sanitizeProductComponent(key)
+        let trimmedValue = Self.sanitizeProductComponent(value)
         guard !trimmedKey.isEmpty, !trimmedValue.isEmpty else { return }
         stateLock.withLock { state in
             state.config.additionalTokens[trimmedKey] = trimmedValue
@@ -132,7 +132,7 @@ public final class BlazeUserAgentProvider: @unchecked Sendable {
         stateLock.withLock { state in
             update(&state.config)
             if let override = state.config.networkTypeOverride {
-                state.detectedNetworkType = Self.sanitizeToken(override)
+                state.detectedNetworkType = Self.sanitizeProductComponent(override)
             }
             state.cachedHeaderString = nil
         }
@@ -173,15 +173,23 @@ public final class BlazeUserAgentProvider: @unchecked Sendable {
             .trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
+    /// Ensures product-token names and values contain no internal whitespace so RFC 9110 `User-Agent`
+    /// tokens remain unambiguous.
+    private static func sanitizeProductComponent(_ raw: String) -> String {
+        sanitizeToken(raw)
+            .split(whereSeparator: \.isWhitespace)
+            .joined(separator: "_")
+    }
+
     private static func formatUserAgent(
         config: BlazeUserAgentConfiguration,
         detectedNetworkType: String
     ) -> String {
         let sys = SystemMetadata.cached
-        let resolvedAppName = sanitizeToken(config.appName ?? sys.bundleAppName)
-        let appVersion = sanitizeToken(config.appVersionOverride ?? sys.bundleAppVersion)
-        let buildVersion = sanitizeToken(config.buildVersionOverride ?? sys.bundleBuildVersion)
-        let netType = sanitizeToken(config.networkTypeOverride ?? detectedNetworkType)
+        let resolvedAppName = sanitizeProductComponent(config.appName ?? sys.bundleAppName)
+        let appVersion = sanitizeProductComponent(config.appVersionOverride ?? sys.bundleAppVersion)
+        let buildVersion = sanitizeProductComponent(config.buildVersionOverride ?? sys.bundleBuildVersion)
+        let netType = sanitizeProductComponent(config.networkTypeOverride ?? detectedNetworkType)
 
         var components: [String] = [
             "\(resolvedAppName)/\(appVersion)",
@@ -195,9 +203,9 @@ public final class BlazeUserAgentProvider: @unchecked Sendable {
         if !config.additionalTokens.isEmpty {
             let sortedExtra = config.additionalTokens.keys.sorted()
             for key in sortedExtra {
-                let safeKey = sanitizeToken(key)
+                let safeKey = sanitizeProductComponent(key)
                 if let rawVal = config.additionalTokens[key] {
-                    let safeVal = sanitizeToken(rawVal)
+                    let safeVal = sanitizeProductComponent(rawVal)
                     if !safeKey.isEmpty, !safeVal.isEmpty {
                         components.append("\(safeKey)/\(safeVal)")
                     }

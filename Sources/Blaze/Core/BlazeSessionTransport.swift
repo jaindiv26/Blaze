@@ -1,5 +1,8 @@
 import Foundation
 
+/// Challenge handler hook invoked on `URLSession` authentication / TLS trust challenges.
+public typealias BlazeAuthenticationChallengeHandler = @Sendable (URLAuthenticationChallenge) -> (URLSession.AuthChallengeDisposition, URLCredential?)
+
 /// Utility for extracting normalized `BlazeHeaders` from `HTTPURLResponse` or raw header dictionaries.
 internal enum BlazeHeaderExtractor {
     static func extract(from response: HTTPURLResponse) -> BlazeHeaders {
@@ -86,11 +89,12 @@ public final class BlazeHostManager: @unchecked Sendable {
     }
 }
 
-/// URLSession delegate guaranteeing NO SSL pinning (standard OS TLS validation only),
-/// while handling metrics collection, upload/download progress, redirect policies,
-/// delegate-based uploads (foreground & background sessions), byte streaming, file downloads, and background session events.
+/// URLSession delegate guaranteeing NO SSL pinning by default (standard OS TLS validation unless an explicit
+/// `authenticationChallengeHandler` is supplied), while handling metrics collection, upload/download progress,
+/// redirect policies (scheme, host, and port origin checks), delegate-based uploads (foreground & background sessions),
+/// byte streaming, file downloads, and background session events.
 internal final class BlazeDefaultTrustDelegate: NSObject, URLSessionDelegate, URLSessionTaskDelegate, URLSessionDataDelegate, URLSessionDownloadDelegate, @unchecked Sendable {
-    private static let sensitiveRedirectHeaders = [
+    private static let defaultSensitiveRedirectHeaders: Set<String> = [
         "authorization",
         "proxy-authorization",
         "cookie",
@@ -156,6 +160,8 @@ internal final class BlazeDefaultTrustDelegate: NSObject, URLSessionDelegate, UR
     }
 
     private let redirectPolicy: BlazeRedirectPolicy
+    private let sensitiveRedirectHeaders: Set<String>
+    private let authenticationChallengeHandler: BlazeAuthenticationChallengeHandler?
     private let onBackgroundDownloadCompleted: (@Sendable (BlazeDownloadResult) -> Void)?
     private let metricsByTaskID = BlazeLock<[Int: URLSessionTaskMetrics]>([:])
     private let progressHandlersByTaskID = BlazeLock<[Int: @Sendable (BlazeTransferProgress) -> Void]>([:])
@@ -166,9 +172,15 @@ internal final class BlazeDefaultTrustDelegate: NSObject, URLSessionDelegate, UR
 
     init(
         redirectPolicy: BlazeRedirectPolicy = .followAll,
+        additionalSensitiveRedirectHeaders: Set<String> = [],
+        authenticationChallengeHandler: BlazeAuthenticationChallengeHandler? = nil,
         onBackgroundDownloadCompleted: (@Sendable (BlazeDownloadResult) -> Void)? = nil
     ) {
         self.redirectPolicy = redirectPolicy
+        self.sensitiveRedirectHeaders = Self.defaultSensitiveRedirectHeaders.union(
+            additionalSensitiveRedirectHeaders.map { $0.lowercased() }
+        )
+        self.authenticationChallengeHandler = authenticationChallengeHandler
         self.onBackgroundDownloadCompleted = onBackgroundDownloadCompleted
     }
 
@@ -223,14 +235,26 @@ internal final class BlazeDefaultTrustDelegate: NSObject, URLSessionDelegate, UR
         downloadByTaskID.withLock { $0[identifier] = registration }
     }
 
-    // MARK: TLS (No Pinning)
+    // MARK: TLS & Authentication Challenges
+
+    private func handleChallenge(
+        _ challenge: URLAuthenticationChallenge,
+        completionHandler: @escaping @Sendable (URLSession.AuthChallengeDisposition, URLCredential?) -> Void
+    ) {
+        if let authenticationChallengeHandler {
+            let (disposition, credential) = authenticationChallengeHandler(challenge)
+            completionHandler(disposition, credential)
+        } else {
+            completionHandler(.performDefaultHandling, nil)
+        }
+    }
 
     func urlSession(
         _ session: URLSession,
         didReceive challenge: URLAuthenticationChallenge,
         completionHandler: @escaping @Sendable (URLSession.AuthChallengeDisposition, URLCredential?) -> Void
     ) {
-        completionHandler(.performDefaultHandling, nil)
+        handleChallenge(challenge, completionHandler: completionHandler)
     }
 
     func urlSession(
@@ -239,10 +263,36 @@ internal final class BlazeDefaultTrustDelegate: NSObject, URLSessionDelegate, UR
         didReceive challenge: URLAuthenticationChallenge,
         completionHandler: @escaping @Sendable (URLSession.AuthChallengeDisposition, URLCredential?) -> Void
     ) {
-        completionHandler(.performDefaultHandling, nil)
+        handleChallenge(challenge, completionHandler: completionHandler)
     }
 
     // MARK: Redirects
+
+    internal static func isSameOrigin(original: URL?, redirected: URL?) -> Bool {
+        guard let original, let redirected,
+              let origScheme = original.scheme?.lowercased(),
+              let newScheme = redirected.scheme?.lowercased(),
+              origScheme == newScheme,
+              let origHost = original.host?.lowercased(),
+              let newHost = redirected.host?.lowercased(),
+              origHost == newHost else {
+            return false
+        }
+        let origPort = original.port ?? defaultPort(for: origScheme)
+        let newPort = redirected.port ?? defaultPort(for: newScheme)
+        return origPort == newPort
+    }
+
+    private static func defaultPort(for scheme: String) -> Int? {
+        switch scheme {
+        case "http", "ws":
+            return 80
+        case "https", "wss":
+            return 443
+        default:
+            return nil
+        }
+    }
 
     func urlSession(
         _ session: URLSession,
@@ -251,20 +301,16 @@ internal final class BlazeDefaultTrustDelegate: NSObject, URLSessionDelegate, UR
         newRequest request: URLRequest,
         completionHandler: @escaping @Sendable (URLRequest?) -> Void
     ) {
-        let origScheme = task.originalRequest?.url?.scheme?.lowercased()
-        let origHost = task.originalRequest?.url?.host?.lowercased()
-        let newScheme = request.url?.scheme?.lowercased()
-        let newHost = request.url?.host?.lowercased()
-        let isSameOrigin = (origScheme == newScheme && origHost == newHost)
+        let sameOrigin = Self.isSameOrigin(original: task.originalRequest?.url, redirected: request.url)
 
         switch redirectPolicy {
         case .followAll:
-            if isSameOrigin {
+            if sameOrigin {
                 completionHandler(request)
             } else {
                 var sanitized = request
                 if let fields = sanitized.allHTTPHeaderFields {
-                    for key in fields.keys where Self.sensitiveRedirectHeaders.contains(key.lowercased()) {
+                    for key in fields.keys where sensitiveRedirectHeaders.contains(key.lowercased()) {
                         sanitized.setValue(nil, forHTTPHeaderField: key)
                     }
                 }
@@ -273,7 +319,7 @@ internal final class BlazeDefaultTrustDelegate: NSObject, URLSessionDelegate, UR
         case .deny:
             completionHandler(nil)
         case .followSameHostOnly:
-            completionHandler(isSameOrigin ? request : nil)
+            completionHandler(sameOrigin ? request : nil)
         }
     }
 

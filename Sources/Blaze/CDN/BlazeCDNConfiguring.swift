@@ -8,6 +8,14 @@ public protocol BlazeCDNBaseConfiguring: Sendable {
     var headers: BlazeHeaders { get }
     var requestTimeout: TimeInterval { get }
     var resourceTimeout: TimeInterval { get }
+    var waitsForConnectivity: Bool { get }
+    var allowsConstrainedNetworkAccess: Bool { get }
+    var allowsExpensiveNetworkAccess: Bool { get }
+    var allowsCellularAccess: Bool { get }
+    var httpMaximumConnectionsPerHost: Int { get }
+    var redirectPolicy: BlazeRedirectPolicy { get }
+    var additionalSensitiveRedirectHeaders: Set<String> { get }
+    var authenticationChallengeHandler: BlazeAuthenticationChallengeHandler? { get }
     var defaultExecutionPriority: BlazeExecutionPriority { get }
     var protocolClasses: [AnyClass]? { get }
     var sslPinningEnabled: Bool { get }
@@ -17,6 +25,14 @@ public extension BlazeCDNBaseConfiguring {
     var headers: BlazeHeaders { BlazeHeaders() }
     var requestTimeout: TimeInterval { 30 }
     var resourceTimeout: TimeInterval { 120 }
+    var waitsForConnectivity: Bool { false }
+    var allowsConstrainedNetworkAccess: Bool { true }
+    var allowsExpensiveNetworkAccess: Bool { true }
+    var allowsCellularAccess: Bool { true }
+    var httpMaximumConnectionsPerHost: Int { 6 }
+    var redirectPolicy: BlazeRedirectPolicy { .followAll }
+    var additionalSensitiveRedirectHeaders: Set<String> { [] }
+    var authenticationChallengeHandler: BlazeAuthenticationChallengeHandler? { nil }
     var defaultExecutionPriority: BlazeExecutionPriority { .utility }
     var protocolClasses: [AnyClass]? { nil }
     var sslPinningEnabled: Bool { false }

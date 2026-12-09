@@ -101,6 +101,14 @@ public struct BlazeCDNConfiguration: BlazeCDNClientConfiguring, Sendable {
     public var userAgentConfigurationSetting: BlazeUserAgentConfiguration
     public var requestTimeout: TimeInterval
     public var resourceTimeout: TimeInterval
+    public var waitsForConnectivity: Bool
+    public var allowsConstrainedNetworkAccess: Bool
+    public var allowsExpensiveNetworkAccess: Bool
+    public var allowsCellularAccess: Bool
+    public var httpMaximumConnectionsPerHost: Int
+    public var redirectPolicy: BlazeRedirectPolicy
+    public var additionalSensitiveRedirectHeaders: Set<String>
+    public var authenticationChallengeHandler: BlazeAuthenticationChallengeHandler?
     public var memoryCacheSizeLimitBytes: Int
     public var diskCacheSizeLimitBytes: Int
     public var maxConcurrentPrefetches: Int
@@ -112,6 +120,7 @@ public struct BlazeCDNConfiguration: BlazeCDNClientConfiguring, Sendable {
     public var exponentialBackoffPolicySetting: BlazeExponentialBackoffPolicy
     public var enableNetworkAutoRetry: Bool
     public var networkRetryPolicySetting: BlazeNetworkRetryPolicy
+    public var maxTotalRetries: Int?
     /// Optional CDN request adapters (e.g. signed CDN query/cookie injection) & single-flight refresh.
     public var requestAdapters: [any BlazeRequestAdapter]
     public var authRefreshHandler: (any BlazeAuthRefreshHandler)?
@@ -124,7 +133,7 @@ public struct BlazeCDNConfiguration: BlazeCDNClientConfiguring, Sendable {
     /// Custom `URLProtocol` classes for CDN tests/mocking.
     public var protocolClasses: [AnyClass]?
 
-    /// Guarantees no SSL pinning is enforced by Blaze CDN layer.
+    /// Guarantees no SSL pinning is enforced by Blaze CDN layer by default.
     public let sslPinningEnabled: Bool = false
 
     // MARK: - Protocol Bridging (`BlazeCDNClientConfiguring`)
@@ -152,6 +161,14 @@ public struct BlazeCDNConfiguration: BlazeCDNClientConfiguring, Sendable {
         userAgentConfiguration: BlazeUserAgentConfiguration = .default,
         requestTimeout: TimeInterval = 30,
         resourceTimeout: TimeInterval = 120,
+        waitsForConnectivity: Bool = false,
+        allowsConstrainedNetworkAccess: Bool = true,
+        allowsExpensiveNetworkAccess: Bool = true,
+        allowsCellularAccess: Bool = true,
+        httpMaximumConnectionsPerHost: Int = 6,
+        redirectPolicy: BlazeRedirectPolicy = .followAll,
+        additionalSensitiveRedirectHeaders: Set<String> = [],
+        authenticationChallengeHandler: BlazeAuthenticationChallengeHandler? = nil,
         memoryCacheSizeLimitBytes: Int = 0,
         diskCacheSizeLimitBytes: Int = 0,
         maxConcurrentPrefetches: Int = 4,
@@ -161,6 +178,7 @@ public struct BlazeCDNConfiguration: BlazeCDNClientConfiguring, Sendable {
         exponentialBackoffPolicy: BlazeExponentialBackoffPolicy = .default,
         enableNetworkAutoRetry: Bool = false,
         networkRetryPolicy: BlazeNetworkRetryPolicy = .default,
+        maxTotalRetries: Int? = nil,
         requestAdapters: [any BlazeRequestAdapter] = [],
         authRefreshHandler: (any BlazeAuthRefreshHandler)? = nil,
         enableMetricsTracking: Bool = false,
@@ -181,6 +199,14 @@ public struct BlazeCDNConfiguration: BlazeCDNClientConfiguring, Sendable {
         self.userAgentConfigurationSetting = userAgentConfiguration
         self.requestTimeout = requestTimeout
         self.resourceTimeout = resourceTimeout
+        self.waitsForConnectivity = waitsForConnectivity
+        self.allowsConstrainedNetworkAccess = allowsConstrainedNetworkAccess
+        self.allowsExpensiveNetworkAccess = allowsExpensiveNetworkAccess
+        self.allowsCellularAccess = allowsCellularAccess
+        self.httpMaximumConnectionsPerHost = max(1, httpMaximumConnectionsPerHost)
+        self.redirectPolicy = redirectPolicy
+        self.additionalSensitiveRedirectHeaders = additionalSensitiveRedirectHeaders
+        self.authenticationChallengeHandler = authenticationChallengeHandler
         self.memoryCacheSizeLimitBytes = max(0, memoryCacheSizeLimitBytes)
         self.diskCacheSizeLimitBytes = max(0, diskCacheSizeLimitBytes)
         self.maxConcurrentPrefetches = max(1, maxConcurrentPrefetches)
@@ -190,6 +216,7 @@ public struct BlazeCDNConfiguration: BlazeCDNClientConfiguring, Sendable {
         self.exponentialBackoffPolicySetting = exponentialBackoffPolicy
         self.enableNetworkAutoRetry = enableNetworkAutoRetry
         self.networkRetryPolicySetting = networkRetryPolicy
+        self.maxTotalRetries = maxTotalRetries.map { max(0, $0) }
         self.requestAdapters = requestAdapters
         self.authRefreshHandler = authRefreshHandler
         self.enableMetricsTracking = enableMetricsTracking

@@ -2,10 +2,69 @@
 import Nuke
 import SwiftUI
 
+private struct BlazeImageIdentity: Equatable, Sendable {
+    let path: String
+    let pixelWidth: Int
+    let pixelHeight: Int
+    let formatOverride: BlazeImageFormat?
+    let qualityOverride: Int?
+    let query: BlazeQueryBuilder
+    let headers: BlazeHeaders
+    let hostOverride: String?
+    let priority: BlazeExecutionPriority?
+
+    func hasSameRequestParameters(as other: BlazeImageIdentity) -> Bool {
+        path == other.path &&
+        formatOverride == other.formatOverride &&
+        qualityOverride == other.qualityOverride &&
+        query == other.query &&
+        headers == other.headers &&
+        hostOverride == other.hostOverride &&
+        priority == other.priority
+    }
+}
+
+private struct BlazeImageLoadTrigger: Equatable, Sendable {
+    let identity: BlazeImageIdentity
+    let reloadToken: Int
+}
+
+@MainActor
+internal final class BlazeImagePurgeObserver {
+    nonisolated(unsafe) private weak var observingClient: BlazeCDNClient?
+    var onPurge: (() -> Void)?
+
+    func configure(client: BlazeCDNClient, onPurge: @escaping () -> Void) {
+        self.onPurge = onPurge
+        if observingClient !== client {
+            NotificationCenter.default.removeObserver(self)
+            observingClient = client
+            NotificationCenter.default.addObserver(
+                self,
+                selector: #selector(handlePurgeNotification),
+                name: BlazeCDNClient.didPurgeMemoryNotification,
+                object: client
+            )
+        }
+    }
+
+    @objc nonisolated private func handlePurgeNotification(_ notification: Notification) {
+        Task { @MainActor [weak self] in
+            self?.onPurge?()
+        }
+    }
+
+    deinit {
+        NotificationCenter.default.removeObserver(self)
+    }
+}
+
 /// SwiftUI CDN image view powered by `BlazeCDNClient` and Nuke:
-/// - Automatically computes pixel size from layout geometry * `@Environment(\.displayScale)`
+/// - Measures target bounds non-greedily via background geometry * `@Environment(\.displayScale)`
 /// - Snaps dimensions into deterministic CDN buckets (`BlazeImageBucketPolicy`)
 /// - Selects AVIF on iOS 18+ and WebP below iOS 18 with sorted query parameters & isolated CDN headers
+/// - Reloads automatically when `path`, `query`, `headers`, `hostOverride`, `formatOverride`, `qualityOverride`,
+///   `priority`, or target layout dimensions change
 /// - Releases offscreen in-memory bitmaps on `BlazeCDNClient.didPurgeMemoryNotification` (OOM warnings)
 ///   and seamlessly reloads from disk cache when returning on screen
 public struct BlazeImage<Placeholder: View>: View {
@@ -22,11 +81,13 @@ public struct BlazeImage<Placeholder: View>: View {
     private let placeholder: () -> Placeholder
 
     @Environment(\.displayScale) private var displayScale
+    @State private var measuredSize: CGSize = .zero
     @State private var loadedImage: PlatformImage?
-    @State private var loadedIdentity = ""
+    @State private var loadedIdentity: BlazeImageIdentity?
     @State private var isVisible = false
     @State private var needsReloadOnAppear = false
     @State private var reloadToken = 0
+    @State private var purgeObserver = BlazeImagePurgeObserver()
 
     public init(
         client: BlazeCDNClient,
@@ -55,75 +116,94 @@ public struct BlazeImage<Placeholder: View>: View {
     }
 
     public var body: some View {
-        GeometryReader { proxy in
-            let pixelSize = CGSize(
-                width: max(0, proxy.size.width * displayScale),
-                height: max(0, proxy.size.height * displayScale)
-            )
-            let assetIdentity = "\(path)|\(Int(pixelSize.width))x\(Int(pixelSize.height))"
-            let loadKey = "\(assetIdentity)|\(reloadToken)"
+        let pixelSize = CGSize(
+            width: max(0, measuredSize.width * displayScale),
+            height: max(0, measuredSize.height * displayScale)
+        )
+        let identity = BlazeImageIdentity(
+            path: path,
+            pixelWidth: Int(pixelSize.width),
+            pixelHeight: Int(pixelSize.height),
+            formatOverride: formatOverride,
+            qualityOverride: qualityOverride,
+            query: query,
+            headers: headers,
+            hostOverride: hostOverride,
+            priority: priority
+        )
 
-            ZStack {
-                if let loadedImage {
-                    platformImageView(loadedImage)
-                        .resizable()
-                        .aspectRatio(contentMode: contentMode)
-                } else {
-                    placeholder()
-                }
+        ZStack {
+            if let loadedImage {
+                platformImageView(loadedImage)
+                    .resizable()
+                    .aspectRatio(contentMode: contentMode)
+            } else {
+                placeholder()
             }
-            .frame(width: proxy.size.width, height: proxy.size.height)
-            .clipped()
-            .onAppear {
-                isVisible = true
-                if needsReloadOnAppear {
-                    needsReloadOnAppear = false
-                    reloadToken &+= 1
-                }
+        }
+        .background {
+            GeometryReader { proxy in
+                Color.clear
+                    .onAppear {
+                        updateMeasuredSize(proxy.size)
+                    }
+                    .onChange(of: proxy.size) { _, newSize in
+                        updateMeasuredSize(newSize)
+                    }
             }
-            .onDisappear {
-                isVisible = false
-            }
-            .onReceive(
-                NotificationCenter.default.publisher(
-                    for: BlazeCDNClient.didPurgeMemoryNotification,
-                    object: client
-                )
-                .receive(on: DispatchQueue.main)
-            ) { _ in
+        }
+        .clipped()
+        .onAppear {
+            isVisible = true
+            purgeObserver.configure(client: client) {
                 if !isVisible {
                     loadedImage = nil
                     needsReloadOnAppear = true
                 }
             }
-            .task(id: loadKey) {
-                if loadedIdentity != assetIdentity {
+            if needsReloadOnAppear {
+                needsReloadOnAppear = false
+                reloadToken &+= 1
+            }
+        }
+        .onDisappear {
+            isVisible = false
+        }
+        .task(id: BlazeImageLoadTrigger(identity: identity, reloadToken: reloadToken)) {
+            if loadedIdentity != identity {
+                if loadedIdentity?.hasSameRequestParameters(as: identity) != true {
                     loadedImage = nil
-                    loadedIdentity = assetIdentity
-                    needsReloadOnAppear = false
                 }
-                let targetSize: CGSize? = (pixelSize.width > 0 && pixelSize.height > 0) ? pixelSize : nil
-                let request = BlazeCDNImageRequest(
-                    path: path,
-                    targetPixelSize: targetSize,
-                    formatOverride: formatOverride,
-                    qualityOverride: qualityOverride,
-                    query: query,
-                    headers: headers,
-                    hostOverride: hostOverride,
-                    priority: priority
-                )
-                do {
-                    let result = try await client.loadImage(request)
-                    if !Task.isCancelled {
-                        loadedImage = result.image
-                    }
-                } catch {
-                    if !Task.isCancelled {
-                        onFailure?(error)
-                    }
+                loadedIdentity = identity
+                needsReloadOnAppear = false
+            }
+            let targetSize: CGSize? = (pixelSize.width > 0 && pixelSize.height > 0) ? pixelSize : nil
+            let request = BlazeCDNImageRequest(
+                path: path,
+                targetPixelSize: targetSize,
+                formatOverride: formatOverride,
+                qualityOverride: qualityOverride,
+                query: query,
+                headers: headers,
+                hostOverride: hostOverride,
+                priority: priority
+            )
+            do {
+                let result = try await client.loadImage(request)
+                if !Task.isCancelled {
+                    loadedImage = result.image
+                }
+            } catch {
+                if !Task.isCancelled {
+                    onFailure?(error)
                 }
             }
+        }
+    }
+
+    private func updateMeasuredSize(_ newSize: CGSize) {
+        if measuredSize != newSize {
+            measuredSize = newSize
         }
     }
 

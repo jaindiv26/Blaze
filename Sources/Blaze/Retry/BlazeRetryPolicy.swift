@@ -1,6 +1,18 @@
 import Foundation
 import Network
 
+/// Jitter distribution strategy applied to exponential backoff retry intervals.
+public enum BlazeJitterStrategy: String, Sendable, Equatable, CaseIterable {
+    /// Symmetric jitter around the computed backoff delay: `delay * (1 + u * jitterFactor)` (`u ∈ [-1, 1]`).
+    case symmetric
+    /// Full jitter uniformly distributed across `[0, delay]`.
+    case full
+    /// Equal jitter uniformly distributed across `[delay / 2, delay]`.
+    case equal
+    /// Deterministic backoff without randomization.
+    case none
+}
+
 /// Exponential backoff configuration for retrying backend HTTP status code failures.
 public struct BlazeExponentialBackoffPolicy: Sendable, Equatable {
     /// HTTP status codes considered retryable backend failures.
@@ -13,8 +25,10 @@ public struct BlazeExponentialBackoffPolicy: Sendable, Equatable {
     public var multiplier: Double
     /// Upper cap on computed backoff delay (in seconds).
     public var maxDelay: TimeInterval
-    /// Deterministic/random jitter fraction (`0.0` = no jitter, `0.2` = ±20% jitter).
+    /// Deterministic/random jitter fraction (`0.0` = no jitter, `0.2` = ±20% jitter) for `.symmetric` strategy.
     public var jitterFactor: Double
+    /// Jitter distribution strategy (defaults to `.symmetric`).
+    public var jitterStrategy: BlazeJitterStrategy
     /// Whether to honor server `Retry-After` response header (seconds or RFC 9110 HTTP-date).
     public var honorRetryAfterHeader: Bool
     /// Optional upper cap specifically for `Retry-After` headers (`nil` uses `maxDelay`).
@@ -43,6 +57,7 @@ public struct BlazeExponentialBackoffPolicy: Sendable, Equatable {
         multiplier: Double = 2.0,
         maxDelay: TimeInterval = 16.0,
         jitterFactor: Double = 0.15,
+        jitterStrategy: BlazeJitterStrategy = .symmetric,
         honorRetryAfterHeader: Bool = true,
         maxRetryAfterDelay: TimeInterval? = nil
     ) {
@@ -52,6 +67,7 @@ public struct BlazeExponentialBackoffPolicy: Sendable, Equatable {
         self.multiplier = max(1.0, multiplier)
         self.maxDelay = max(baseDelay, maxDelay)
         self.jitterFactor = min(max(0, jitterFactor), 1.0)
+        self.jitterStrategy = jitterStrategy
         self.honorRetryAfterHeader = honorRetryAfterHeader
         self.maxRetryAfterDelay = maxRetryAfterDelay.map { max(0, $0) }
     }
@@ -74,7 +90,19 @@ public struct BlazeExponentialBackoffPolicy: Sendable, Equatable {
         }
 
         let exponential = min(baseDelay * pow(multiplier, Double(max(0, attemptIndex))), maxDelay)
-        let jittered = exponential * (1.0 + randomUnit * jitterFactor)
+        let jittered: TimeInterval
+        switch jitterStrategy {
+        case .symmetric:
+            jittered = exponential * (1.0 + randomUnit * jitterFactor)
+        case .full:
+            let unit = min(max(0, (randomUnit + 1.0) * 0.5), 1.0)
+            jittered = exponential * unit
+        case .equal:
+            let unit = min(max(0, (randomUnit + 1.0) * 0.5), 1.0)
+            jittered = exponential * (0.5 + 0.5 * unit)
+        case .none:
+            jittered = exponential
+        }
         return max(0, min(jittered, maxDelay))
     }
 

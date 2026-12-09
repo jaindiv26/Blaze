@@ -10,8 +10,14 @@ public protocol BlazeBaseConfiguring: Sendable {
     var requestTimeout: TimeInterval { get }
     var resourceTimeout: TimeInterval { get }
     var waitsForConnectivity: Bool { get }
+    var allowsConstrainedNetworkAccess: Bool { get }
+    var allowsExpensiveNetworkAccess: Bool { get }
+    var allowsCellularAccess: Bool { get }
+    var httpMaximumConnectionsPerHost: Int { get }
     var defaultPriority: BlazeExecutionPriority { get }
     var redirectPolicy: BlazeRedirectPolicy { get }
+    var additionalSensitiveRedirectHeaders: Set<String> { get }
+    var authenticationChallengeHandler: BlazeAuthenticationChallengeHandler? { get }
     var protocolClasses: [AnyClass]? { get }
     var sslPinningEnabled: Bool { get }
 }
@@ -21,8 +27,14 @@ public extension BlazeBaseConfiguring {
     var requestTimeout: TimeInterval { 30 }
     var resourceTimeout: TimeInterval { 60 }
     var waitsForConnectivity: Bool { false }
+    var allowsConstrainedNetworkAccess: Bool { true }
+    var allowsExpensiveNetworkAccess: Bool { true }
+    var allowsCellularAccess: Bool { true }
+    var httpMaximumConnectionsPerHost: Int { 6 }
     var defaultPriority: BlazeExecutionPriority { .utility }
     var redirectPolicy: BlazeRedirectPolicy { .followAll }
+    var additionalSensitiveRedirectHeaders: Set<String> { [] }
+    var authenticationChallengeHandler: BlazeAuthenticationChallengeHandler? { nil }
     var protocolClasses: [AnyClass]? { nil }
     var sslPinningEnabled: Bool { false }
 }
@@ -71,11 +83,13 @@ public extension BlazeDecodingConfiguring {
 public protocol BlazeRetryConfiguring: Sendable {
     var exponentialBackoffPolicy: BlazeExponentialBackoffPolicy? { get }
     var networkRetryPolicy: BlazeNetworkRetryPolicy? { get }
+    var maxTotalRetries: Int? { get }
 }
 
 public extension BlazeRetryConfiguring {
     var exponentialBackoffPolicy: BlazeExponentialBackoffPolicy? { nil }
     var networkRetryPolicy: BlazeNetworkRetryPolicy? { nil }
+    var maxTotalRetries: Int? { nil }
 }
 
 /// Opt-in two-tier API response caching (disabled by default: `.networkOnly` with `0` byte limits).

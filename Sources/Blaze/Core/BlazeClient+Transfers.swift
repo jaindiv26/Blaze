@@ -1,10 +1,10 @@
 import Foundation
 
-// MARK: - Streaming Uploads, Downloads & Server-Sent Events (SRP Split)
+// MARK: - Streaming Uploads, Downloads, NDJSON & Server-Sent Events (SRP Split)
 
 extension BlazeClient {
     /// Validates that `resumeData` is a property-list dictionary containing CFNetwork download resume keys,
-    /// avoiding `NSInvalidArgumentException` crashes inside `URLSession.downloadTask(withResumeData:)` .
+    /// avoiding `NSInvalidArgumentException` crashes inside `URLSession.downloadTask(withResumeData:)`.
     private static func isValidResumeData(_ resumeData: Data) -> Bool {
         guard !resumeData.isEmpty,
               let plist = try? PropertyListSerialization.propertyList(from: resumeData, options: [], format: nil),
@@ -103,8 +103,9 @@ extension BlazeClient {
         )
     }
 
-    /// Downloads a response directly to `destinationURL` using `URLSessionDownloadTask` with streaming progress
-    /// and resumable `resumeData` cancellation support.
+    /// Downloads a response directly to `destinationURL` using `URLSessionDownloadTask` through `BlazeResilientExecutor`
+    /// (enforcing interceptors, circuit breaker, rate limiting, retries, `401` refresh, and metrics)
+    /// with streaming progress and resumable `resumeData` cancellation support.
     public func download<R: BlazeRequest>(
         _ request: R,
         to destinationURL: URL,
@@ -138,41 +139,91 @@ extension BlazeClient {
             }
             try Task.checkCancellation()
 
+            let initStart = ContinuousClock.now
             let urlRequest = try self.buildURLRequest(request, includeEncodedBody: false)
-            let adapted = try await self.executor.adaptRequest(
-                urlRequest,
-                requestID: requestID,
-                method: request.method,
-                attempt: 0
-            )
+            let initMs = initStart.duration(to: .now).milliseconds
+            let endpoint = BlazeRuntimeSupport.targetEndpoint(for: urlRequest, fallbackBaseURL: self.configuration.baseURL)
+            let attemptLock = BlazeLock(0)
             let delegate = self.trustDelegate
+            let emitProgress: @Sendable (BlazeTransferProgress) -> Void = { progress in
+                progressLock.value?.yield(progress)
+            }
 
-            return try await withTaskCancellationHandler {
-                try await withCheckedThrowingContinuation { continuation in
-                    let dlTask: URLSessionDownloadTask
-                    if let resumeData, Self.isValidResumeData(resumeData) {
-                        dlTask = self.session.downloadTask(withResumeData: resumeData)
-                    } else {
-                        dlTask = self.session.downloadTask(with: adapted)
+            do {
+                let result = try await self.executor.execute(
+                    requestID: requestID,
+                    method: request.method,
+                    baseRequest: urlRequest,
+                    allowsRetry: request.allowsRetry,
+                    allow304: false,
+                    captureBackendErrorBody: self.configuration.captureBackendErrorBody
+                ) { adapted in
+                    let attempt = attemptLock.withLock { count -> Int in
+                        let current = count
+                        count += 1
+                        return current
                     }
-                    dlTask.priority = priority.urlSessionTaskPriority
-                    if self.isBackgroundSession {
-                        dlTask.taskDescription = destinationURL.absoluteString
+                    let attemptResume = (attempt == 0) ? resumeData : nil
+                    do {
+                        let dlResult = try await Self.executeDownloadTaskAttempt(
+                            adapted,
+                            requestID: requestID,
+                            destinationURL: destinationURL,
+                            resumeData: attemptResume,
+                            isBackgroundSession: self.isBackgroundSession,
+                            priority: priority,
+                            session: self.session,
+                            delegate: delegate,
+                            taskHolder: activeDownloadHolder,
+                            progressHandler: emitProgress
+                        )
+                        return .success(
+                            dlResult,
+                            statusCode: dlResult.statusCode,
+                            headers: dlResult.headers,
+                            metrics: nil
+                        )
+                    } catch BlazeError.backendFailure(let statusCode, let responseHeaders, let bodyData) {
+                        return .httpStatus(
+                            statusCode: statusCode,
+                            headers: responseHeaders,
+                            bodyData: bodyData,
+                            metrics: nil
+                        )
                     }
-                    let reg = BlazeDefaultTrustDelegate.DownloadRegistration(
-                        requestID: requestID,
-                        destinationURL: destinationURL,
-                        progress: { progress in
-                            progressLock.value?.yield(progress)
-                        },
-                        continuation: continuation
-                    )
-                    delegate.registerDownload(forTaskIdentifier: dlTask.taskIdentifier, registration: reg)
-                    activeDownloadHolder.register(dlTask)
-                    dlTask.resume()
                 }
-            } onCancel: {
-                activeDownloadHolder.cancel()
+
+                let downloadResult = try result.unwrappedSuccess()
+                _ = await self.executor.recordSuccess(
+                    requestID: requestID,
+                    method: request.method,
+                    host: endpoint.host,
+                    path: endpoint.path,
+                    statusCode: downloadResult.statusCode,
+                    initMs: initMs,
+                    networkMs: result.networkTimeMs,
+                    backoffWaitMs: result.backoffWaitTimeMs,
+                    parsingMs: 0,
+                    retryCount: result.retryCount,
+                    transport: result.transport,
+                    context: result.lastContext
+                )
+                return downloadResult
+            } catch let failure as BlazeResilientFailure {
+                await self.executor.recordFailure(
+                    context: failure.context,
+                    error: failure.error,
+                    initMs: initMs,
+                    networkMs: failure.networkTimeMs,
+                    backoffWaitMs: failure.backoffWaitTimeMs,
+                    parsingMs: 0,
+                    retryCount: failure.retryCount,
+                    transport: failure.transport,
+                    host: failure.host,
+                    path: failure.path,
+                    method: request.method
+                )
+                throw failure.error
             }
         }
 
@@ -197,6 +248,45 @@ extension BlazeClient {
         )
     }
 
+    private static func executeDownloadTaskAttempt(
+        _ adapted: URLRequest,
+        requestID: UUID,
+        destinationURL: URL,
+        resumeData: Data?,
+        isBackgroundSession: Bool,
+        priority: BlazeExecutionPriority,
+        session: URLSession,
+        delegate: BlazeDefaultTrustDelegate,
+        taskHolder: BlazeTaskHolder<URLSessionDownloadTask>,
+        progressHandler: @escaping @Sendable (BlazeTransferProgress) -> Void
+    ) async throws -> BlazeDownloadResult {
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                let dlTask: URLSessionDownloadTask
+                if let resumeData, Self.isValidResumeData(resumeData) {
+                    dlTask = session.downloadTask(withResumeData: resumeData)
+                } else {
+                    dlTask = session.downloadTask(with: adapted)
+                }
+                dlTask.priority = priority.urlSessionTaskPriority
+                if isBackgroundSession {
+                    dlTask.taskDescription = destinationURL.absoluteString
+                }
+                let reg = BlazeDefaultTrustDelegate.DownloadRegistration(
+                    requestID: requestID,
+                    destinationURL: destinationURL,
+                    progress: progressHandler,
+                    continuation: continuation
+                )
+                delegate.registerDownload(forTaskIdentifier: dlTask.taskIdentifier, registration: reg)
+                taskHolder.register(dlTask)
+                dlTask.resume()
+            }
+        } onCancel: {
+            taskHolder.cancel()
+        }
+    }
+
     /// Streams raw response chunks as they arrive over the socket.
     public func streamBytes<R: BlazeRequest>(_ request: R) -> AsyncThrowingStream<Data, Error> {
         streamBytesInternal(
@@ -205,6 +295,67 @@ extension BlazeClient {
             requiredContentTypePrefix: nil,
             extraHeaders: [:]
         )
+    }
+
+    /// Streams newline-delimited JSON (`application/x-ndjson` / JSON Lines) records as they arrive,
+    /// decoding each non-empty line into `Element` using the client's configured JSON decoder.
+    public func streamNDJSON<R: BlazeRequest, Element: Decodable & Sendable>(
+        _ request: R,
+        as type: Element.Type = Element.self,
+        options: BlazeJSONDecodingOptions? = nil
+    ) -> AsyncThrowingStream<Element, Error> {
+        let priority = request.executionPriority ?? configuration.defaultPriority
+        let decoder: any BlazeJSONDecoding
+        if let options, let parser = jsonDecoder as? BlazeJSONParser {
+            decoder = parser.with(options: options)
+        } else {
+            decoder = jsonDecoder
+        }
+        return AsyncThrowingStream { continuation in
+            let task = Task.detached(priority: priority.taskPriority) { [self] in
+                var buffer = Data()
+                let newlineByte = UInt8(ascii: "\n")
+                let carriageReturnByte = UInt8(ascii: "\r")
+
+                func decodeLine(_ rawSlice: Data) throws -> Element? {
+                    var line = rawSlice
+                    if line.last == carriageReturnByte {
+                        line.removeLast()
+                    }
+                    guard line.contains(where: { $0 != 0x20 && $0 != 0x09 }) else {
+                        return nil
+                    }
+                    return try decoder.decode(type, from: line)
+                }
+
+                do {
+                    for try await chunk in self.streamBytesInternal(
+                        request,
+                        defaultAcceptHeader: "application/x-ndjson, application/json",
+                        requiredContentTypePrefix: nil,
+                        extraHeaders: [:]
+                    ) {
+                        buffer.append(chunk)
+                        while let nlIndex = buffer.firstIndex(of: newlineByte) {
+                            let slice = Data(buffer[..<nlIndex])
+                            buffer.removeSubrange(...nlIndex)
+                            if let element = try decodeLine(slice) {
+                                continuation.yield(element)
+                            }
+                        }
+                    }
+                    if let trailing = try decodeLine(buffer) {
+                        continuation.yield(trailing)
+                    }
+                    continuation.finish()
+                } catch {
+                    continuation.finish(throwing: BlazeError.classify(error))
+                }
+            }
+            continuation.onTermination = { _ in
+                task.cancel()
+            }
+        }
     }
 
     internal func streamBytesInternal<R: BlazeRequest>(

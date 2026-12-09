@@ -235,46 +235,74 @@ internal final class CoalescedWaiter<Value: Sendable>: @unchecked Sendable {
     }
 }
 
-/// Coalesces identical concurrent operations so multiple simultaneous callers share one network round-trip,
-/// while ensuring each individual caller respects its own `Task` cancellation immediately.
+/// Coalesces identical concurrent operations so multiple simultaneous callers share one network round-trip
+/// (type-keyed so distinct `T` models with the same string key never collide), forwarding progress updates
+/// to every active waiter while honoring individual `Task` cancellation immediately.
 internal actor BlazeInFlightCoalescer {
+    private struct SlotKey: Hashable, Sendable {
+        let key: String
+        let typeID: ObjectIdentifier
+    }
+
     private final class Slot<T: Sendable>: @unchecked Sendable {
         let id = UUID()
         var waiters: [UUID: CoalescedWaiter<T>] = [:]
+        let progressHandlers = BlazeLock<[UUID: @Sendable (BlazeTransferProgress) -> Void]>([:])
         var task: Task<Void, Never>?
     }
 
-    private var inFlight: [String: AnyObject] = [:]
+    private var inFlight: [SlotKey: AnyObject] = [:]
 
     func run<T: Sendable>(
         key: String,
         priority: TaskPriority = .utility,
         operation: @escaping @Sendable () async throws -> T
     ) async throws -> T {
+        try await run(key: key, priority: priority, onProgress: nil) { _ in
+            try await operation()
+        }
+    }
+
+    func run<T: Sendable>(
+        key: String,
+        priority: TaskPriority = .utility,
+        onProgress: (@Sendable (BlazeTransferProgress) -> Void)?,
+        operation: @escaping @Sendable (@escaping @Sendable (BlazeTransferProgress) -> Void) async throws -> T
+    ) async throws -> T {
         try Task.checkCancellation()
 
+        let slotKey = SlotKey(key: key, typeID: ObjectIdentifier(T.self))
         let slot: Slot<T>
         let shouldStartTask: Bool
-        if let existing = inFlight[key] as? Slot<T> {
+        if let existing = inFlight[slotKey] as? Slot<T> {
             slot = existing
             shouldStartTask = false
         } else {
             slot = Slot<T>()
-            inFlight[key] = slot
+            inFlight[slotKey] = slot
             shouldStartTask = true
         }
 
         let waiter = CoalescedWaiter<T>()
         slot.waiters[waiter.id] = waiter
+        if let onProgress {
+            slot.progressHandlers.withLock { $0[waiter.id] = onProgress }
+        }
 
         if shouldStartTask {
             let slotID = slot.id
+            let fanoutProgress: @Sendable (BlazeTransferProgress) -> Void = { progress in
+                let handlers = Array(slot.progressHandlers.value.values)
+                for handler in handlers {
+                    handler(progress)
+                }
+            }
             slot.task = Task.detached(priority: priority) { [weak self] in
                 do {
-                    let resultValue = try await operation()
-                    await self?.complete(key: key, slotID: slotID, result: .success(resultValue), as: T.self)
+                    let resultValue = try await operation(fanoutProgress)
+                    await self?.complete(slotKey: slotKey, slotID: slotID, result: .success(resultValue), as: T.self)
                 } catch {
-                    await self?.complete(key: key, slotID: slotID, result: .failure(error), as: T.self)
+                    await self?.complete(slotKey: slotKey, slotID: slotID, result: .failure(error), as: T.self)
                 }
             }
         }
@@ -285,35 +313,37 @@ internal actor BlazeInFlightCoalescer {
             }
         } onCancel: {
             waiter.resume(with: .failure(CancellationError()))
-            Task { await self.cancelWaiter(key: key, slotID: slot.id, waiterID: waiter.id, as: T.self) }
+            Task { await self.cancelWaiter(slotKey: slotKey, slotID: slot.id, waiterID: waiter.id, as: T.self) }
         }
     }
 
     private func complete<T: Sendable>(
-        key: String,
+        slotKey: SlotKey,
         slotID: UUID,
         result: Result<T, Error>,
         as _: T.Type
     ) {
-        guard let slot = inFlight[key] as? Slot<T>, slot.id == slotID else { return }
-        inFlight.removeValue(forKey: key)
+        guard let slot = inFlight[slotKey] as? Slot<T>, slot.id == slotID else { return }
+        inFlight.removeValue(forKey: slotKey)
         let waiters = Array(slot.waiters.values)
         slot.waiters.removeAll()
+        slot.progressHandlers.withLock { $0.removeAll() }
         for waiter in waiters {
             waiter.resume(with: result)
         }
     }
 
     private func cancelWaiter<T: Sendable>(
-        key: String,
+        slotKey: SlotKey,
         slotID: UUID,
         waiterID: UUID,
         as _: T.Type
     ) {
-        guard let slot = inFlight[key] as? Slot<T>, slot.id == slotID else { return }
+        guard let slot = inFlight[slotKey] as? Slot<T>, slot.id == slotID else { return }
         slot.waiters.removeValue(forKey: waiterID)
+        slot.progressHandlers.withLock { _ = $0.removeValue(forKey: waiterID) }
         if slot.waiters.isEmpty {
-            inFlight.removeValue(forKey: key)
+            inFlight.removeValue(forKey: slotKey)
             slot.task?.cancel()
         }
     }

@@ -101,7 +101,7 @@ internal final class BlazeNukeDataLoader: DataLoading, @unchecked Sendable {
 
 /// Dedicated, completely separate network layer for CDN media assets:
 /// - Configured via segregated `BlazeCDNClientConfiguring` with all optional features OFF by default
-/// - Own `URLSession` and own isolated headers (zero header bleed from API `BlazeClient`)
+/// - Own ephemeral `URLSession` and own isolated headers (zero header bleed from API `BlazeClient`)
 /// - Shares `BlazeResilientExecutor` (DRY retry, `401` single-flight refresh, adapters, metrics, interceptors)
 /// - Nuke `ImagePipeline` for images (AVIF on iOS 18+, WebP below iOS 18, optional bucketing, downsampling & `DataCache`)
 /// - Animated `.gif` support via Nuke (`ImageContainer.data`)
@@ -117,7 +117,7 @@ public final class BlazeCDNClient: @unchecked Sendable {
     public let imagePrefetcher: ImagePrefetcher
     public let metrics: any BlazeMetricsTracking
 
-    private let session: URLSession
+    internal let session: URLSession
     private let trustDelegate: BlazeDefaultTrustDelegate
     private let executor: BlazeResilientExecutor
     internal let diskCacheDirectory: URL
@@ -165,9 +165,14 @@ public final class BlazeCDNClient: @unchecked Sendable {
         )
         self.metrics = resolvedMetrics
 
-        let sessionConfig = URLSessionConfiguration.default
+        let sessionConfig = URLSessionConfiguration.ephemeral
         sessionConfig.timeoutIntervalForRequest = configuration.requestTimeout
         sessionConfig.timeoutIntervalForResource = configuration.resourceTimeout
+        sessionConfig.waitsForConnectivity = configuration.waitsForConnectivity
+        sessionConfig.allowsConstrainedNetworkAccess = configuration.allowsConstrainedNetworkAccess
+        sessionConfig.allowsExpensiveNetworkAccess = configuration.allowsExpensiveNetworkAccess
+        sessionConfig.allowsCellularAccess = configuration.allowsCellularAccess
+        sessionConfig.httpMaximumConnectionsPerHost = max(1, configuration.httpMaximumConnectionsPerHost)
         sessionConfig.httpAdditionalHeaders = nil
         sessionConfig.httpShouldSetCookies = false
         sessionConfig.httpCookieStorage = nil
@@ -177,11 +182,15 @@ public final class BlazeCDNClient: @unchecked Sendable {
             sessionConfig.protocolClasses = protocolClasses
         }
 
-        let delegate = BlazeDefaultTrustDelegate()
+        let delegate = BlazeDefaultTrustDelegate(
+            redirectPolicy: configuration.redirectPolicy,
+            additionalSensitiveRedirectHeaders: configuration.additionalSensitiveRedirectHeaders,
+            authenticationChallengeHandler: configuration.authenticationChallengeHandler
+        )
         let queue = OperationQueue()
         queue.name = "com.blaze.cdn.urlsession"
         queue.qualityOfService = .utility
-        queue.maxConcurrentOperationCount = 4
+        queue.maxConcurrentOperationCount = 1
         self.trustDelegate = delegate
         let cdnSession = URLSession(configuration: sessionConfig, delegate: delegate, delegateQueue: queue)
         self.session = cdnSession
@@ -197,6 +206,8 @@ public final class BlazeCDNClient: @unchecked Sendable {
             baseURL: configuration.baseURL,
             exponentialBackoffPolicy: configuration.exponentialBackoffPolicy,
             networkRetryPolicy: configuration.networkRetryPolicy,
+            overallTimeout: configuration.resourceTimeout,
+            maxTotalRetries: configuration.maxTotalRetries,
             requestAdapters: configuration.requestAdapters,
             authRefreshHandler: configuration.authRefreshHandler,
             authCoordinator: BlazeAuthRefreshCoordinator(),
@@ -269,6 +280,7 @@ public final class BlazeCDNClient: @unchecked Sendable {
                     statusCode: result.statusCode,
                     initMs: 0,
                     networkMs: result.networkTimeMs,
+                    backoffWaitMs: result.backoffWaitTimeMs,
                     parsingMs: 0,
                     retryCount: result.retryCount,
                     transport: result.transport,
@@ -281,6 +293,7 @@ public final class BlazeCDNClient: @unchecked Sendable {
                     error: failure.error,
                     initMs: 0,
                     networkMs: failure.networkTimeMs,
+                    backoffWaitMs: failure.backoffWaitTimeMs,
                     parsingMs: 0,
                     retryCount: failure.retryCount,
                     transport: failure.transport,
@@ -915,6 +928,7 @@ public final class BlazeCDNClient: @unchecked Sendable {
                 statusCode: result.statusCode,
                 initMs: 0,
                 networkMs: result.networkTimeMs,
+                backoffWaitMs: result.backoffWaitTimeMs,
                 parsingMs: 0,
                 retryCount: result.retryCount,
                 transport: result.transport,
@@ -933,6 +947,7 @@ public final class BlazeCDNClient: @unchecked Sendable {
                 error: failure.error,
                 initMs: 0,
                 networkMs: failure.networkTimeMs,
+                backoffWaitMs: failure.backoffWaitTimeMs,
                 parsingMs: 0,
                 retryCount: failure.retryCount,
                 transport: failure.transport,

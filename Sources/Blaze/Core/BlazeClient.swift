@@ -23,7 +23,7 @@ public final class BlazeClient: @unchecked Sendable {
     private let responseCache: any BlazeAPIResponseCaching
     private var memoryPressureMonitor: BlazeMemoryPressureMonitor?
     private let purgeCountLock = BlazeLock(0)
-    private let jsonDecoder: any BlazeJSONDecoding
+    internal let jsonDecoder: any BlazeJSONDecoding
     private let compressor: any BlazePayloadCompressing
     private let customTransport: (any BlazeNetworkTransport)?
     internal let session: URLSession
@@ -94,6 +94,8 @@ public final class BlazeClient: @unchecked Sendable {
             baseURL: configuration.baseURL,
             exponentialBackoffPolicy: configuration.exponentialBackoffPolicy,
             networkRetryPolicy: configuration.networkRetryPolicy,
+            overallTimeout: configuration.resourceTimeout,
+            maxTotalRetries: configuration.maxTotalRetries,
             requestAdapters: configuration.requestAdapters,
             authRefreshHandler: configuration.authRefreshHandler,
             authCoordinator: BlazeAuthRefreshCoordinator(),
@@ -117,6 +119,10 @@ public final class BlazeClient: @unchecked Sendable {
         sessionConfig.timeoutIntervalForRequest = configuration.requestTimeout
         sessionConfig.timeoutIntervalForResource = configuration.resourceTimeout
         sessionConfig.waitsForConnectivity = configuration.waitsForConnectivity
+        sessionConfig.allowsConstrainedNetworkAccess = configuration.allowsConstrainedNetworkAccess
+        sessionConfig.allowsExpensiveNetworkAccess = configuration.allowsExpensiveNetworkAccess
+        sessionConfig.allowsCellularAccess = configuration.allowsCellularAccess
+        sessionConfig.httpMaximumConnectionsPerHost = max(1, configuration.httpMaximumConnectionsPerHost)
         sessionConfig.urlCache = nil
         sessionConfig.httpShouldSetCookies = false
         sessionConfig.httpCookieStorage = nil
@@ -128,12 +134,14 @@ public final class BlazeClient: @unchecked Sendable {
 
         let delegate = BlazeDefaultTrustDelegate(
             redirectPolicy: configuration.redirectPolicy,
+            additionalSensitiveRedirectHeaders: configuration.additionalSensitiveRedirectHeaders,
+            authenticationChallengeHandler: configuration.authenticationChallengeHandler,
             onBackgroundDownloadCompleted: configuration.onBackgroundDownloadCompleted
         )
         let delegateQueue = OperationQueue()
         delegateQueue.name = "com.blaze.api.urlsession"
         delegateQueue.qualityOfService = .utility
-        delegateQueue.maxConcurrentOperationCount = 4
+        delegateQueue.maxConcurrentOperationCount = 1
 
         self.trustDelegate = delegate
         self.session = URLSession(configuration: sessionConfig, delegate: delegate, delegateQueue: delegateQueue)
@@ -262,12 +270,16 @@ public final class BlazeClient: @unchecked Sendable {
             if self.configuration.enableRequestCoalescing, request.method == .get, request.body == nil {
                 let targetURL = try self.resolveURL(for: request)
                 let coalescingKey = self.cacheKey(for: request, resolvedURL: targetURL)
-                return try await self.coalescer.run(key: coalescingKey, priority: priority.taskPriority) {
+                return try await self.coalescer.run(
+                    key: coalescingKey,
+                    priority: priority.taskPriority,
+                    onProgress: emitProgress
+                ) { coalescedProgress in
                     try await self.performRequest(
                         request,
                         requestID: requestID,
                         priority: priority,
-                        progressHandler: emitProgress
+                        progressHandler: coalescedProgress
                     )
                 }
             }
@@ -427,8 +439,9 @@ public final class BlazeClient: @unchecked Sendable {
         return try request.query.buildURL(baseURL: resolvedBaseURL, relativePath: request.path)
     }
 
-    private func cacheKey<R: BlazeRequest>(for request: R, resolvedURL: URL) -> String {
-        let headerPart = request.headers.sortedPairs
+    internal func cacheKey<R: BlazeRequest>(for request: R, resolvedURL: URL) -> String {
+        let effectiveHeaders = configuration.commonHeaders.merging(request.headers)
+        let headerPart = effectiveHeaders.sortedPairs
             .map { "\($0.name.lowercased())=\($0.value)" }
             .joined(separator: ";")
         let responseTypeName = String(reflecting: R.Response.self)
@@ -464,6 +477,7 @@ public final class BlazeClient: @unchecked Sendable {
                 error: classified,
                 initMs: initMs,
                 networkMs: 0,
+                backoffWaitMs: 0,
                 parsingMs: 0,
                 retryCount: 0,
                 transport: nil,
@@ -494,13 +508,36 @@ public final class BlazeClient: @unchecked Sendable {
                 statusCode: cached.statusCode,
                 options: request.jsonDecodingOptions
             )
+            let recordedMetric: BlazeAPIMetric?
+            if await metrics.isEnabled {
+                let endpoint = BlazeRuntimeSupport.targetEndpoint(for: baseURLRequest, fallbackBaseURL: configuration.baseURL)
+                let cacheMetric = BlazeAPIMetric(
+                    requestID: requestID,
+                    method: request.method,
+                    host: endpoint.host,
+                    path: endpoint.path,
+                    statusCode: cached.statusCode,
+                    outcome: .success,
+                    initTimeMs: initMs,
+                    networkTimeMs: 0,
+                    backoffWaitTimeMs: 0,
+                    parsingTimeMs: decoded.parsingMs,
+                    isCacheHit: true,
+                    retryCount: 0,
+                    transport: nil
+                )
+                await metrics.record(cacheMetric)
+                recordedMetric = cacheMetric
+            } else {
+                recordedMetric = nil
+            }
             return BlazeResponse(
                 requestID: requestID,
                 value: decoded.value,
                 statusCode: cached.statusCode,
                 headers: cached.headers,
                 url: cached.url,
-                metric: nil
+                metric: recordedMetric
             )
         }
 
@@ -580,6 +617,7 @@ public final class BlazeClient: @unchecked Sendable {
                 error: failure.error,
                 initMs: initMs,
                 networkMs: failure.networkTimeMs,
+                backoffWaitMs: failure.backoffWaitTimeMs,
                 parsingMs: 0,
                 retryCount: failure.retryCount,
                 transport: failure.transport,
@@ -609,7 +647,8 @@ public final class BlazeClient: @unchecked Sendable {
                     options: request.jsonDecodingOptions
                 )
                 let mergedHeaders = cached.headers.merging(result.headers)
-                if let cacheKey, !Self.shouldSkipCacheStorage(headers: mergedHeaders, policy: cachePolicy) {
+                if let cacheKey,
+                   !Self.shouldSkipCacheStorage(headers: mergedHeaders, statusCode: cached.statusCode, policy: cachePolicy) {
                     responseCache.store(
                         BlazeCachedAPIResponse(
                             data: cached.data,
@@ -631,6 +670,7 @@ public final class BlazeClient: @unchecked Sendable {
                     statusCode: 304,
                     initMs: initMs,
                     networkMs: result.networkTimeMs,
+                    backoffWaitMs: result.backoffWaitTimeMs,
                     parsingMs: decoded.parsingMs,
                     retryCount: result.retryCount,
                     transport: result.transport,
@@ -663,7 +703,7 @@ public final class BlazeClient: @unchecked Sendable {
 
                 if let cacheKey,
                    cachePolicy != .networkOnly,
-                   !Self.shouldSkipCacheStorage(headers: result.headers, policy: cachePolicy) {
+                   !Self.shouldSkipCacheStorage(headers: result.headers, statusCode: result.statusCode, policy: cachePolicy) {
                     responseCache.store(
                         BlazeCachedAPIResponse(
                             data: decompressedData,
@@ -693,6 +733,7 @@ public final class BlazeClient: @unchecked Sendable {
                     statusCode: result.statusCode,
                     initMs: initMs,
                     networkMs: result.networkTimeMs,
+                    backoffWaitMs: result.backoffWaitTimeMs,
                     parsingMs: decoded.parsingMs,
                     retryCount: result.retryCount,
                     transport: result.transport,
@@ -715,6 +756,7 @@ public final class BlazeClient: @unchecked Sendable {
                 error: classified,
                 initMs: initMs,
                 networkMs: result.networkTimeMs,
+                backoffWaitMs: result.backoffWaitTimeMs,
                 parsingMs: 0,
                 retryCount: result.retryCount,
                 transport: result.transport,
@@ -764,12 +806,28 @@ public final class BlazeClient: @unchecked Sendable {
         return nil
     }
 
-    private static func shouldSkipCacheStorage(headers: BlazeHeaders, policy: BlazeAPICachePolicy) -> Bool {
+    internal static func shouldSkipCacheStorage(
+        headers: BlazeHeaders,
+        statusCode: Int = 200,
+        policy: BlazeAPICachePolicy
+    ) -> Bool {
+        guard statusCode == 200 || statusCode == 203 else {
+            return true
+        }
+        if let vary = headers["Vary"],
+           vary.split(separator: ",").contains(where: { $0.trimmingCharacters(in: .whitespacesAndNewlines) == "*" }) {
+            return true
+        }
         let directives = cacheDirectives(from: headers)
         if directives.contains("no-store") {
             return true
         }
         if directives.contains("no-cache") || serverMaxAge(from: directives) == 0 {
+            return policy != .revalidateETag
+        }
+        if directives.isEmpty,
+           let pragma = headers["Pragma"]?.lowercased(),
+           pragma.contains("no-cache") {
             return policy != .revalidateETag
         }
         return false
@@ -778,6 +836,11 @@ public final class BlazeClient: @unchecked Sendable {
     private static func isCacheEntryFresh(_ cached: BlazeCachedAPIResponse, clientMaxAge: TimeInterval?) -> Bool {
         let directives = cacheDirectives(from: cached.headers)
         if directives.contains("no-store") || directives.contains("no-cache") {
+            return false
+        }
+        if directives.isEmpty,
+           let pragma = cached.headers["Pragma"]?.lowercased(),
+           pragma.contains("no-cache") {
             return false
         }
         let headerMaxAge = serverMaxAge(from: directives)
@@ -794,7 +857,7 @@ public final class BlazeClient: @unchecked Sendable {
         return true
     }
 
-    private static func wasResponseDecodedByTransport(
+    internal static func wasResponseDecodedByTransport(
         _ metrics: URLSessionTaskMetrics?,
         deliveredByteCount: Int
     ) -> Bool {
@@ -802,6 +865,8 @@ public final class BlazeClient: @unchecked Sendable {
         return metrics.transactionMetrics.contains { tx in
             tx.networkProtocolName != nil &&
             tx.countOfResponseBodyBytesReceived > 0 &&
+            tx.countOfResponseBodyBytesAfterDecoding > 0 &&
+            tx.countOfResponseBodyBytesAfterDecoding != tx.countOfResponseBodyBytesReceived &&
             tx.countOfResponseBodyBytesAfterDecoding == Int64(deliveredByteCount)
         }
     }

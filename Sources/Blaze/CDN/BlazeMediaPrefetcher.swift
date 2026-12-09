@@ -32,22 +32,42 @@ public struct BlazePrefetchAction: Sendable, Hashable, RawRepresentable, Express
     public static let appLaunch = BlazePrefetchAction(rawValue: "blaze.action.appLaunch")
 }
 
+/// Controls network and device condition guards applied before starting background prefetch batches.
+public struct BlazePrefetchPolicy: Sendable, Equatable {
+    /// Skips prefetch execution when iOS Low Power Mode is active.
+    public var respectLowPowerMode: Bool
+    /// Skips prefetch execution when `BlazeConnectivityMonitor` reports Low Data Mode (`isConstrained`).
+    public var respectConstrainedNetwork: Bool
+
+    public init(
+        respectLowPowerMode: Bool = false,
+        respectConstrainedNetwork: Bool = false
+    ) {
+        self.respectLowPowerMode = respectLowPowerMode
+        self.respectConstrainedNetwork = respectConstrainedNetwork
+    }
+
+    public static let `default` = BlazePrefetchPolicy()
+}
+
 /// Summary report of a completed prefetch batch.
 public struct BlazePrefetchReport: Sendable, Equatable {
     public let totalRequested: Int
     public let succeeded: Int
     public let failed: Int
+    public let skipped: Int
 
-    public init(totalRequested: Int, succeeded: Int, failed: Int) {
+    public init(totalRequested: Int, succeeded: Int, failed: Int, skipped: Int = 0) {
         self.totalRequested = totalRequested
         self.succeeded = succeeded
         self.failed = failed
+        self.skipped = skipped
     }
 }
 
 /// Global CDN asset prefetch handler supporting:
 /// - **App launch prefetching** (`registerAppLaunchAssets` + `runAppLaunchPrefetch`)
-/// - **Action-driven prefetching** (`registerAction` + `triggerActionPrefetch`)
+/// - **Action-driven prefetching** (`registerAction` + `triggerActionPrefetch`)\n/// - Optional Low Power Mode & Low Data Mode gating (`BlazePrefetchPolicy`)
 /// - Bounded, single-flight deduplicated prefetching for images (Nuke `ImagePipeline`), GIFs, MP4s, MP3s, and PDFs/documents.
 public actor BlazeMediaPrefetchManager {
     public static let shared = BlazeMediaPrefetchManager()
@@ -60,17 +80,52 @@ public actor BlazeMediaPrefetchManager {
     }
 
     private var client: BlazeCDNClient?
+    private var policy: BlazePrefetchPolicy
+    private var connectivityMonitor: BlazeConnectivityMonitor?
+    private let isLowPowerModeProvider: @Sendable () -> Bool
     private var actionRegistry: [BlazePrefetchAction: [BlazePrefetchAsset]] = [:]
     private var didRunLaunchPrefetch = false
     private var activeTasks: [UUID: Task<BlazePrefetchReport, Never>] = [:]
 
-    public init(client: BlazeCDNClient? = nil) {
+    public init(
+        client: BlazeCDNClient? = nil,
+        policy: BlazePrefetchPolicy = .default,
+        connectivityMonitor: BlazeConnectivityMonitor? = nil
+    ) {
+        self.init(
+            client: client,
+            policy: policy,
+            connectivityMonitor: connectivityMonitor,
+            isLowPowerModeProvider: { ProcessInfo.processInfo.isLowPowerModeEnabled }
+        )
+    }
+
+    internal init(
+        client: BlazeCDNClient? = nil,
+        policy: BlazePrefetchPolicy = .default,
+        connectivityMonitor: BlazeConnectivityMonitor? = nil,
+        isLowPowerModeProvider: @escaping @Sendable () -> Bool
+    ) {
         self.client = client
+        self.policy = policy
+        self.connectivityMonitor = connectivityMonitor
+        self.isLowPowerModeProvider = isLowPowerModeProvider
     }
 
     /// Attaches the `BlazeCDNClient` instance used for executing prefetches.
     public func configure(with client: BlazeCDNClient) {
         self.client = client
+    }
+
+    /// Updates prefetch power/network constraint policies and optional connectivity monitor.
+    public func updatePolicy(
+        _ policy: BlazePrefetchPolicy,
+        connectivityMonitor: BlazeConnectivityMonitor? = nil
+    ) {
+        self.policy = policy
+        if let connectivityMonitor {
+            self.connectivityMonitor = connectivityMonitor
+        }
     }
 
     /// Registers CDN assets to be prefetched during app launch.
@@ -103,6 +158,9 @@ public actor BlazeMediaPrefetchManager {
             return BlazePrefetchReport(totalRequested: assets.count, succeeded: 0, failed: 0)
         }
         didRunLaunchPrefetch = true
+        if shouldSkipDueToPolicy() {
+            return BlazePrefetchReport(totalRequested: assets.count, succeeded: 0, failed: 0, skipped: assets.count)
+        }
         return await executePrefetch(assets, using: client, destination: destination, priority: priority)
     }
 
@@ -132,7 +190,22 @@ public actor BlazeMediaPrefetchManager {
                 failed: assets.isEmpty ? 0 : assets.count
             )
         }
+        if shouldSkipDueToPolicy() {
+            return BlazePrefetchReport(totalRequested: assets.count, succeeded: 0, failed: 0, skipped: assets.count)
+        }
         return await executePrefetch(assets, using: client, destination: destination, priority: priority)
+    }
+
+    private func shouldSkipDueToPolicy() -> Bool {
+        if policy.respectLowPowerMode && isLowPowerModeProvider() {
+            return true
+        }
+        if policy.respectConstrainedNetwork,
+           let status = connectivityMonitor?.currentStatus,
+           status.isConstrained {
+            return true
+        }
+        return false
     }
 
     private func executePrefetch(
@@ -256,6 +329,7 @@ public actor BlazeMediaPrefetchManager {
         cancelAllPrefetches()
         actionRegistry.removeAll()
         didRunLaunchPrefetch = false
+        policy = .default
     }
 
     /// Fire-and-forget nonisolated helper suitable for app launch hooks (`App.init` / `.task`).

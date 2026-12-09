@@ -8,6 +8,9 @@ public struct BlazeQueryBuilder: Sendable, Equatable {
     private static let allowedQueryComponentBytes = Set(
         "-./0123456789?ABCDEFGHIJKLMNOPQRSTUVWXYZ_abcdefghijklmnopqrstuvwxyz~".utf8
     )
+    private static let allowedPathSegmentBytes = Set(
+        "!$&'()*+,-./0123456789:;=@ABCDEFGHIJKLMNOPQRSTUVWXYZ_abcdefghijklmnopqrstuvwxyz~".utf8
+    )
 
     private var pathSegments: [String]
     private var items: [String: [String?]]
@@ -170,7 +173,8 @@ public struct BlazeQueryBuilder: Sendable, Equatable {
     }
 
     /// Applies the built path segments and sorted query parameters onto `baseURL` + `relativePath`.
-    /// Preserves `baseURL`'s path prefix, trailing slash intent, and non-overridden query parameters.
+    /// Preserves percent-encoded path segments (such as `%2F`), `baseURL`'s path prefix, trailing slash intent,
+    /// and non-overridden query parameters.
     public func buildURL(baseURL: URL, relativePath: String) throws -> URL {
         guard var baseComponents = URLComponents(url: baseURL, resolvingAgainstBaseURL: false) else {
             throw BlazeError.invalidURL(baseURL.absoluteString)
@@ -179,25 +183,25 @@ public struct BlazeQueryBuilder: Sendable, Equatable {
             throw BlazeError.invalidURL(relativePath)
         }
 
-        let baseSegments = baseComponents.path
+        let baseSegments = baseComponents.percentEncodedPath
             .split(separator: "/")
             .map(String.init)
-        let relativeSegments = relativeComponents.path
+        let relativeSegments = relativeComponents.percentEncodedPath
             .split(separator: "/")
             .map(String.init)
         let builderSegments = builtPathExtension
             .split(separator: "/")
-            .map(String.init)
+            .map { Self.escapePathSegment(String($0)) }
 
         let combinedSegments = baseSegments + relativeSegments + builderSegments
         if combinedSegments.isEmpty {
-            baseComponents.path = baseComponents.path.hasPrefix("/") ? "/" : ""
+            baseComponents.percentEncodedPath = baseComponents.percentEncodedPath.hasPrefix("/") ? "/" : ""
         } else {
             let preserveTrailingSlash = builderSegments.isEmpty && (
-                relativeComponents.path.hasSuffix("/") ||
-                (relativeComponents.path.isEmpty && baseComponents.path.hasSuffix("/"))
+                relativeComponents.percentEncodedPath.hasSuffix("/") ||
+                (relativeComponents.percentEncodedPath.isEmpty && baseComponents.percentEncodedPath.hasSuffix("/"))
             )
-            baseComponents.path = "/" + combinedSegments.joined(separator: "/") + (preserveTrailingSlash ? "/" : "")
+            baseComponents.percentEncodedPath = "/" + combinedSegments.joined(separator: "/") + (preserveTrailingSlash ? "/" : "")
         }
 
         var merged = BlazeQueryBuilder()
@@ -243,6 +247,19 @@ public struct BlazeQueryBuilder: Sendable, Equatable {
         encoded.reserveCapacity(string.utf8.count)
         for byte in string.utf8 {
             if allowedQueryComponentBytes.contains(byte) {
+                encoded.append(Character(UnicodeScalar(byte)))
+            } else {
+                encoded.append(String(format: "%%%02X", byte))
+            }
+        }
+        return encoded
+    }
+
+    private static func escapePathSegment(_ segment: String) -> String {
+        var encoded = ""
+        encoded.reserveCapacity(segment.utf8.count)
+        for byte in segment.utf8 {
+            if allowedPathSegmentBytes.contains(byte) {
                 encoded.append(Character(UnicodeScalar(byte)))
             } else {
                 encoded.append(String(format: "%%%02X", byte))

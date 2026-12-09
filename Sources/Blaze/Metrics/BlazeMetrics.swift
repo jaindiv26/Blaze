@@ -85,10 +85,14 @@ public struct BlazeAPIMetric: Sendable, Equatable, Codable, Identifiable {
     public let initTimeMs: Double
     /// Network round-trip latency across attempts (including retries and decompression).
     public let networkTimeMs: Double
+    /// Portion of `networkTimeMs` spent waiting in retry backoff or connectivity wait timers.
+    public let backoffWaitTimeMs: Double
     /// Time spent decoding/parsing the payload (`ZippyJSONDecoder` or `JSONDecoder`).
     public let parsingTimeMs: Double
     /// Time spent rendering the parsed data in the UI (populated via `recordRenderingTime` when tracked).
     public var renderingTimeMs: Double?
+    /// Indicates whether the response was served directly from the local API cache without network I/O.
+    public let isCacheHit: Bool
     /// Total time (`init + network + parsing + (rendering ?? 0)`).
     public var totalTimeMs: Double {
         initTimeMs + networkTimeMs + parsingTimeMs + (renderingTimeMs ?? 0)
@@ -107,8 +111,10 @@ public struct BlazeAPIMetric: Sendable, Equatable, Codable, Identifiable {
         outcome: Outcome,
         initTimeMs: Double,
         networkTimeMs: Double,
+        backoffWaitTimeMs: Double = 0,
         parsingTimeMs: Double,
         renderingTimeMs: Double? = nil,
+        isCacheHit: Bool = false,
         retryCount: Int,
         transport: BlazeTransportMetrics? = nil,
         timestamp: Date = Date()
@@ -121,8 +127,10 @@ public struct BlazeAPIMetric: Sendable, Equatable, Codable, Identifiable {
         self.outcome = outcome
         self.initTimeMs = initTimeMs
         self.networkTimeMs = networkTimeMs
+        self.backoffWaitTimeMs = backoffWaitTimeMs
         self.parsingTimeMs = parsingTimeMs
         self.renderingTimeMs = renderingTimeMs
+        self.isCacheHit = isCacheHit
         self.retryCount = retryCount
         self.transport = transport
         self.timestamp = timestamp
