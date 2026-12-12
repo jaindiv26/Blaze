@@ -149,6 +149,7 @@ public actor BlazeMetricTracker: BlazeMetricsTracking {
     private let sinks: [any BlazeMetricSink]
     private var recordedByID: [UUID: BlazeAPIMetric] = [:]
     private var orderedIDs: [UUID] = []
+    private var orderedHeadIndex: Int = 0
     private let maxStoredMetrics: Int
     private var continuations: [UUID: AsyncStream<BlazeAPIMetric>.Continuation] = [:]
 
@@ -209,12 +210,13 @@ public actor BlazeMetricTracker: BlazeMetricsTracking {
     }
 
     public func allMetrics() -> [BlazeAPIMetric] {
-        orderedIDs.compactMap { recordedByID[$0] }
+        orderedIDs[orderedHeadIndex...].compactMap { recordedByID[$0] }
     }
 
     public func clear() {
         recordedByID.removeAll()
         orderedIDs.removeAll()
+        orderedHeadIndex = 0
     }
 
     private func store(_ metric: BlazeAPIMetric) {
@@ -222,9 +224,14 @@ public actor BlazeMetricTracker: BlazeMetricsTracking {
             orderedIDs.append(metric.requestID)
         }
         recordedByID[metric.requestID] = metric
-        while orderedIDs.count > maxStoredMetrics {
-            let evicted = orderedIDs.removeFirst()
+        while (orderedIDs.count - orderedHeadIndex) > maxStoredMetrics {
+            let evicted = orderedIDs[orderedHeadIndex]
+            orderedHeadIndex += 1
             recordedByID.removeValue(forKey: evicted)
+        }
+        if orderedHeadIndex >= maxStoredMetrics && orderedHeadIndex * 2 >= orderedIDs.count {
+            orderedIDs.removeFirst(orderedHeadIndex)
+            orderedHeadIndex = 0
         }
     }
 

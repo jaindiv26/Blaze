@@ -138,13 +138,11 @@ public struct BlazeHeaders: Sendable, Equatable, Codable, ExpressibleByDictionar
     /// Applies isolated headers onto `urlRequest` using `setValue` for the first entry
     /// and `addValue` for subsequent repeated entries of the same header name.
     public func apply(to urlRequest: inout URLRequest) {
-        var seen = Set<String>()
-        for pair in sortedPairs {
-            let lower = pair.name.lowercased()
-            if seen.insert(lower).inserted {
-                urlRequest.setValue(pair.value, forHTTPHeaderField: pair.name)
-            } else {
-                urlRequest.addValue(pair.value, forHTTPHeaderField: pair.name)
+        for entries in storage.values {
+            guard let first = entries.first else { continue }
+            urlRequest.setValue(first.value, forHTTPHeaderField: first.originalName)
+            for entry in entries.dropFirst() {
+                urlRequest.addValue(entry.value, forHTTPHeaderField: entry.originalName)
             }
         }
     }

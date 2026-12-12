@@ -157,10 +157,10 @@ public actor BlazeMediaPrefetchManager {
         if didRunLaunchPrefetch && !force {
             return BlazePrefetchReport(totalRequested: assets.count, succeeded: 0, failed: 0)
         }
-        didRunLaunchPrefetch = true
         if shouldSkipDueToPolicy() {
             return BlazePrefetchReport(totalRequested: assets.count, succeeded: 0, failed: 0, skipped: assets.count)
         }
+        didRunLaunchPrefetch = true
         return await executePrefetch(assets, using: client, destination: destination, priority: priority)
     }
 
@@ -200,10 +200,11 @@ public actor BlazeMediaPrefetchManager {
         if policy.respectLowPowerMode && isLowPowerModeProvider() {
             return true
         }
-        if policy.respectConstrainedNetwork,
-           let status = connectivityMonitor?.currentStatus,
-           status.isConstrained {
-            return true
+        if policy.respectConstrainedNetwork {
+            let status = connectivityMonitor?.currentStatus ?? BlazeSharedPathMonitor.shared.currentStatus
+            if status.isConstrained {
+                return true
+            }
         }
         return false
     }
@@ -216,7 +217,32 @@ public actor BlazeMediaPrefetchManager {
     ) async -> BlazePrefetchReport {
         let maxConcurrent = max(1, client.configuration.maxConcurrentPrefetches)
         let taskID = UUID()
-        let task = Task.detached(priority: priority.taskPriority) { () -> BlazePrefetchReport in
+        let task = Self.launchPrefetchTask(
+            assets: assets,
+            client: client,
+            destination: destination,
+            priority: priority,
+            maxConcurrent: maxConcurrent
+        )
+
+        activeTasks[taskID] = task
+        defer { activeTasks.removeValue(forKey: taskID) }
+
+        return await withTaskCancellationHandler {
+            await task.value
+        } onCancel: {
+            task.cancel()
+        }
+    }
+
+    nonisolated private static func launchPrefetchTask(
+        assets: [BlazePrefetchAsset],
+        client: BlazeCDNClient,
+        destination: BlazePrefetchDestination,
+        priority: BlazeExecutionPriority,
+        maxConcurrent: Int
+    ) -> Task<BlazePrefetchReport, Never> {
+        Task(priority: priority.taskPriority) {
             var workItems: [ResolvedPrefetchItem] = []
 
             for asset in assets {
@@ -272,15 +298,6 @@ public actor BlazeMediaPrefetchManager {
                 succeeded: succeeded,
                 failed: failed
             )
-        }
-
-        activeTasks[taskID] = task
-        defer { activeTasks.removeValue(forKey: taskID) }
-
-        return await withTaskCancellationHandler {
-            await task.value
-        } onCancel: {
-            task.cancel()
         }
     }
 
@@ -369,7 +386,7 @@ public actor BlazeMediaPrefetchManager {
         destination: BlazePrefetchDestination = .diskCache,
         priority: BlazeExecutionPriority = .background
     ) -> Task<BlazePrefetchReport, Never> {
-        Task.detached(priority: priority.taskPriority) {
+        Task(priority: priority.taskPriority) {
             await self.runAppLaunchPrefetch(force: force, destination: destination, priority: priority)
         }
     }
@@ -381,7 +398,7 @@ public actor BlazeMediaPrefetchManager {
         destination: BlazePrefetchDestination = .memoryCache,
         priority: BlazeExecutionPriority = .utility
     ) -> Task<BlazePrefetchReport, Never> {
-        Task.detached(priority: priority.taskPriority) {
+        Task(priority: priority.taskPriority) {
             await self.triggerActionPrefetch(for: action, destination: destination, priority: priority)
         }
     }

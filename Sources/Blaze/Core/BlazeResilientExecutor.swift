@@ -3,6 +3,13 @@ import os
 
 /// Shared runtime helpers DRY-consolidated across `BlazeClient`, `BlazeCDNClient`, and `BlazeResilientExecutor`.
 internal enum BlazeRuntimeSupport {
+    private static let hexAlphabet: [UInt8] = Array("0123456789abcdef".utf8)
+    private static let ioQueue = DispatchQueue(
+        label: "com.blaze.runtime.io",
+        qos: .utility,
+        attributes: .concurrent
+    )
+
     static func targetEndpoint(for request: URLRequest?, fallbackBaseURL: URL) -> (url: URL, host: String, path: String) {
         let url = request?.url ?? fallbackBaseURL
         return (url, url.host ?? "", url.path)
@@ -19,6 +26,59 @@ internal enum BlazeRuntimeSupport {
     static func diskEntryAttributes(for url: URL) -> (size: Int, modifiedAt: Date) {
         let values = try? url.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
         return (values?.fileSize ?? 0, values?.contentModificationDate ?? .distantPast)
+    }
+
+    static func sha256Hex(_ digestBytes: some Sequence<UInt8>) -> String {
+        var utf8: [UInt8] = []
+        utf8.reserveCapacity(64)
+        for byte in digestBytes {
+            utf8.append(hexAlphabet[Int(byte >> 4)])
+            utf8.append(hexAlphabet[Int(byte & 0x0F)])
+        }
+        return String(decoding: utf8, as: UTF8.self)
+    }
+
+    /// Offloads blocking file I/O or CPU-bound compression off Swift Concurrency's cooperative thread pool.
+    static func offloadIO<T: Sendable>(_ work: @escaping @Sendable () throws -> T) async throws -> T {
+        try await withCheckedThrowingContinuation { continuation in
+            ioQueue.async {
+                do {
+                    continuation.resume(returning: try work())
+                } catch {
+                    continuation.resume(throwing: error)
+                }
+            }
+        }
+    }
+
+    /// Re-resolves a persisted sandbox `file://` URL across iOS container UUID rotations when possible.
+    static func reresolvedContainerFileURL(_ url: URL, fileManager: FileManager = .default) -> URL {
+        guard url.isFileURL else { return url }
+        let path = url.path
+        let candidates: [(FileManager.SearchPathDirectory, URL?)] = [
+            (.documentDirectory, fileManager.urls(for: .documentDirectory, in: .userDomainMask).first),
+            (.applicationSupportDirectory, fileManager.urls(for: .applicationSupportDirectory, in: .userDomainMask).first),
+            (.cachesDirectory, fileManager.urls(for: .cachesDirectory, in: .userDomainMask).first)
+        ]
+        for (dir, currentRoot) in candidates {
+            guard let currentRoot else { continue }
+            let marker: String
+            switch dir {
+            case .documentDirectory: marker = "/Documents/"
+            case .applicationSupportDirectory: marker = "/Library/Application Support/"
+            case .cachesDirectory: marker = "/Library/Caches/"
+            default: continue
+            }
+            if let range = path.range(of: marker) {
+                let relative = String(path[range.upperBound...])
+                return currentRoot.appendingPathComponent(relative)
+            }
+        }
+        if let range = path.range(of: "/tmp/") {
+            let relative = String(path[range.upperBound...])
+            return fileManager.temporaryDirectory.appendingPathComponent(relative)
+        }
+        return url
     }
 
     static func resolvesHTTP3Capable(
@@ -41,13 +101,15 @@ internal enum BlazeAttemptOutcome<Output: Sendable>: Sendable {
         Output,
         statusCode: Int,
         headers: BlazeHeaders,
-        metrics: URLSessionTaskMetrics?
+        metrics: URLSessionTaskMetrics?,
+        finalURL: URL? = nil
     )
     case httpStatus(
         statusCode: Int,
         headers: BlazeHeaders,
         bodyData: Data?,
-        metrics: URLSessionTaskMetrics?
+        metrics: URLSessionTaskMetrics?,
+        finalURL: URL? = nil
     )
 }
 
@@ -146,6 +208,11 @@ internal struct BlazeResilientFailure: Error, Sendable {
 /// `OSSignposter` intervals, and connectivity-aware retries across both `BlazeClient` and `BlazeCDNClient`.
 internal struct BlazeResilientExecutor: Sendable {
     private static let signposter = OSSignposter(subsystem: "com.blaze.networking", category: "Requests")
+    private static let deadlineQueue = DispatchQueue(
+        label: "com.blaze.executor.deadline",
+        qos: .utility,
+        attributes: .concurrent
+    )
 
     let baseURL: URL
     let exponentialBackoffPolicy: BlazeExponentialBackoffPolicy?
@@ -243,6 +310,22 @@ internal struct BlazeResilientExecutor: Sendable {
         }
     }
 
+    private final class DeadlineTimerBox: @unchecked Sendable {
+        private let workItem: DispatchWorkItem
+
+        init(_ block: @escaping @Sendable () -> Void) {
+            self.workItem = DispatchWorkItem(block: block)
+        }
+
+        func schedule(on queue: DispatchQueue, after seconds: TimeInterval) {
+            queue.asyncAfter(deadline: .now() + seconds, execute: workItem)
+        }
+
+        func cancel() {
+            workItem.cancel()
+        }
+    }
+
     private func performWithDeadline<Output: Sendable>(
         _ adaptedRequest: URLRequest,
         deadline: ContinuousClock.Instant?,
@@ -255,19 +338,37 @@ internal struct BlazeResilientExecutor: Sendable {
         guard remaining > .zero else {
             throw BlazeError.networkFailure(URLError(.timedOut))
         }
-        return try await withThrowingTaskGroup(of: BlazeAttemptOutcome<Output>.self) { group in
-            group.addTask {
-                try await performAttempt(adaptedRequest)
+        let remainingSeconds = max(
+            0.001,
+            Double(remaining.components.seconds) + Double(remaining.components.attoseconds) / 1_000_000_000_000_000_000.0
+        )
+        let didTimeout = BlazeLock(false)
+        let attemptTask = Task {
+            try await performAttempt(adaptedRequest)
+        }
+        let timerBox = DeadlineTimerBox {
+            didTimeout.setValue(true)
+            attemptTask.cancel()
+        }
+        timerBox.schedule(on: Self.deadlineQueue, after: remainingSeconds)
+        return try await withTaskCancellationHandler {
+            do {
+                let outcome = try await attemptTask.value
+                timerBox.cancel()
+                if didTimeout.value {
+                    throw BlazeError.networkFailure(URLError(.timedOut))
+                }
+                return outcome
+            } catch {
+                timerBox.cancel()
+                if didTimeout.value {
+                    throw BlazeError.networkFailure(URLError(.timedOut))
+                }
+                throw error
             }
-            group.addTask {
-                try await Task.sleep(for: remaining)
-                throw BlazeError.networkFailure(URLError(.timedOut))
-            }
-            defer { group.cancelAll() }
-            guard let first = try await group.next() else {
-                throw BlazeError.networkFailure(URLError(.timedOut))
-            }
-            return first
+        } onCancel: {
+            timerBox.cancel()
+            attemptTask.cancel()
         }
     }
 
@@ -275,6 +376,7 @@ internal struct BlazeResilientExecutor: Sendable {
         requestID: UUID,
         method: BlazeHTTPMethod,
         baseRequest: URLRequest,
+        preAdaptedInitialRequest: URLRequest? = nil,
         allowsRetry: Bool,
         allow304: Bool,
         captureBackendErrorBody: Bool,
@@ -312,27 +414,31 @@ internal struct BlazeResilientExecutor: Sendable {
             )
 
             let adaptedRequest: URLRequest
-            do {
-                adaptedRequest = try await adaptRequest(
-                    baseRequest,
-                    requestID: requestID,
-                    method: method,
-                    attempt: latestAttempt,
-                    additionalAdapters: additionalAdapters
-                )
-            } catch {
-                let detailed = BlazeError.classifyDetailed(error)
-                throw BlazeResilientFailure(
-                    error: detailed.error,
-                    underlyingErrorInfo: detailed.underlyingInfo,
-                    retryCount: totalRetries,
-                    networkTimeMs: networkStart.duration(to: .now).milliseconds,
-                    backoffWaitTimeMs: backoffWaitTimeMs,
-                    transport: lastTransport,
-                    context: preAdaptContext,
-                    host: initialEndpoint.host,
-                    path: initialEndpoint.path
-                )
+            if latestAttempt == 0, let preAdaptedInitialRequest {
+                adaptedRequest = preAdaptedInitialRequest
+            } else {
+                do {
+                    adaptedRequest = try await adaptRequest(
+                        baseRequest,
+                        requestID: requestID,
+                        method: method,
+                        attempt: latestAttempt,
+                        additionalAdapters: additionalAdapters
+                    )
+                } catch {
+                    let detailed = BlazeError.classifyDetailed(error)
+                    throw BlazeResilientFailure(
+                        error: detailed.error,
+                        underlyingErrorInfo: detailed.underlyingInfo,
+                        retryCount: totalRetries,
+                        networkTimeMs: networkStart.duration(to: .now).milliseconds,
+                        backoffWaitTimeMs: backoffWaitTimeMs,
+                        transport: lastTransport,
+                        context: preAdaptContext,
+                        host: initialEndpoint.host,
+                        path: initialEndpoint.path
+                    )
+                }
             }
 
             let resolvedHeaders = BlazeHeaderExtractor.extract(from: adaptedRequest.allHTTPHeaderFields)
@@ -382,7 +488,7 @@ internal struct BlazeResilientExecutor: Sendable {
                 }
 
                 switch attemptOutcome {
-                case .success(let output, let statusCode, let responseHeaders, let rawMetrics):
+                case .success(let output, let statusCode, let responseHeaders, let rawMetrics, let responseURL):
                     await notifyDidReceiveResponse(
                         statusCode: statusCode,
                         headers: responseHeaders,
@@ -403,11 +509,11 @@ internal struct BlazeResilientExecutor: Sendable {
                         networkTimeMs: networkStart.duration(to: .now).milliseconds,
                         backoffWaitTimeMs: backoffWaitTimeMs,
                         lastContext: context,
-                        finalURL: targetEndpoint.url,
+                        finalURL: responseURL ?? targetEndpoint.url,
                         finalHeaders: resolvedHeaders
                     )
 
-                case .httpStatus(let statusCode, let responseHeaders, let bodyData, let rawMetrics):
+                case .httpStatus(let statusCode, let responseHeaders, let bodyData, let rawMetrics, let responseURL):
                     await notifyDidReceiveResponse(
                         statusCode: statusCode,
                         headers: responseHeaders,
@@ -431,7 +537,7 @@ internal struct BlazeResilientExecutor: Sendable {
                             networkTimeMs: networkStart.duration(to: .now).milliseconds,
                             backoffWaitTimeMs: backoffWaitTimeMs,
                             lastContext: context,
-                            finalURL: targetEndpoint.url,
+                            finalURL: responseURL ?? targetEndpoint.url,
                             finalHeaders: resolvedHeaders
                         )
                     }
@@ -606,6 +712,256 @@ internal struct BlazeResilientExecutor: Sendable {
             }
         }
         throw CancellationError()
+    }
+
+    func executeStream(
+        requestID: UUID,
+        method: BlazeHTTPMethod,
+        baseRequest: URLRequest,
+        allowsRetry: Bool,
+        initMs: Double,
+        additionalAdapters: [any BlazeRequestAdapter] = [],
+        additionalInterceptors: [any BlazeInterceptor] = [],
+        runStreamAttempt: @escaping @Sendable (
+            _ adaptedRequest: URLRequest,
+            _ context: BlazeInterceptorRequestContext,
+            _ effectiveInterceptors: [any BlazeInterceptor],
+            _ markYielded: @escaping @Sendable () -> Void
+        ) async throws -> Int
+    ) async throws {
+        let effectiveInterceptors = additionalInterceptors.isEmpty ? interceptors : (interceptors + additionalInterceptors)
+        var host = baseURL.host ?? ""
+        var path = baseRequest.url?.path ?? ""
+        var requestContext: BlazeInterceptorRequestContext?
+        var networkStart = ContinuousClock.now
+        var backoffWaitTimeMs = 0.0
+        var totalRetries = 0
+        var networkRetryCount = 0
+        var backendRetryCount = 0
+        var authRefreshCount = 0
+        var attempt = 0
+        var passedBreakerCheck = false
+        var acquiredRateLimit = false
+        let hasYieldedLock = BlazeLock(false)
+        let markYielded: @Sendable () -> Void = { hasYieldedLock.setValue(true) }
+
+        do {
+            while !Task.isCancelled {
+                let seenAuthGeneration = await authCoordinator.currentGeneration
+                let adapted = try await adaptRequest(
+                    baseRequest,
+                    requestID: requestID,
+                    method: method,
+                    attempt: attempt,
+                    additionalAdapters: additionalAdapters
+                )
+
+                let endpoint = BlazeRuntimeSupport.targetEndpoint(for: adapted, fallbackBaseURL: baseURL)
+                host = endpoint.host
+                path = endpoint.path
+                let adaptedHeaders = BlazeHeaderExtractor.extract(from: adapted.allHTTPHeaderFields)
+                let ctx = BlazeInterceptorRequestContext(
+                    requestID: requestID,
+                    method: method,
+                    url: endpoint.url,
+                    headers: adaptedHeaders,
+                    attempt: attempt,
+                    redactedQueryKeys: redactedQueryParameters
+                )
+                requestContext = ctx
+
+                for interceptor in effectiveInterceptors {
+                    await interceptor.didAdaptRequest(context: ctx)
+                    await interceptor.willSend(context: ctx)
+                }
+
+                passedBreakerCheck = false
+                acquiredRateLimit = false
+
+                do {
+                    if let breaker = circuitBreaker, !host.isEmpty {
+                        try await breaker.checkAvailability(for: host)
+                        passedBreakerCheck = true
+                    }
+                    if let limiter = rateLimiter, !host.isEmpty {
+                        try await limiter.acquire(host: host)
+                        acquiredRateLimit = true
+                    }
+
+                    try Task.checkCancellation()
+                    if attempt == 0 {
+                        networkStart = ContinuousClock.now
+                    }
+
+                    let statusCode = try await runStreamAttempt(adapted, ctx, effectiveInterceptors, markYielded)
+                    let networkMs = networkStart.duration(to: .now).milliseconds
+                    if acquiredRateLimit, let limiter = rateLimiter, !host.isEmpty {
+                        await limiter.release(host: host)
+                        acquiredRateLimit = false
+                    }
+                    if let breaker = circuitBreaker, !host.isEmpty {
+                        await breaker.recordSuccess(for: host)
+                    }
+                    _ = await recordSuccess(
+                        requestID: requestID,
+                        method: method,
+                        host: host,
+                        path: path,
+                        statusCode: statusCode,
+                        initMs: initMs,
+                        networkMs: networkMs,
+                        backoffWaitMs: backoffWaitTimeMs,
+                        parsingMs: 0,
+                        retryCount: totalRetries,
+                        transport: nil,
+                        context: ctx,
+                        additionalInterceptors: additionalInterceptors
+                    )
+                    return
+                } catch {
+                    if acquiredRateLimit, let limiter = rateLimiter, !host.isEmpty {
+                        await limiter.release(host: host)
+                        acquiredRateLimit = false
+                    }
+
+                    let classified = BlazeError.classify(error)
+
+                    if !hasYieldedLock.value {
+                        if case .backendFailure(let statusCode, let responseHeaders, let bodyData) = classified {
+                            if let authHandler = authRefreshHandler,
+                               authRefreshCount == 0,
+                               authHandler.shouldAttemptRefresh(
+                                   statusCode: statusCode,
+                                   headers: responseHeaders,
+                                   responseData: bodyData,
+                                   attempt: authRefreshCount
+                               ) {
+                                if let breaker = circuitBreaker, !host.isEmpty, passedBreakerCheck {
+                                    await breaker.releaseProbe(for: host)
+                                }
+                                authRefreshCount += 1
+                                attempt += 1
+                                try await authCoordinator.refreshIfNeeded(
+                                    using: authHandler,
+                                    seenGeneration: seenAuthGeneration
+                                )
+                                continue
+                            }
+
+                            if allowsRetry,
+                               let backoff = exponentialBackoffPolicy,
+                               backoff.shouldRetry(statusCode: statusCode, currentAttempt: backendRetryCount),
+                               maxTotalRetries.map({ totalRetries < $0 }) ?? true {
+                                let waitSeconds = backoff.delay(
+                                    forRetryAttempt: backendRetryCount,
+                                    retryAfterHeader: responseHeaders["Retry-After"]
+                                )
+                                if let breaker = circuitBreaker, !host.isEmpty, passedBreakerCheck {
+                                    await breaker.releaseProbe(for: host)
+                                }
+                                for interceptor in effectiveInterceptors {
+                                    await interceptor.willRetry(
+                                        context: ctx,
+                                        error: classified,
+                                        nextAttempt: attempt + 1,
+                                        delaySeconds: waitSeconds
+                                    )
+                                }
+                                backendRetryCount += 1
+                                totalRetries += 1
+                                attempt += 1
+                                if waitSeconds > 0 {
+                                    let waitStart = ContinuousClock.now
+                                    try await Task.sleep(for: .seconds(waitSeconds))
+                                    backoffWaitTimeMs += waitStart.duration(to: .now).milliseconds
+                                }
+                                continue
+                            }
+                        } else if case .networkFailure(let urlError) = classified,
+                                  allowsRetry,
+                                  let networkRetry = networkRetryPolicy,
+                                  networkRetry.shouldRetry(error: urlError, currentAttempt: networkRetryCount),
+                                  maxTotalRetries.map({ totalRetries < $0 }) ?? true {
+                            let waitSeconds = (urlError.code == .notConnectedToInternet && networkRetry.waitForConnectivityBeforeRetry)
+                                ? 0
+                                : networkRetry.delay
+                            if let breaker = circuitBreaker, !host.isEmpty, passedBreakerCheck {
+                                await breaker.releaseProbe(for: host)
+                            }
+                            for interceptor in effectiveInterceptors {
+                                await interceptor.willRetry(
+                                    context: ctx,
+                                    error: classified,
+                                    nextAttempt: attempt + 1,
+                                    delaySeconds: waitSeconds
+                                )
+                            }
+                            networkRetryCount += 1
+                            totalRetries += 1
+                            attempt += 1
+                            let waitStart = ContinuousClock.now
+                            if urlError.code == .notConnectedToInternet && networkRetry.waitForConnectivityBeforeRetry {
+                                try await BlazeConnectivityWaiter.waitUntilReachable(timeout: networkRetry.connectivityWaitTimeout)
+                            } else if waitSeconds > 0 {
+                                try await Task.sleep(for: .seconds(waitSeconds))
+                            }
+                            backoffWaitTimeMs += waitStart.duration(to: .now).milliseconds
+                            continue
+                        }
+                    }
+                    throw classified
+                }
+            }
+            throw BlazeError.cancelled
+        } catch {
+            let detailed = BlazeError.classifyDetailed(error)
+            let classified = detailed.error
+            let networkMs = networkStart.duration(to: .now).milliseconds
+            if acquiredRateLimit, let limiter = rateLimiter, !host.isEmpty {
+                await limiter.release(host: host)
+            }
+            if let breaker = circuitBreaker, !host.isEmpty, passedBreakerCheck {
+                if case .backendFailure(let statusCode, _, _) = classified {
+                    await breaker.recordFailure(for: host, statusCode: statusCode)
+                } else if case .networkFailure(let urlError) = classified {
+                    let isOffline =
+                        urlError.code == .notConnectedToInternet ||
+                        urlError.code == .internationalRoamingOff ||
+                        urlError.code == .dataNotAllowed
+                    if isOffline {
+                        await breaker.releaseProbe(for: host)
+                    } else {
+                        await breaker.recordFailure(for: host, statusCode: nil)
+                    }
+                } else {
+                    await breaker.releaseProbe(for: host)
+                }
+            }
+            let fallbackCtx = requestContext ?? BlazeInterceptorRequestContext(
+                requestID: requestID,
+                method: method,
+                url: baseRequest.url ?? baseURL,
+                headers: BlazeHeaderExtractor.extract(from: baseRequest.allHTTPHeaderFields),
+                attempt: attempt,
+                redactedQueryKeys: redactedQueryParameters
+            )
+            await recordFailure(
+                context: fallbackCtx,
+                error: classified,
+                underlyingErrorInfo: detailed.underlyingInfo,
+                initMs: initMs,
+                networkMs: networkMs,
+                backoffWaitMs: backoffWaitTimeMs,
+                parsingMs: 0,
+                retryCount: totalRetries,
+                transport: nil,
+                host: host,
+                path: path,
+                method: method,
+                additionalInterceptors: additionalInterceptors
+            )
+            throw classified
+        }
     }
 
     func recordSuccess(

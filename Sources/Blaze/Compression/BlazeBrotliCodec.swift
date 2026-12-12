@@ -60,10 +60,15 @@ public final class BlazeStreamingDecompressor {
     public func finalize() throws -> Data {
         guard let filter else { return Data() }
         do {
+            if algorithm == .deflate && !gzipHeaderState.zlibHeaderBuffer.isEmpty {
+                let pending = gzipHeaderState.zlibHeaderBuffer
+                gzipHeaderState.zlibHeaderBuffer.removeAll(keepingCapacity: false)
+                try filter.write(pending)
+            }
             try filter.finalize()
         } catch {
-            if algorithm == .gzip && !gzipHeaderState.footerTrimmed {
-                // Trailer bytes (8-byte CRC32 + ISIZE) fed into zlib may cause end-of-stream notice; ignore only if header finished.
+            if (algorithm == .gzip || algorithm == .deflate) && !gzipHeaderState.footerTrimmed {
+                // Trailer bytes (CRC32/ISIZE or Adler-32) fed into zlib may cause end-of-stream notice; ignore only if header finished.
             } else {
                 throw BlazeError.compressionFailed("Streaming \(algorithm) finalize failed: \(error.localizedDescription)")
             }
@@ -81,26 +86,73 @@ public final class BlazeStreamingDecompressor {
         var headerBytes: [UInt8] = []
         var flags: UInt8 = 0
         var checkedZlibHeader = false
+        var hasZlibWrapper = false
+        var zlibHeaderBuffer = Data()
         var footerTrimmed = false
         var trailingBuffer = Data()
 
         mutating func stripZlibHeaderIfNeeded(_ chunk: Data) -> Data {
-            guard !checkedZlibHeader, chunk.count >= 2 else { return chunk }
-            checkedZlibHeader = true
-            let cmf = chunk[chunk.startIndex]
-            let flg = chunk[chunk.startIndex + 1]
-            if (cmf & 0x0F) == 8 && (Int(cmf) * 256 + Int(flg)) % 31 == 0 {
-                let headerLen = (flg & 0x20) != 0 ? 6 : 2
-                if chunk.count > headerLen {
-                    return chunk.dropFirst(headerLen)
-                }
+            if checkedZlibHeader {
+                guard hasZlibWrapper else { return chunk }
+                return trimTrailingBytes(chunk, count: 4)
             }
-            return chunk
+
+            zlibHeaderBuffer.append(chunk)
+            guard zlibHeaderBuffer.count >= 2 else {
+                return Data()
+            }
+
+            let b0 = zlibHeaderBuffer[zlibHeaderBuffer.startIndex]
+            let b1 = zlibHeaderBuffer[zlibHeaderBuffer.startIndex + 1]
+            let isValidZlibHeader = (b0 & 0x0F) == 8 && (Int(b0) * 256 + Int(b1)) % 31 == 0
+            if isValidZlibHeader {
+                let headerLen = (b1 & 0x20) != 0 ? 6 : 2
+                guard zlibHeaderBuffer.count >= headerLen else {
+                    return Data()
+                }
+                checkedZlibHeader = true
+                hasZlibWrapper = true
+                let remaining = Data(zlibHeaderBuffer.dropFirst(headerLen))
+                zlibHeaderBuffer.removeAll(keepingCapacity: false)
+                return trimTrailingBytes(remaining, count: 4)
+            } else {
+                checkedZlibHeader = true
+                hasZlibWrapper = false
+                let raw = zlibHeaderBuffer
+                zlibHeaderBuffer.removeAll(keepingCapacity: false)
+                return raw
+            }
+        }
+
+        private mutating func trimTrailingBytes(_ chunk: Data, count trailerLength: Int) -> Data {
+            guard !chunk.isEmpty else { return Data() }
+            if trailingBuffer.isEmpty && chunk.count > trailerLength {
+                let splitIndex = chunk.index(chunk.endIndex, offsetBy: -trailerLength)
+                trailingBuffer.append(chunk[splitIndex...])
+                footerTrimmed = true
+                return Data(chunk[..<splitIndex])
+            }
+            trailingBuffer.append(chunk)
+            guard trailingBuffer.count > trailerLength else {
+                return Data()
+            }
+            let readyCount = trailingBuffer.count - trailerLength
+            let out = Data(trailingBuffer.prefix(readyCount))
+            trailingBuffer = Data(trailingBuffer.suffix(trailerLength))
+            footerTrimmed = true
+            return out
         }
 
         mutating func consume(_ chunk: Data) throws -> Data {
-            var bodyBytes = Data()
-            for byte in chunk {
+            guard !chunk.isEmpty else { return Data() }
+            if case .body = phase {
+                return trimTrailingBytes(chunk, count: 8)
+            }
+
+            var bodyStartIndex: Data.Index?
+            var idx = chunk.startIndex
+            headerLoop: while idx < chunk.endIndex {
+                let byte = chunk[idx]
                 switch phase {
                 case .magicAndFixed:
                     headerBytes.append(byte)
@@ -110,6 +162,10 @@ public final class BlazeStreamingDecompressor {
                         }
                         flags = headerBytes[3]
                         advanceNextFlagPhase(after: .magicAndFixed)
+                        if case .body = phase {
+                            bodyStartIndex = chunk.index(after: idx)
+                            break headerLoop
+                        }
                     }
                 case .fextraLen1:
                     headerBytes.append(byte)
@@ -121,32 +177,54 @@ public final class BlazeStreamingDecompressor {
                         phase = .fextraBody(len)
                     } else {
                         advanceNextFlagPhase(after: .fextraLen2)
+                        if case .body = phase {
+                            bodyStartIndex = chunk.index(after: idx)
+                            break headerLoop
+                        }
                     }
                 case .fextraBody(let remaining):
                     if remaining - 1 > 0 {
                         phase = .fextraBody(remaining - 1)
                     } else {
                         advanceNextFlagPhase(after: .fextraBody(0))
+                        if case .body = phase {
+                            bodyStartIndex = chunk.index(after: idx)
+                            break headerLoop
+                        }
                     }
                 case .fname:
-                    if byte == 0 { advanceNextFlagPhase(after: .fname) }
+                    if byte == 0 {
+                        advanceNextFlagPhase(after: .fname)
+                        if case .body = phase {
+                            bodyStartIndex = chunk.index(after: idx)
+                            break headerLoop
+                        }
+                    }
                 case .fcomment:
-                    if byte == 0 { advanceNextFlagPhase(after: .fcomment) }
+                    if byte == 0 {
+                        advanceNextFlagPhase(after: .fcomment)
+                        if case .body = phase {
+                            bodyStartIndex = chunk.index(after: idx)
+                            break headerLoop
+                        }
+                    }
                 case .fcrc1:
                     phase = .fcrc2
                 case .fcrc2:
                     phase = .body
+                    bodyStartIndex = chunk.index(after: idx)
+                    break headerLoop
                 case .body:
-                    trailingBuffer.append(byte)
-                    if trailingBuffer.count > 8 {
-                        let readyCount = trailingBuffer.count - 8
-                        bodyBytes.append(trailingBuffer.prefix(readyCount))
-                        trailingBuffer.removeFirst(readyCount)
-                        footerTrimmed = true
-                    }
+                    bodyStartIndex = idx
+                    break headerLoop
                 }
+                idx = chunk.index(after: idx)
             }
-            return bodyBytes
+
+            if let bodyStartIndex, bodyStartIndex < chunk.endIndex {
+                return trimTrailingBytes(Data(chunk[bodyStartIndex...]), count: 8)
+            }
+            return Data()
         }
 
         private mutating func advanceNextFlagPhase(after current: Phase) {
@@ -305,14 +383,25 @@ public enum BlazeBrotliCodec: Sendable {
             return data
         }
         let tokens = encodingTokens(from: contentEncoding)
-
-        if tokens.contains("br") || tokens.contains("brotli") {
-            return try decompress(data, maxDecompressedSize: maxDecompressedSize)
+        var current = data
+        // Apply encodings in reverse order per HTTP RFC 9110 §8.4.
+        for token in tokens.reversed() {
+            switch token {
+            case "br", "brotli":
+                current = try decompress(current, maxDecompressedSize: maxDecompressedSize)
+            case "gzip", "x-gzip":
+                if current.starts(with: [0x1F, 0x8B]) {
+                    current = try decompressGzip(current, maxDecompressedSize: maxDecompressedSize)
+                }
+            case "deflate":
+                current = try decompressDeflate(current, maxDecompressedSize: maxDecompressedSize)
+            case "identity":
+                continue
+            default:
+                continue
+            }
         }
-        if tokens.contains("gzip") && data.starts(with: [0x1F, 0x8B]) {
-            return try decompressGzip(data, maxDecompressedSize: maxDecompressedSize)
-        }
-        return data
+        return current
     }
 
     private static func stripGzipEnvelope(_ data: Data) throws -> Data {

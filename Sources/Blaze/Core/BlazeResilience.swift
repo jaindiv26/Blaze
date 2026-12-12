@@ -386,6 +386,75 @@ public struct BlazeConnectivityStatus: Sendable, Equatable {
     )
 }
 
+/// Single process-wide `NWPathMonitor` shared across `BlazeConnectivityMonitor`, `BlazeConnectivityWaiter`,
+/// `BlazeUserAgentProvider`, `BlazeWebSocketClient`, and `BlazeMediaPrefetchManager`.
+internal final class BlazeSharedPathMonitor: @unchecked Sendable {
+    static let shared = BlazeSharedPathMonitor()
+
+    private let queue = DispatchQueue(label: "com.blaze.shared.nwpath", qos: .utility)
+    private let lock = BlazeLock<(
+        started: Bool,
+        status: BlazeConnectivityStatus,
+        listeners: [UUID: @Sendable (BlazeConnectivityStatus) -> Void]
+    )>((false, .unknown, [:]))
+    private var monitor: NWPathMonitor?
+
+    private init() {}
+
+    var currentStatus: BlazeConnectivityStatus {
+        ensureStarted()
+        return lock.value.status
+    }
+
+    func ensureStarted() {
+        let shouldStart = lock.withLock { state -> Bool in
+            guard !state.started else { return false }
+            state.started = true
+            return true
+        }
+        guard shouldStart else { return }
+
+        let nwMonitor = NWPathMonitor()
+        nwMonitor.pathUpdateHandler = { [weak self] path in
+            guard let self else { return }
+            let next = BlazeConnectivityStatus(path: path)
+            let listeners = self.lock.withLock { state -> [@Sendable (BlazeConnectivityStatus) -> Void] in
+                state.status = next
+                return Array(state.listeners.values)
+            }
+            for listener in listeners {
+                listener(next)
+            }
+        }
+        lock.withLock { _ in
+            self.monitor = nwMonitor
+        }
+        nwMonitor.start(queue: queue)
+    }
+
+    func addListener(
+        deliverCurrent: Bool = true,
+        _ listener: @escaping @Sendable (BlazeConnectivityStatus) -> Void
+    ) -> UUID {
+        ensureStarted()
+        let id = UUID()
+        let current = lock.withLock { state -> BlazeConnectivityStatus in
+            state.listeners[id] = listener
+            return state.status
+        }
+        if deliverCurrent {
+            listener(current)
+        }
+        return id
+    }
+
+    func removeListener(id: UUID) {
+        lock.withLock { state in
+            _ = state.listeners.removeValue(forKey: id)
+        }
+    }
+}
+
 /// Public observable connectivity monitor streaming live `NWPathMonitor` transitions.
 public final class BlazeConnectivityMonitor: @unchecked Sendable {
     private enum LifecycleState: Sendable {
@@ -394,13 +463,10 @@ public final class BlazeConnectivityMonitor: @unchecked Sendable {
         case stopped
     }
 
-    private let monitor: NWPathMonitor
-    private let queue = DispatchQueue(label: "com.blaze.connectivity.monitor", qos: .utility)
-    private let stateLock = BlazeLock<(lifecycle: LifecycleState, status: BlazeConnectivityStatus)>((.idle, .unknown))
+    private let stateLock = BlazeLock<(lifecycle: LifecycleState, status: BlazeConnectivityStatus, listenerID: UUID?)>((.idle, .unknown, nil))
     private let continuationsLock = BlazeLock<[UUID: AsyncStream<BlazeConnectivityStatus>.Continuation]>([:])
 
     public init(startImmediately: Bool = true) {
-        self.monitor = NWPathMonitor()
         if startImmediately {
             start()
         }
@@ -422,10 +488,17 @@ public final class BlazeConnectivityMonitor: @unchecked Sendable {
         }
         guard shouldStart else { return }
 
-        monitor.pathUpdateHandler = { [weak self] path in
-            self?.applyStatus(BlazeConnectivityStatus(path: path))
+        let token = BlazeSharedPathMonitor.shared.addListener(deliverCurrent: true) { [weak self] status in
+            self?.applyStatus(status)
         }
-        monitor.start(queue: queue)
+        let stillRunning = stateLock.withLock { state -> Bool in
+            guard state.lifecycle == .running else { return false }
+            state.listenerID = token
+            return true
+        }
+        if !stillRunning {
+            BlazeSharedPathMonitor.shared.removeListener(id: token)
+        }
     }
 
     internal func applyStatus(_ next: BlazeConnectivityStatus) {
@@ -443,14 +516,15 @@ public final class BlazeConnectivityMonitor: @unchecked Sendable {
     }
 
     public func stop() {
-        let shouldCancel = stateLock.withLock { state -> Bool in
-            guard state.lifecycle != .stopped else { return false }
-            let wasRunning = state.lifecycle == .running
+        let listenerToRemove = stateLock.withLock { state -> UUID? in
+            guard state.lifecycle != .stopped else { return nil }
             state.lifecycle = .stopped
-            return wasRunning
+            let id = state.listenerID
+            state.listenerID = nil
+            return id
         }
-        if shouldCancel {
-            monitor.cancel()
+        if let listenerToRemove {
+            BlazeSharedPathMonitor.shared.removeListener(id: listenerToRemove)
         }
         let active = continuationsLock.withLock { map -> [AsyncStream<BlazeConnectivityStatus>.Continuation] in
             let copy = Array(map.values)

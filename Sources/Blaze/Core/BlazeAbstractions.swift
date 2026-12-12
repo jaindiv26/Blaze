@@ -62,6 +62,7 @@ public struct BlazeCachedAPIResponse: Sendable, Equatable {
     public let cachedAt: Date
     public let etag: String?
     public let lastModified: String?
+    public let varyHeaders: [String: String]?
 
     public init(
         data: Data,
@@ -70,7 +71,8 @@ public struct BlazeCachedAPIResponse: Sendable, Equatable {
         url: URL?,
         cachedAt: Date,
         etag: String?,
-        lastModified: String?
+        lastModified: String?,
+        varyHeaders: [String: String]? = nil
     ) {
         self.data = data
         self.statusCode = statusCode
@@ -79,6 +81,11 @@ public struct BlazeCachedAPIResponse: Sendable, Equatable {
         self.cachedAt = cachedAt
         self.etag = etag
         self.lastModified = lastModified
+        self.varyHeaders = varyHeaders
+    }
+
+    public func matchesVaryHeaders(_ incomingHeaders: BlazeHeaders) -> Bool {
+        BlazeHTTPCacheEvaluator.matchesVaryHeaders(varyHeaders, incomingHeaders: incomingHeaders)
     }
 }
 

@@ -64,6 +64,34 @@ internal enum BlazeHTTPCacheEvaluator: Sendable {
             .contains { $0.trimmingCharacters(in: .whitespacesAndNewlines) == "*" }
     }
 
+    static func captureVaryHeaders(
+        responseHeaders: BlazeHeaders,
+        requestHeaders: BlazeHeaders
+    ) -> [String: String]? {
+        guard let vary = responseHeaders["Vary"], !vary.isEmpty else { return nil }
+        var captured: [String: String] = [:]
+        for token in vary.split(separator: ",") {
+            let trimmed = token.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty, trimmed != "*" else { continue }
+            let normalizedName = trimmed.lowercased()
+            captured[normalizedName] = requestHeaders[normalizedName] ?? ""
+        }
+        return captured.isEmpty ? nil : captured
+    }
+
+    static func matchesVaryHeaders(
+        _ varyHeaders: [String: String]?,
+        incomingHeaders: BlazeHeaders
+    ) -> Bool {
+        guard let varyHeaders, !varyHeaders.isEmpty else { return true }
+        for (headerName, expectedValue) in varyHeaders {
+            if (incomingHeaders[headerName] ?? "") != expectedValue {
+                return false
+            }
+        }
+        return true
+    }
+
     static func ageHeaderOffset(from headers: BlazeHeaders) -> TimeInterval {
         guard let raw = headers["Age"]?.trimmingCharacters(in: .whitespacesAndNewlines),
               let seconds = TimeInterval(raw) else {
@@ -144,6 +172,10 @@ internal enum BlazeHTTPCacheEvaluator: Sendable {
             if now >= expiresDate {
                 return false
             }
+            return true
+        }
+        if directives.contains("must-revalidate") {
+            return false
         }
         return true
     }
@@ -192,11 +224,12 @@ internal enum BlazeHTTPCacheEvaluator: Sendable {
                 initialAge: initialAge
             )
         }
+        let hasMustRevalidate = directives.contains("must-revalidate")
         if let headerMaxAge = numericDirective("max-age", from: directives) {
             let remaining = max(0, headerMaxAge - ageOffset)
             return StoragePolicy(
                 isCacheable: true,
-                mustRevalidate: false,
+                mustRevalidate: hasMustRevalidate,
                 freshUntil: now.addingTimeInterval(remaining),
                 initialAge: initialAge
             )
@@ -205,14 +238,14 @@ internal enum BlazeHTTPCacheEvaluator: Sendable {
             let parsed = parseHTTPDate(rawExpires) ?? Date.distantPast
             return StoragePolicy(
                 isCacheable: true,
-                mustRevalidate: false,
+                mustRevalidate: hasMustRevalidate,
                 freshUntil: parsed,
                 initialAge: initialAge
             )
         }
         return StoragePolicy(
             isCacheable: true,
-            mustRevalidate: false,
+            mustRevalidate: hasMustRevalidate,
             freshUntil: nil,
             initialAge: initialAge
         )
@@ -347,6 +380,7 @@ internal final class BlazeAPIDiskCache: @unchecked Sendable {
         let cachedAt: Date
         let etag: String?
         let lastModified: String?
+        let varyHeaders: [String: String]?
     }
 
     private struct IndexEntry: Sendable {
@@ -648,8 +682,8 @@ internal final class BlazeAPIDiskCache: @unchecked Sendable {
         let dataURL = dataFileURL(forStem: stem)
         let metaURL = metaFileURL(forStem: stem)
         guard fileManager.fileExists(atPath: dataURL.path),
-              let rawMetaData = try? Data(contentsOf: metaURL, options: .mappedIfSafe),
-              let rawBodyData = try? Data(contentsOf: dataURL, options: .mappedIfSafe),
+              let rawMetaData = try? Data(contentsOf: metaURL),
+              let rawBodyData = try? Data(contentsOf: dataURL),
               let metaData = decryptIfNeeded(rawMetaData),
               let bodyData = decryptIfNeeded(rawBodyData),
               let meta = try? jsonDecoder.decode(Metadata.self, from: metaData) else {
@@ -680,13 +714,18 @@ internal final class BlazeAPIDiskCache: @unchecked Sendable {
             url: meta.url,
             cachedAt: meta.cachedAt,
             etag: meta.etag,
-            lastModified: meta.lastModified
+            lastModified: meta.lastModified,
+            varyHeaders: meta.varyHeaders
         )
     }
 
     private func performStore(_ response: BlazeCachedAPIResponse, for key: String) {
         let storeGeneration = indexLock.value.generation
-        try? fileManager.createDirectory(at: directory, withIntermediateDirectories: true)
+        do {
+            try fileManager.createDirectory(at: directory, withIntermediateDirectories: true)
+        } catch {
+            return
+        }
         Self.excludeFromBackup(directory)
         let stem = Self.keyDigest(for: key)
         let dataURL = dataFileURL(forStem: stem)
@@ -697,21 +736,33 @@ internal final class BlazeAPIDiskCache: @unchecked Sendable {
             url: response.url,
             cachedAt: response.cachedAt,
             etag: response.etag,
-            lastModified: response.lastModified
+            lastModified: response.lastModified,
+            varyHeaders: response.varyHeaders
         )
         guard let encodedMeta = try? jsonEncoder.encode(meta),
               let dataToWrite = encryptIfNeeded(response.data),
               let metaToWrite = encryptIfNeeded(encodedMeta) else {
             return
         }
-        try? dataToWrite.write(
-            to: dataURL,
-            options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication]
-        )
-        try? metaToWrite.write(
-            to: metaURL,
-            options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication]
-        )
+        do {
+            try dataToWrite.write(
+                to: dataURL,
+                options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication]
+            )
+            try metaToWrite.write(
+                to: metaURL,
+                options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication]
+            )
+        } catch {
+            try? fileManager.removeItem(at: dataURL)
+            try? fileManager.removeItem(at: metaURL)
+            indexLock.withLock { state in
+                if let removed = state.entries.removeValue(forKey: stem) {
+                    state.totalBytes = max(0, state.totalBytes - removed.totalSize)
+                }
+            }
+            return
+        }
 
         let entrySize = dataToWrite.count + metaToWrite.count
         let now = Date()
@@ -743,7 +794,7 @@ internal final class BlazeAPIDiskCache: @unchecked Sendable {
 
     private static func keyDigest(for key: String) -> String {
         let digest = SHA256.hash(data: Data(key.utf8))
-        return digest.map { String(format: "%02x", $0) }.joined()
+        return BlazeRuntimeSupport.sha256Hex(digest)
     }
 
     private func dataFileURL(forStem stem: String) -> URL {

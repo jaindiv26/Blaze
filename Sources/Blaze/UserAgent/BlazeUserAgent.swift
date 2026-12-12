@@ -74,8 +74,7 @@ public final class BlazeUserAgentProvider: @unchecked Sendable {
     }
 
     private let stateLock: BlazeLock<ProviderState>
-    private let monitor: NWPathMonitor
-    private let monitorQueue = DispatchQueue(label: "com.blaze.useragent.nwpath", qos: .background)
+    private let pathListenerLock = BlazeLock<UUID?>(nil)
     private let notificationTokensLock = BlazeLock<[UncheckedObserverToken]>([])
     private static let telephonyLock = BlazeLock<CTTelephonyNetworkInfo?>(nil)
 
@@ -100,20 +99,19 @@ public final class BlazeUserAgentProvider: @unchecked Sendable {
                 cachedHeaderString: nil
             )
         )
-        self.monitor = NWPathMonitor()
 
         if configuration.networkTypeOverride == nil && startMonitoring {
             let lock = self.stateLock
-            self.monitor.pathUpdateHandler = { path in
+            let token = BlazeSharedPathMonitor.shared.addListener(deliverCurrent: true) { status in
                 Self.applyPathStatus(
                     to: lock,
-                    isSatisfied: path.status == .satisfied,
-                    isWiFi: path.usesInterfaceType(.wifi),
-                    isWiredEthernet: path.usesInterfaceType(.wiredEthernet),
-                    isCellular: path.usesInterfaceType(.cellular)
+                    isSatisfied: status.isConnected,
+                    isWiFi: status.interfaceType == .wifi,
+                    isWiredEthernet: status.interfaceType == .wiredEthernet,
+                    isCellular: status.interfaceType == .cellular
                 )
             }
-            self.monitor.start(queue: monitorQueue)
+            self.pathListenerLock.setValue(token)
 
             let telephonyQueue = OperationQueue()
             telephonyQueue.name = "com.blaze.useragent.telephony"
@@ -122,19 +120,21 @@ public final class BlazeUserAgentProvider: @unchecked Sendable {
             telephonyQueue.addOperation {
                 _ = Self.sharedTelephonyNetworkInfo()
             }
-            let token = NotificationCenter.default.addObserver(
+            let obsToken = NotificationCenter.default.addObserver(
                 forName: .CTServiceRadioAccessTechnologyDidChange,
                 object: nil,
                 queue: telephonyQueue
             ) { [weak self] _ in
                 self?.refreshCellularNetworkTypeIfActive()
             }
-            self.notificationTokensLock.withLock { $0.append(UncheckedObserverToken(raw: token)) }
+            self.notificationTokensLock.withLock { $0.append(UncheckedObserverToken(raw: obsToken)) }
         }
     }
 
     deinit {
-        monitor.cancel()
+        if let token = pathListenerLock.withLock({ let t = $0; $0 = nil; return t }) {
+            BlazeSharedPathMonitor.shared.removeListener(id: token)
+        }
         let tokens = notificationTokensLock.withLock { list -> [UncheckedObserverToken] in
             let copy = list
             list.removeAll()

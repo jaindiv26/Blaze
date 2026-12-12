@@ -506,12 +506,15 @@ public actor BlazeWebSocketClient {
     private let session: URLSession
     private let sessionDelegate: BlazeWebSocketSessionDelegate
     private let authCoordinator: BlazeAuthRefreshCoordinator
-    private let recoveryMonitor: NWPathMonitor?
+    private let monitorListenerIDLock = BlazeLock<UUID?>(nil)
+    private let delegateEventChain = BlazeLock<Task<Void, Never>?>(nil)
     private var lastObservedSatisfied: Bool?
     private var webSocketTask: URLSessionWebSocketTask?
+    private var openTaskIdentifier: Int?
     private var connectTask: Task<Void, Never>?
     private var receiveLoopTask: Task<Void, Never>?
     private var pingLoopTask: Task<Void, Never>?
+    private var reconnectSleepTask: Task<Void, Never>?
     private var isManuallyDisconnected = false
     private var subscribers: [UUID: AsyncThrowingStream<BlazeWebSocketMessage, Error>.Continuation] = [:]
     private var stateSubscribers: [UUID: AsyncStream<BlazeWebSocketState>.Continuation] = [:]
@@ -567,27 +570,45 @@ public actor BlazeWebSocketClient {
         delegateQueue.maxConcurrentOperationCount = 1
         self.session = URLSession(configuration: sessionConfig, delegate: delegate, delegateQueue: delegateQueue)
 
-        let monitor: NWPathMonitor? = startNetworkMonitor ? NWPathMonitor() : nil
-        self.recoveryMonitor = monitor
-
+        let eventChain = self.delegateEventChain
         delegate.onOpen = { [weak self] taskID, negotiatedProtocol in
-            Task { await self?.handleDelegateOpen(taskID: taskID, negotiatedProtocol: negotiatedProtocol) }
+            eventChain.withLock { previous in
+                let prev = previous
+                let next = Task { [weak self] in
+                    _ = await prev?.value
+                    await self?.handleDelegateOpen(taskID: taskID, negotiatedProtocol: negotiatedProtocol)
+                }
+                previous = next
+            }
         }
         delegate.onClose = { [weak self] taskID, code, _ in
-            Task { await self?.handleDelegateClose(taskID: taskID, closeCode: code) }
+            eventChain.withLock { previous in
+                let prev = previous
+                let next = Task { [weak self] in
+                    _ = await prev?.value
+                    await self?.handleDelegateClose(taskID: taskID, closeCode: code)
+                }
+                previous = next
+            }
         }
 
-        if let monitor {
-            monitor.pathUpdateHandler = { [weak self] path in
-                let isSatisfied = path.status == .satisfied
-                Task { await self?.handleNetworkTransition(isSatisfied: isSatisfied) }
+        if startNetworkMonitor {
+            let listenerID = BlazeSharedPathMonitor.shared.addListener(deliverCurrent: true) { [weak self] status in
+                let isSatisfied = status.isConnected
+                Task { [weak self] in
+                    await self?.handleNetworkTransition(isSatisfied: isSatisfied)
+                }
             }
-            monitor.start(queue: DispatchQueue(label: "com.blaze.websocket.nwpath", qos: .utility))
+            monitorListenerIDLock.setValue(listenerID)
         }
     }
 
     deinit {
-        recoveryMonitor?.cancel()
+        if let monitorListenerID = monitorListenerIDLock.value {
+            BlazeSharedPathMonitor.shared.removeListener(id: monitorListenerID)
+        }
+        delegateEventChain.value?.cancel()
+        reconnectSleepTask?.cancel()
         connectTask?.cancel()
         receiveLoopTask?.cancel()
         pingLoopTask?.cancel()
@@ -620,6 +641,8 @@ public actor BlazeWebSocketClient {
         reason: Data? = nil
     ) {
         isManuallyDisconnected = true
+        reconnectSleepTask?.cancel()
+        reconnectSleepTask = nil
         connectTask?.cancel()
         connectTask = nil
         receiveLoopTask?.cancel()
@@ -628,6 +651,7 @@ public actor BlazeWebSocketClient {
         pingLoopTask = nil
         webSocketTask?.cancel(with: code, reason: reason)
         webSocketTask = nil
+        openTaskIdentifier = nil
         outboundBuffer.removeAll()
 
         let pendingWaiters = outboundWaiters
@@ -695,7 +719,9 @@ public actor BlazeWebSocketClient {
         }
         defer { releaseSendTurn() }
 
-        guard let task = webSocketTask else {
+        let isReadyForDirectSend = (openTaskIdentifier == webSocketTask?.taskIdentifier)
+            || (configuration.maxBufferedOutboundMessages == 0 && outboundBuffer.isEmpty)
+        guard let task = webSocketTask, isReadyForDirectSend else {
             if configuration.maxBufferedOutboundMessages > 0,
                !isManuallyDisconnected,
                outboundBuffer.count < configuration.maxBufferedOutboundMessages {
@@ -749,12 +775,16 @@ public actor BlazeWebSocketClient {
 
     internal func handleDelegateOpen(taskID: Int, negotiatedProtocol: String?) async {
         guard webSocketTask?.taskIdentifier == taskID else { return }
+        openTaskIdentifier = taskID
         updateState(.connected(negotiatedProtocol: negotiatedProtocol))
         await flushOutboundBuffer(forTaskIdentifier: taskID)
     }
 
     internal func handleDelegateClose(taskID: Int, closeCode: URLSessionWebSocketTask.CloseCode) {
         if webSocketTask?.taskIdentifier == taskID {
+            if openTaskIdentifier == taskID {
+                openTaskIdentifier = nil
+            }
             lastCloseCode = closeCode
         }
     }
@@ -764,7 +794,9 @@ public actor BlazeWebSocketClient {
         lastObservedSatisfied = isSatisfied
         guard previous == false, isSatisfied else { return }
         guard configuration.autoReconnect, !isManuallyDisconnected else { return }
-        if case .failed = currentState {
+        if case .reconnecting = currentState {
+            reconnectSleepTask?.cancel()
+        } else if case .failed = currentState {
             Task { [weak self] in
                 await self?.connect()
             }
@@ -933,7 +965,9 @@ public actor BlazeWebSocketClient {
                         break
                     }
                     let classified = BlazeError.classify(error)
-                    let httpStatus = (currentTask.response as? HTTPURLResponse)?.statusCode
+                    let httpResponse = currentTask.response as? HTTPURLResponse
+                    let httpStatus = httpResponse?.statusCode
+                    let httpHeaders = httpResponse.map { BlazeHeaderExtractor.extract(from: $0) } ?? BlazeHeaders()
 
                     var reconnectedTask: URLSessionWebSocketTask?
                     while let loopClient = self,
@@ -947,6 +981,7 @@ public actor BlazeWebSocketClient {
                             attempt: reconnectAttempt,
                             classifiedError: classified,
                             httpStatus: httpStatus,
+                            httpHeaders: httpHeaders,
                             seenAuthGeneration: seenAuthGeneration
                         ) {
                             reconnectedTask = nextTask
@@ -973,11 +1008,14 @@ public actor BlazeWebSocketClient {
     }
 
     private func handleTerminalFailure(_ error: BlazeError) {
+        reconnectSleepTask?.cancel()
+        reconnectSleepTask = nil
         pingLoopTask?.cancel()
         pingLoopTask = nil
         receiveLoopTask = nil
         webSocketTask?.cancel(with: .goingAway, reason: nil)
         webSocketTask = nil
+        openTaskIdentifier = nil
         updateState(.failed(error))
         failSubscribers(with: error)
     }
@@ -986,18 +1024,22 @@ public actor BlazeWebSocketClient {
         attempt: Int,
         classifiedError: BlazeError,
         httpStatus: Int?,
+        httpHeaders: BlazeHeaders = BlazeHeaders(),
         seenAuthGeneration: UInt64
     ) async -> URLSessionWebSocketTask? {
         if case .networkFailure(let urlError) = classifiedError,
            urlError.code == .notConnectedToInternet,
            configuration.waitForConnectivityBeforeReconnect {
-            try? await BlazeConnectivityWaiter.waitUntilReachable(
-                timeout: configuration.connectivityWaitTimeout
-            )
+            let waitTask = Task<Void, Never> { [timeout = configuration.connectivityWaitTimeout] in
+                _ = try? await BlazeConnectivityWaiter.waitUntilReachable(timeout: timeout)
+            }
+            reconnectSleepTask = waitTask
+            await waitTask.value
+            reconnectSleepTask = nil
         } else {
             if let authHandler = configuration.authRefreshHandler,
                let httpStatus,
-               authHandler.shouldAttemptRefresh(statusCode: httpStatus, headers: BlazeHeaders(), attempt: attempt - 1) {
+               authHandler.shouldAttemptRefresh(statusCode: httpStatus, headers: httpHeaders, attempt: attempt - 1) {
                 try? await authCoordinator.refreshIfNeeded(
                     using: authHandler,
                     seenGeneration: seenAuthGeneration
@@ -1005,7 +1047,12 @@ public actor BlazeWebSocketClient {
             }
             let baseDelay = min(60.0, configuration.reconnectBaseDelay * pow(2.0, Double(attempt - 1)))
             let jitteredDelay = baseDelay * Double.random(in: 0.85...1.15)
-            try? await Task.sleep(for: .seconds(jitteredDelay))
+            let sleepTask = Task<Void, Never> {
+                _ = try? await Task.sleep(for: .seconds(jitteredDelay))
+            }
+            reconnectSleepTask = sleepTask
+            await sleepTask.value
+            reconnectSleepTask = nil
         }
 
         if isManuallyDisconnected || Task.isCancelled {
@@ -1016,6 +1063,7 @@ public actor BlazeWebSocketClient {
 
     private func rebuildTask(attempt: Int) async throws -> URLSessionWebSocketTask {
         webSocketTask?.cancel(with: .goingAway, reason: nil)
+        openTaskIdentifier = nil
         pingLoopTask?.cancel()
 
         let request = try await buildAdaptedRequest(attempt: attempt)

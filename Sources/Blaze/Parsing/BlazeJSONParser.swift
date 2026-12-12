@@ -154,6 +154,9 @@ public struct BlazeJSONParser: BlazeJSONDecoding, Sendable {
         if let rawData = data as? T {
             return rawData
         }
+        if data.isEmpty {
+            throw BlazeError.decodingFailed("Cannot decode \(T.self) from empty response body.")
+        }
 
         do {
             if useZippyJSON {

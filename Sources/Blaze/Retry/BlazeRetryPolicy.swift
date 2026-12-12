@@ -172,32 +172,38 @@ public struct BlazeNetworkRetryPolicy: Sendable, Equatable {
 
 /// Waits asynchronously for `NWPathMonitor` to report `.satisfied` or times out/cancels cleanly.
 internal enum BlazeConnectivityWaiter {
+    private static let timerQueue = DispatchQueue(label: "com.blaze.connectivity.waiter.timer", qos: .utility)
+
     static func waitUntilReachable(timeout: TimeInterval, startMonitor: Bool = true) async throws {
         guard timeout > 0 else {
             try Task.checkCancellation()
             return
         }
 
-        let monitor = NWPathMonitor()
-        let queue = DispatchQueue(label: "com.blaze.connectivity.waiter", qos: .utility)
         let stateLock = BlazeLock<(
             resumed: Bool,
             continuation: CheckedContinuation<Void, Error>?,
-            timeoutWork: DispatchWorkItem?
-        )>((false, nil, nil))
+            timeoutWork: DispatchWorkItem?,
+            listenerID: UUID?
+        )>((false, nil, nil, nil))
 
         let finishOnce: @Sendable (Result<Void, Error>) -> Void = { result in
-            let (continuation, timeoutWork) = stateLock.withLock { state -> (CheckedContinuation<Void, Error>?, DispatchWorkItem?) in
-                if state.resumed { return (nil, nil) }
+            let (continuation, timeoutWork, listenerID) = stateLock.withLock {
+                state -> (CheckedContinuation<Void, Error>?, DispatchWorkItem?, UUID?) in
+                if state.resumed { return (nil, nil, nil) }
                 state.resumed = true
                 let cont = state.continuation
                 let work = state.timeoutWork
+                let token = state.listenerID
                 state.continuation = nil
                 state.timeoutWork = nil
-                return (cont, work)
+                state.listenerID = nil
+                return (cont, work, token)
             }
             timeoutWork?.cancel()
-            monitor.cancel()
+            if let listenerID {
+                BlazeSharedPathMonitor.shared.removeListener(id: listenerID)
+            }
             continuation?.resume(with: result)
         }
 
@@ -221,15 +227,22 @@ internal enum BlazeConnectivityWaiter {
                 }
 
                 if startMonitor {
-                    monitor.pathUpdateHandler = { path in
-                        if path.status == .satisfied {
+                    let token = BlazeSharedPathMonitor.shared.addListener(deliverCurrent: true) { status in
+                        if status.isConnected {
                             finishOnce(.success(()))
                         }
                     }
-                    monitor.start(queue: queue)
+                    let keep = stateLock.withLock { state -> Bool in
+                        guard !state.resumed else { return false }
+                        state.listenerID = token
+                        return true
+                    }
+                    if !keep {
+                        BlazeSharedPathMonitor.shared.removeListener(id: token)
+                    }
                 }
 
-                queue.asyncAfter(deadline: .now() + timeout, execute: workItem)
+                timerQueue.asyncAfter(deadline: .now() + timeout, execute: workItem)
             }
         } onCancel: {
             finishOnce(.failure(CancellationError()))

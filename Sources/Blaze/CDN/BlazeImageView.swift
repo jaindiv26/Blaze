@@ -175,11 +175,7 @@ public struct BlazeImage<Placeholder: View>: View {
             isVisible = false
         }
         .task(id: BlazeImageLoadTrigger(hasMeasuredBounds: hasMeasuredBounds, identity: identity, reloadToken: reloadToken)) {
-            guard hasMeasuredBounds else { return }
-            if pixelSize.width == 0 || pixelSize.height == 0 {
-                await Task.yield()
-                guard !Task.isCancelled else { return }
-            }
+            guard hasMeasuredBounds, pixelSize.width > 0, pixelSize.height > 0 else { return }
             if loadedIdentity != identity {
                 if loadedIdentity?.hasSameRequestParameters(as: identity) != true {
                     loadedImage = nil
@@ -187,10 +183,9 @@ public struct BlazeImage<Placeholder: View>: View {
                 loadedIdentity = identity
                 needsReloadOnAppear = false
             }
-            let targetSize: CGSize? = (pixelSize.width > 0 && pixelSize.height > 0) ? pixelSize : nil
             let request = BlazeCDNImageRequest(
                 path: path,
-                targetPixelSize: targetSize,
+                targetPixelSize: pixelSize,
                 formatOverride: formatOverride,
                 qualityOverride: qualityOverride,
                 query: query,

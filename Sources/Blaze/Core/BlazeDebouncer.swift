@@ -263,6 +263,15 @@ internal actor BlazeInFlightCoalescer {
         }
     }
 
+    private nonisolated static func spawnTask(
+        priority: TaskPriority,
+        operation: @escaping @Sendable () async -> Void
+    ) -> Task<Void, Never> {
+        Task(priority: priority) {
+            await operation()
+        }
+    }
+
     func run<T: Sendable>(
         key: String,
         priority: TaskPriority = .utility,
@@ -297,7 +306,7 @@ internal actor BlazeInFlightCoalescer {
                     handler(progress)
                 }
             }
-            slot.task = Task.detached(priority: priority) { [weak self] in
+            slot.task = Self.spawnTask(priority: priority) { [weak self] in
                 do {
                     let resultValue = try await operation(fanoutProgress)
                     await self?.complete(slotKey: slotKey, slotID: slotID, result: .success(resultValue), as: T.self)

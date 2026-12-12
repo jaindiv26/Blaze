@@ -6,6 +6,15 @@ public enum BlazeBackgroundTransferKind: String, Codable, Sendable, Equatable {
     case upload
 }
 
+/// Logical sandbox base domain so persisted background transfer paths survive iOS container UUID rotations.
+public enum BlazeSandboxBaseDomain: String, Codable, Sendable, Equatable {
+    case documents
+    case applicationSupport
+    case caches
+    case temporary
+    case appGroup
+}
+
 /// Persistent metadata record saved to disk so background transfers survive app termination and relaunch.
 public struct BlazeBackgroundTransferRecord: Codable, Sendable, Equatable, Identifiable {
     public let id: UUID
@@ -14,6 +23,10 @@ public struct BlazeBackgroundTransferRecord: Codable, Sendable, Equatable, Ident
     public let sourceURL: URL
     public let destinationURL: URL?
     public let stagingFileURL: URL?
+    public let destinationBaseDomain: BlazeSandboxBaseDomain?
+    public let destinationRelativePath: String?
+    public let destinationAppGroupID: String?
+    public let stagingFileName: String?
     public let createdAt: Date
 
     public init(
@@ -23,6 +36,10 @@ public struct BlazeBackgroundTransferRecord: Codable, Sendable, Equatable, Ident
         sourceURL: URL,
         destinationURL: URL?,
         stagingFileURL: URL?,
+        destinationBaseDomain: BlazeSandboxBaseDomain? = nil,
+        destinationRelativePath: String? = nil,
+        destinationAppGroupID: String? = nil,
+        stagingFileName: String? = nil,
         createdAt: Date = Date()
     ) {
         self.id = id
@@ -31,7 +48,73 @@ public struct BlazeBackgroundTransferRecord: Codable, Sendable, Equatable, Ident
         self.sourceURL = sourceURL
         self.destinationURL = destinationURL
         self.stagingFileURL = stagingFileURL
+        self.destinationBaseDomain = destinationBaseDomain
+        self.destinationRelativePath = destinationRelativePath
+        self.destinationAppGroupID = destinationAppGroupID
+        self.stagingFileName = stagingFileName
         self.createdAt = createdAt
+    }
+
+    internal func resolvedDestinationURL(fileManager: FileManager = .default) -> URL? {
+        if let destinationBaseDomain, let destinationRelativePath {
+            let root: URL?
+            switch destinationBaseDomain {
+            case .documents:
+                root = fileManager.urls(for: .documentDirectory, in: .userDomainMask).first
+            case .applicationSupport:
+                root = fileManager.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            case .caches:
+                root = fileManager.urls(for: .cachesDirectory, in: .userDomainMask).first
+            case .temporary:
+                root = fileManager.temporaryDirectory
+            case .appGroup:
+                root = destinationAppGroupID.flatMap {
+                    fileManager.containerURL(forSecurityApplicationGroupIdentifier: $0)
+                }
+            }
+            if let root {
+                return root.appendingPathComponent(destinationRelativePath)
+            }
+        }
+        return destinationURL.map { BlazeRuntimeSupport.reresolvedContainerFileURL($0, fileManager: fileManager) }
+    }
+
+    internal func resolvedStagingFileURL(stagingDirectory: URL) -> URL? {
+        if let stagingFileName, !stagingFileName.isEmpty {
+            return stagingDirectory.appendingPathComponent(stagingFileName)
+        }
+        return stagingFileURL
+    }
+
+    internal static func decompose(
+        url: URL,
+        sharedContainerIdentifier: String?,
+        fileManager: FileManager = .default
+    ) -> (domain: BlazeSandboxBaseDomain?, relativePath: String?, appGroupID: String?) {
+        guard url.isFileURL else { return (nil, nil, nil) }
+        let standardizedPath = url.standardizedFileURL.path
+        if let sharedContainerIdentifier,
+           !sharedContainerIdentifier.isEmpty,
+           let groupRoot = fileManager.containerURL(forSecurityApplicationGroupIdentifier: sharedContainerIdentifier)?.standardizedFileURL.path {
+            let prefix = groupRoot.hasSuffix("/") ? groupRoot : (groupRoot + "/")
+            if standardizedPath.hasPrefix(prefix) {
+                return (.appGroup, String(standardizedPath.dropFirst(prefix.count)), sharedContainerIdentifier)
+            }
+        }
+        let standardRoots: [(BlazeSandboxBaseDomain, URL?)] = [
+            (.documents, fileManager.urls(for: .documentDirectory, in: .userDomainMask).first),
+            (.applicationSupport, fileManager.urls(for: .applicationSupportDirectory, in: .userDomainMask).first),
+            (.caches, fileManager.urls(for: .cachesDirectory, in: .userDomainMask).first),
+            (.temporary, fileManager.temporaryDirectory)
+        ]
+        for (domain, rootURL) in standardRoots {
+            guard let rootPath = rootURL?.standardizedFileURL.path else { continue }
+            let prefix = rootPath.hasSuffix("/") ? rootPath : (rootPath + "/")
+            if standardizedPath.hasPrefix(prefix) {
+                return (domain, String(standardizedPath.dropFirst(prefix.count)), nil)
+            }
+        }
+        return (nil, nil, nil)
     }
 }
 
@@ -228,6 +311,7 @@ public final class BlazeBackgroundTransferManager: @unchecked Sendable {
 
     deinit {
         finishAllEventStreams()
+        session.finishTasksAndInvalidate()
     }
 
     /// Sets or updates an optional callback invoked for every background transfer event.
@@ -259,13 +343,21 @@ public final class BlazeBackgroundTransferManager: @unchecked Sendable {
 
         let task = session.downloadTask(with: request)
         task.taskDescription = destinationURL.absoluteString
+        let decomposed = BlazeBackgroundTransferRecord.decompose(
+            url: destinationURL,
+            sharedContainerIdentifier: configuration.sharedContainerIdentifier,
+            fileManager: fileManager
+        )
         let record = BlazeBackgroundTransferRecord(
             id: requestID,
             taskIdentifier: task.taskIdentifier,
             kind: .download,
             sourceURL: sourceURL,
             destinationURL: destinationURL,
-            stagingFileURL: nil
+            stagingFileURL: nil,
+            destinationBaseDomain: decomposed.domain,
+            destinationRelativePath: decomposed.relativePath,
+            destinationAppGroupID: decomposed.appGroupID
         )
         persistInsert(record)
         task.resume()
@@ -292,6 +384,7 @@ public final class BlazeBackgroundTransferManager: @unchecked Sendable {
 
         let uploadURL: URL
         let ownedStagingURL: URL?
+        let ownedStagingName: String?
         if copyToStaging {
             try fileManager.createDirectory(at: stagingDirectory, withIntermediateDirectories: true)
             let ext = sourceFileURL.pathExtension
@@ -303,9 +396,11 @@ public final class BlazeBackgroundTransferManager: @unchecked Sendable {
             try fileManager.copyItem(at: sourceFileURL, to: staged)
             uploadURL = staged
             ownedStagingURL = staged
+            ownedStagingName = name
         } else {
             uploadURL = sourceFileURL
             ownedStagingURL = nil
+            ownedStagingName = nil
         }
 
         let task = session.uploadTask(with: request, fromFile: uploadURL)
@@ -316,7 +411,8 @@ public final class BlazeBackgroundTransferManager: @unchecked Sendable {
             kind: .upload,
             sourceURL: sourceURL,
             destinationURL: nil,
-            stagingFileURL: ownedStagingURL
+            stagingFileURL: ownedStagingURL,
+            stagingFileName: ownedStagingName
         )
         persistInsert(record)
         task.resume()
@@ -360,7 +456,7 @@ public final class BlazeBackgroundTransferManager: @unchecked Sendable {
         }
 
         for orphan in orphans {
-            if let staging = orphan.stagingFileURL {
+            if let staging = orphan.resolvedStagingFileURL(stagingDirectory: stagingDirectory) {
                 try? fileManager.removeItem(at: staging)
             }
         }
@@ -493,12 +589,12 @@ public final class BlazeBackgroundTransferManager: @unchecked Sendable {
         let requestID = record?.id ?? UUID()
 
         let destinationURL: URL?
-        if let configuredDest = record?.destinationURL {
+        if let configuredDest = record?.resolvedDestinationURL(fileManager: fileManager) {
             destinationURL = configuredDest
         } else if let desc = downloadTask.taskDescription,
                   let fallback = URL(string: desc),
                   fallback.isFileURL {
-            destinationURL = fallback
+            destinationURL = BlazeRuntimeSupport.reresolvedContainerFileURL(fallback, fileManager: fileManager)
         } else {
             destinationURL = nil
         }
@@ -552,7 +648,7 @@ public final class BlazeBackgroundTransferManager: @unchecked Sendable {
         let pendingDownload = downloadOutcomesByTaskID.withLock { $0.removeValue(forKey: taskID) }
         let uploadData = uploadBuffersByTaskID.withLock { $0.removeValue(forKey: taskID) }
 
-        if let stagingURL = record?.stagingFileURL {
+        if let stagingURL = record?.resolvedStagingFileURL(stagingDirectory: stagingDirectory) {
             try? fileManager.removeItem(at: stagingURL)
         }
 
@@ -783,6 +879,12 @@ public final class BlazeBackgroundTransferManager: @unchecked Sendable {
                         for key in fields.keys where sensitiveRedirectHeaders.contains(key.lowercased()) {
                             sanitized.setValue(nil, forHTTPHeaderField: key)
                         }
+                    }
+                    if sanitized.httpBody != nil || sanitized.httpBodyStream != nil {
+                        sanitized.httpBody = nil
+                        sanitized.httpBodyStream = nil
+                        sanitized.setValue(nil, forHTTPHeaderField: "Content-Length")
+                        sanitized.setValue(nil, forHTTPHeaderField: "Content-Type")
                     }
                     completionHandler(sanitized)
                 }

@@ -37,7 +37,7 @@ extension BlazeClient {
     @discardableResult
     public func cleanupStaleTemporaryUploadFilesAsync(olderThan age: TimeInterval = 3600) async -> Int {
         let dir = FileManager.default.temporaryDirectory
-        return await Task.detached(priority: .utility) {
+        return await Task(priority: .utility) {
             Self.cleanupStaleTemporaryUploadFiles(olderThan: age, in: dir)
         }.value
     }
@@ -88,7 +88,8 @@ extension BlazeClient {
             cancelToken.cancel()
         }
 
-        let task = Task.detached(priority: priority.taskPriority) { [self] () -> BlazeResponse<R.Response> in
+        let task = Task(priority: priority.taskPriority) { [weak self] () -> BlazeResponse<R.Response> in
+            guard let self else { throw BlazeError.cancelled }
             defer {
                 progressLock.value?.finish()
                 self.requestRegistry.unregister(id: requestID)
@@ -150,7 +151,8 @@ extension BlazeClient {
             cancelToken.cancel()
         }
 
-        let task = Task.detached(priority: priority.taskPriority) { [self] () -> BlazeDownloadResult in
+        let task = Task(priority: priority.taskPriority) { [weak self] () -> BlazeDownloadResult in
+            guard let self else { throw BlazeError.cancelled }
             defer {
                 progressLock.value?.finish()
                 self.requestRegistry.unregister(id: requestID)
@@ -270,8 +272,13 @@ extension BlazeClient {
             },
             onCancelProducingResumeData: { [weak self] in
                 self?.requestRegistry.unregister(id: requestID)
-                guard let dlTask = activeDownloadHolder.currentTask else { return nil }
-                return await dlTask.cancelByProducingResumeData()
+                guard let dlTask = activeDownloadHolder.currentTask else {
+                    cancelToken.cancel()
+                    return nil
+                }
+                let resumeData = await dlTask.cancelByProducingResumeData()
+                cancelToken.cancel()
+                return resumeData
             }
         )
     }
@@ -347,8 +354,13 @@ extension BlazeClient {
         } else {
             decoder = jsonDecoder
         }
+        let maxLineBufferBytes = configuration.maxResponseBodyBytes ?? BlazeBrotliCodec.defaultMaxDecompressedSize
         return AsyncThrowingStream { continuation in
-            let task = Task.detached(priority: priority.taskPriority) { [self] in
+            let task = Task(priority: priority.taskPriority) { [weak self] in
+                guard let self else {
+                    continuation.finish(throwing: BlazeError.cancelled)
+                    return
+                }
                 var buffer = Data()
                 var readOffset = buffer.startIndex
                 let newlineByte = UInt8(ascii: "\n")
@@ -375,6 +387,10 @@ extension BlazeClient {
                         if readOffset == buffer.endIndex && !buffer.isEmpty {
                             buffer.removeAll(keepingCapacity: true)
                             readOffset = buffer.startIndex
+                        }
+                        let pendingUnreadBytes = buffer.endIndex - readOffset
+                        if pendingUnreadBytes + chunk.count > maxLineBufferBytes {
+                            throw BlazeError.decodingFailed("NDJSON stream line exceeded limit of \(maxLineBufferBytes) bytes.")
                         }
                         buffer.append(chunk)
                         while let nlIndex = buffer[readOffset...].firstIndex(of: newlineByte) {
@@ -424,366 +440,255 @@ extension BlazeClient {
             }
 
             let cancelToken = BlazeCancelToken()
-            let runner = Task.detached(priority: priority.taskPriority) { [self] in
+            let runner = Task(priority: priority.taskPriority) { [weak self] in
+                guard let self else {
+                    continuation.finish(throwing: BlazeError.cancelled)
+                    return
+                }
+                defer {
+                    self.requestRegistry.unregister(id: requestID)
+                }
                 let initStart = ContinuousClock.now
-                var host = self.configuration.baseURL.host ?? ""
-                var path = request.path
-                var requestContext: BlazeInterceptorRequestContext?
-                var networkStart = ContinuousClock.now
-                var initMs = 0.0
-                var backoffWaitTimeMs = 0.0
-                var totalRetries = 0
-                var networkRetryCount = 0
-                var backendRetryCount = 0
-                var authRefreshCount = 0
-                var attempt = 0
-                var passedBreakerCheck = false
-                var acquiredRateLimit = false
-                let breaker = self.executor.circuitBreaker
-                let limiter = self.executor.rateLimiter
-                let effectiveInterceptors = request.interceptors.isEmpty
-                    ? self.executor.interceptors
-                    : (self.executor.interceptors + request.interceptors)
-                let requestRedirectPolicy = request.redirectPolicy
                 let shouldDecompressStream = request.streamDecompressionEnabled ?? self.configuration.enableBrotliResponseDecompression
                 let maxDecompressedBytes = self.configuration.maxResponseBodyBytes ?? BlazeBrotliCodec.defaultMaxDecompressedSize
+                let acceptableStatusCodes = request.acceptableStatusCodes ?? self.configuration.acceptableStatusCodes
+                let acceptableContentTypes = request.acceptableContentTypes ?? self.configuration.acceptableContentTypes
+                let captureErrorBody = self.configuration.captureBackendErrorBody
+                let requestRedirectPolicy = request.redirectPolicy
 
+                let baseReq: URLRequest
                 do {
                     if cancelToken.isCancelled {
                         continuation.finish(throwing: BlazeError.cancelled)
                         return
                     }
                     try Task.checkCancellation()
-
-                    var baseReq = try self.buildURLRequest(
+                    var built = try self.buildURLRequest(
                         request,
                         includeEncodedBody: true,
                         defaultAcceptHeader: defaultAcceptHeader
                     )
-                    for (header, value) in extraHeaders where baseReq.value(forHTTPHeaderField: header) == nil {
-                        baseReq.setValue(value, forHTTPHeaderField: header)
+                    for (header, value) in extraHeaders where built.value(forHTTPHeaderField: header) == nil {
+                        built.setValue(value, forHTTPHeaderField: header)
                     }
-
-                    var yieldedAnyChunk = false
-                    while true {
-                        if cancelToken.isCancelled {
-                            throw BlazeError.cancelled
-                        }
-                        try Task.checkCancellation()
-
-                        let seenAuthGeneration = await self.executor.authCoordinator.currentGeneration
-                        let adapted = try await self.executor.adaptRequest(
-                            baseReq,
-                            requestID: requestID,
-                            method: request.method,
-                            attempt: attempt,
-                            additionalAdapters: request.requestAdapters
-                        )
-
-                        let endpoint = BlazeRuntimeSupport.targetEndpoint(for: adapted, fallbackBaseURL: self.configuration.baseURL)
-                        host = endpoint.host
-                        path = endpoint.path
-                        let adaptedHeaders = BlazeHeaderExtractor.extract(from: adapted.allHTTPHeaderFields)
-                        let ctx = BlazeInterceptorRequestContext(
-                            requestID: requestID,
-                            method: request.method,
-                            url: endpoint.url,
-                            headers: adaptedHeaders,
-                            attempt: attempt,
-                            redactedQueryKeys: self.configuration.redactedQueryParameters
-                        )
-                        requestContext = ctx
-                        if attempt == 0 {
-                            initMs = initStart.duration(to: .now).milliseconds
-                        }
-
-                        for interceptor in effectiveInterceptors {
-                            await interceptor.didAdaptRequest(context: ctx)
-                            await interceptor.willSend(context: ctx)
-                        }
-
-                        passedBreakerCheck = false
-                        acquiredRateLimit = false
-
-                        do {
-                            if let breaker, !host.isEmpty {
-                                try await breaker.checkAvailability(for: host)
-                                passedBreakerCheck = true
-                            }
-                            if let limiter, !host.isEmpty {
-                                try await limiter.acquire(host: host)
-                                acquiredRateLimit = true
-                            }
-
-                            if cancelToken.isCancelled {
-                                throw BlazeError.cancelled
-                            }
-                            try Task.checkCancellation()
-
-                            let responseLock = BlazeLock<HTTPURLResponse?>(nil)
-                            let responseHookTaskLock = BlazeLock<Task<Void, Never>?>(nil)
-                            if attempt == 0 {
-                                networkStart = ContinuousClock.now
-                            }
-                            let rawStream = AsyncThrowingStream<Data, Error> { innerContinuation in
-                                let dataTask = self.session.dataTask(with: adapted)
-                                dataTask.priority = priority.urlSessionTaskPriority
-                                if let requestRedirectPolicy {
-                                    self.trustDelegate.registerRedirectPolicy(
-                                        forTaskIdentifier: dataTask.taskIdentifier,
-                                        policy: requestRedirectPolicy
-                                    )
-                                }
-                                self.trustDelegate.registerStream(
-                                    forTaskIdentifier: dataTask.taskIdentifier,
-                                    requiredContentTypePrefix: requiredContentTypePrefix,
-                                    onResponse: { httpResponse in
-                                        responseLock.setValue(httpResponse)
-                                        if !effectiveInterceptors.isEmpty {
-                                            let responseHeaders = BlazeHeaderExtractor.extract(from: httpResponse)
-                                            let responseContext = BlazeInterceptorResponseContext(
-                                                requestContext: ctx,
-                                                statusCode: httpResponse.statusCode,
-                                                headers: responseHeaders
-                                            )
-                                            let hookTask = Task {
-                                                for interceptor in effectiveInterceptors {
-                                                    await interceptor.didReceiveResponse(context: responseContext)
-                                                }
-                                            }
-                                            responseHookTaskLock.setValue(hookTask)
-                                        }
-                                    },
-                                    continuation: innerContinuation
-                                )
-                                cancelToken.attach { [weak self, weak dataTask] in
-                                    if let taskID = dataTask?.taskIdentifier {
-                                        self?.trustDelegate.removeStream(forTaskIdentifier: taskID)
-                                    }
-                                    dataTask?.cancel()
-                                    innerContinuation.finish(throwing: CancellationError())
-                                }
-                                dataTask.resume()
-                            }
-
-                            var streamDecompressor: BlazeStreamingDecompressor?
-                            var evaluatedEncodingHeader = false
-                            var detectedContentEncoding: String?
-
-                            for try await chunk in rawStream {
-                                if !evaluatedEncodingHeader {
-                                    evaluatedEncodingHeader = true
-                                    detectedContentEncoding = responseLock.value?.value(forHTTPHeaderField: "Content-Encoding")
-                                    if shouldDecompressStream, let encoding = detectedContentEncoding {
-                                        let tokens = BlazeBrotliCodec.encodingTokens(from: encoding)
-                                        if tokens.contains("br") || tokens.contains("brotli") {
-                                            streamDecompressor = try BlazeStreamingDecompressor(
-                                                algorithm: .brotli,
-                                                maxDecompressedSize: maxDecompressedBytes
-                                            )
-                                        } else if tokens.contains("gzip"), chunk.starts(with: [0x1F, 0x8B]) {
-                                            streamDecompressor = try BlazeStreamingDecompressor(
-                                                algorithm: .gzip,
-                                                maxDecompressedSize: maxDecompressedBytes
-                                            )
-                                        }
-                                    }
-                                }
-                                let outputChunk: Data
-                                if let decompressor = streamDecompressor {
-                                    outputChunk = try decompressor.feed(chunk)
-                                } else {
-                                    outputChunk = chunk
-                                }
-                                if !outputChunk.isEmpty {
-                                    yieldedAnyChunk = true
-                                    continuation.yield(outputChunk)
-                                }
-                            }
-
-                            if let decompressor = streamDecompressor {
-                                let finalChunk = try decompressor.finalize()
-                                if !finalChunk.isEmpty {
-                                    yieldedAnyChunk = true
-                                    continuation.yield(finalChunk)
-                                }
-                            }
-
-                            let networkMs = networkStart.duration(to: .now).milliseconds
-                            await responseHookTaskLock.value?.value
-                            if acquiredRateLimit, let limiter, !host.isEmpty {
-                                await limiter.release(host: host)
-                                acquiredRateLimit = false
-                            }
-                            if let breaker, !host.isEmpty {
-                                await breaker.recordSuccess(for: host)
-                            }
-                            let statusCode = responseLock.value?.statusCode ?? 200
-                            _ = await self.executor.recordSuccess(
-                                requestID: requestID,
-                                method: request.method,
-                                host: host,
-                                path: path,
-                                statusCode: statusCode,
-                                initMs: initMs,
-                                networkMs: networkMs,
-                                backoffWaitMs: backoffWaitTimeMs,
-                                parsingMs: 0,
-                                retryCount: totalRetries,
-                                transport: nil,
-                                context: ctx,
-                                additionalInterceptors: request.interceptors
-                            )
-                            continuation.finish()
-                            return
-                        } catch {
-                            if acquiredRateLimit, let limiter, !host.isEmpty {
-                                await limiter.release(host: host)
-                                acquiredRateLimit = false
-                            }
-
-                            let classified = BlazeError.classify(error)
-
-                            // Only attempt credential refresh or pre-stream retry before any chunk has been emitted to caller.
-                            if !yieldedAnyChunk {
-                                if case .backendFailure(let statusCode, let responseHeaders, let bodyData) = classified {
-                                    if let authHandler = self.executor.authRefreshHandler,
-                                       authRefreshCount == 0,
-                                       authHandler.shouldAttemptRefresh(
-                                           statusCode: statusCode,
-                                           headers: responseHeaders,
-                                           responseData: bodyData,
-                                           attempt: authRefreshCount
-                                       ) {
-                                        if let breaker, !host.isEmpty, passedBreakerCheck {
-                                            await breaker.releaseProbe(for: host)
-                                        }
-                                        authRefreshCount += 1
-                                        attempt += 1
-                                        try await self.executor.authCoordinator.refreshIfNeeded(
-                                            using: authHandler,
-                                            seenGeneration: seenAuthGeneration
-                                        )
-                                        continue
-                                    }
-
-                                    if request.allowsRetry,
-                                       let backoff = self.executor.exponentialBackoffPolicy,
-                                       backoff.shouldRetry(statusCode: statusCode, currentAttempt: backendRetryCount),
-                                       self.executor.maxTotalRetries.map({ totalRetries < $0 }) ?? true {
-                                        let waitSeconds = backoff.delay(
-                                            forRetryAttempt: backendRetryCount,
-                                            retryAfterHeader: responseHeaders["Retry-After"]
-                                        )
-                                        if let breaker, !host.isEmpty, passedBreakerCheck {
-                                            await breaker.releaseProbe(for: host)
-                                        }
-                                        for interceptor in effectiveInterceptors {
-                                            await interceptor.willRetry(
-                                                context: ctx,
-                                                error: classified,
-                                                nextAttempt: attempt + 1,
-                                                delaySeconds: waitSeconds
-                                            )
-                                        }
-                                        backendRetryCount += 1
-                                        totalRetries += 1
-                                        attempt += 1
-                                        if waitSeconds > 0 {
-                                            let waitStart = ContinuousClock.now
-                                            try await Task.sleep(for: .seconds(waitSeconds))
-                                            backoffWaitTimeMs += waitStart.duration(to: .now).milliseconds
-                                        }
-                                        continue
-                                    }
-                                } else if case .networkFailure(let urlError) = classified,
-                                          request.allowsRetry,
-                                          let networkRetry = self.executor.networkRetryPolicy,
-                                          networkRetry.shouldRetry(error: urlError, currentAttempt: networkRetryCount),
-                                          self.executor.maxTotalRetries.map({ totalRetries < $0 }) ?? true {
-                                    let waitSeconds = (urlError.code == .notConnectedToInternet && networkRetry.waitForConnectivityBeforeRetry)
-                                        ? 0
-                                        : networkRetry.delay
-                                    if let breaker, !host.isEmpty, passedBreakerCheck {
-                                        await breaker.releaseProbe(for: host)
-                                    }
-                                    for interceptor in effectiveInterceptors {
-                                        await interceptor.willRetry(
-                                            context: ctx,
-                                            error: classified,
-                                            nextAttempt: attempt + 1,
-                                            delaySeconds: waitSeconds
-                                        )
-                                    }
-                                    networkRetryCount += 1
-                                    totalRetries += 1
-                                    attempt += 1
-                                    let waitStart = ContinuousClock.now
-                                    if urlError.code == .notConnectedToInternet && networkRetry.waitForConnectivityBeforeRetry {
-                                        try await BlazeConnectivityWaiter.waitUntilReachable(timeout: networkRetry.connectivityWaitTimeout)
-                                    } else if waitSeconds > 0 {
-                                        try await Task.sleep(for: .seconds(waitSeconds))
-                                    }
-                                    backoffWaitTimeMs += waitStart.duration(to: .now).milliseconds
-                                    continue
-                                }
-                            }
-                            throw classified
-                        }
-                    }
+                    baseReq = built
                 } catch {
                     let detailed = BlazeError.classifyDetailed(error)
                     let classified = detailed.error
-                    let networkMs = networkStart.duration(to: .now).milliseconds
-                    if acquiredRateLimit, let limiter, !host.isEmpty {
-                        await limiter.release(host: host)
-                    }
-                    if let breaker, !host.isEmpty, passedBreakerCheck {
-                        if case .backendFailure(let statusCode, _, _) = classified {
-                            await breaker.recordFailure(for: host, statusCode: statusCode)
-                        } else if case .networkFailure(let urlError) = classified {
-                            let isOffline =
-                                urlError.code == .notConnectedToInternet ||
-                                urlError.code == .internationalRoamingOff ||
-                                urlError.code == .dataNotAllowed
-                            if isOffline {
-                                await breaker.releaseProbe(for: host)
-                            } else {
-                                await breaker.recordFailure(for: host, statusCode: nil)
-                            }
-                        } else {
-                            await breaker.releaseProbe(for: host)
-                        }
-                    }
-                    let fallbackCtx = requestContext ?? BlazeInterceptorRequestContext(
+                    let endpoint = BlazeRuntimeSupport.targetEndpoint(for: nil, fallbackBaseURL: self.configuration.baseURL)
+                    let fallbackCtx = BlazeInterceptorRequestContext(
                         requestID: requestID,
                         method: request.method,
-                        url: self.configuration.baseURL,
+                        url: endpoint.url,
                         headers: request.headers,
-                        attempt: attempt,
+                        attempt: 0,
                         redactedQueryKeys: self.configuration.redactedQueryParameters
                     )
                     await self.executor.recordFailure(
                         context: fallbackCtx,
                         error: classified,
                         underlyingErrorInfo: detailed.underlyingInfo,
-                        initMs: initMs,
-                        networkMs: networkMs,
-                        backoffWaitMs: backoffWaitTimeMs,
+                        initMs: initStart.duration(to: .now).milliseconds,
+                        networkMs: 0,
+                        backoffWaitMs: 0,
                         parsingMs: 0,
-                        retryCount: totalRetries,
+                        retryCount: 0,
                         transport: nil,
-                        host: host,
-                        path: path,
+                        host: endpoint.host,
+                        path: request.path,
                         method: request.method,
                         additionalInterceptors: request.interceptors
                     )
                     continuation.finish(throwing: classified)
+                    return
+                }
+
+                let initMs = initStart.duration(to: .now).milliseconds
+
+                do {
+                    try await self.executor.executeStream(
+                        requestID: requestID,
+                        method: request.method,
+                        baseRequest: baseReq,
+                        allowsRetry: request.allowsRetry,
+                        initMs: initMs,
+                        additionalAdapters: request.requestAdapters,
+                        additionalInterceptors: request.interceptors
+                    ) { adapted, ctx, effectiveInterceptors, markYielded in
+                        if cancelToken.isCancelled {
+                            throw BlazeError.cancelled
+                        }
+                        try Task.checkCancellation()
+
+                        let responseLock = BlazeLock<HTTPURLResponse?>(nil)
+                        let responseHookTaskLock = BlazeLock<Task<Void, Never>?>(nil)
+
+                        let rawStream = AsyncThrowingStream<Data, Error> { innerContinuation in
+                            let dataTask = self.session.dataTask(with: adapted)
+                            dataTask.priority = priority.urlSessionTaskPriority
+                            if let requestRedirectPolicy {
+                                self.trustDelegate.registerRedirectPolicy(
+                                    forTaskIdentifier: dataTask.taskIdentifier,
+                                    policy: requestRedirectPolicy
+                                )
+                            }
+                            self.trustDelegate.registerStream(
+                                forTaskIdentifier: dataTask.taskIdentifier,
+                                requiredContentTypePrefix: requiredContentTypePrefix,
+                                acceptableStatusCodes: acceptableStatusCodes,
+                                acceptableContentTypes: acceptableContentTypes,
+                                captureBackendErrorBody: captureErrorBody,
+                                maxBodyBytes: self.configuration.maxResponseBodyBytes,
+                                onResponse: { httpResponse in
+                                    responseLock.setValue(httpResponse)
+                                    if !effectiveInterceptors.isEmpty {
+                                        let responseHeaders = BlazeHeaderExtractor.extract(from: httpResponse)
+                                        let responseContext = BlazeInterceptorResponseContext(
+                                            requestContext: ctx,
+                                            statusCode: httpResponse.statusCode,
+                                            headers: responseHeaders
+                                        )
+                                        let hookTask = Task {
+                                            for interceptor in effectiveInterceptors {
+                                                await interceptor.didReceiveResponse(context: responseContext)
+                                            }
+                                        }
+                                        responseHookTaskLock.setValue(hookTask)
+                                    }
+                                },
+                                continuation: innerContinuation
+                            )
+                            cancelToken.attach { [weak self, weak dataTask] in
+                                if let taskID = dataTask?.taskIdentifier {
+                                    self?.trustDelegate.removeStream(forTaskIdentifier: taskID)
+                                }
+                                dataTask?.cancel()
+                                innerContinuation.finish(throwing: CancellationError())
+                            }
+                            dataTask.resume()
+                        }
+
+                        var streamDecompressor: BlazeStreamingDecompressor?
+                        var resolvedEncoding = false
+                        var pendingMagicBuffer = Data()
+                        var totalOutputBytes = 0
+
+                        for try await chunk in rawStream {
+                            let payloadToProcess: Data
+                            if !resolvedEncoding {
+                                let detectedContentEncoding = responseLock.value?.value(forHTTPHeaderField: "Content-Encoding")
+                                if shouldDecompressStream, let encoding = detectedContentEncoding {
+                                    let tokens = BlazeBrotliCodec.encodingTokens(from: encoding)
+                                    if tokens.contains("br") || tokens.contains("brotli") {
+                                        resolvedEncoding = true
+                                        streamDecompressor = try BlazeStreamingDecompressor(
+                                            algorithm: .brotli,
+                                            maxDecompressedSize: maxDecompressedBytes
+                                        )
+                                        payloadToProcess = chunk
+                                    } else if tokens.contains("gzip") || tokens.contains("x-gzip") {
+                                        pendingMagicBuffer.append(chunk)
+                                        guard pendingMagicBuffer.count >= 2 else {
+                                            continue
+                                        }
+                                        resolvedEncoding = true
+                                        payloadToProcess = pendingMagicBuffer
+                                        pendingMagicBuffer.removeAll(keepingCapacity: false)
+                                        if payloadToProcess.starts(with: [0x1F, 0x8B]) {
+                                            streamDecompressor = try BlazeStreamingDecompressor(
+                                                algorithm: .gzip,
+                                                maxDecompressedSize: maxDecompressedBytes
+                                            )
+                                        }
+                                    } else if tokens.contains("deflate") {
+                                        pendingMagicBuffer.append(chunk)
+                                        guard pendingMagicBuffer.count >= 2 else {
+                                            continue
+                                        }
+                                        resolvedEncoding = true
+                                        payloadToProcess = pendingMagicBuffer
+                                        pendingMagicBuffer.removeAll(keepingCapacity: false)
+                                        let b0 = payloadToProcess[payloadToProcess.startIndex]
+                                        let b1 = payloadToProcess[payloadToProcess.startIndex + 1]
+                                        if (b0 & 0x0F) == 8 && (Int(b0) * 256 + Int(b1)) % 31 == 0 {
+                                            streamDecompressor = try BlazeStreamingDecompressor(
+                                                algorithm: .deflate,
+                                                maxDecompressedSize: maxDecompressedBytes
+                                            )
+                                        }
+                                    } else {
+                                        resolvedEncoding = true
+                                        payloadToProcess = chunk
+                                    }
+                                } else {
+                                    resolvedEncoding = true
+                                    payloadToProcess = chunk
+                                }
+                            } else {
+                                payloadToProcess = chunk
+                            }
+
+                            let outputChunk: Data
+                            if let decompressor = streamDecompressor {
+                                outputChunk = try decompressor.feed(payloadToProcess)
+                            } else {
+                                outputChunk = payloadToProcess
+                            }
+                            if !outputChunk.isEmpty {
+                                if let maxBytes = self.configuration.maxResponseBodyBytes {
+                                    totalOutputBytes += outputChunk.count
+                                    if totalOutputBytes > maxBytes {
+                                        throw BlazeError.decodingFailed("Response body exceeded limit of \(maxBytes) bytes.")
+                                    }
+                                }
+                                markYielded()
+                                continuation.yield(outputChunk)
+                            }
+                        }
+
+                        if !pendingMagicBuffer.isEmpty {
+                            if let maxBytes = self.configuration.maxResponseBodyBytes {
+                                totalOutputBytes += pendingMagicBuffer.count
+                                if totalOutputBytes > maxBytes {
+                                    throw BlazeError.decodingFailed("Response body exceeded limit of \(maxBytes) bytes.")
+                                }
+                            }
+                            markYielded()
+                            continuation.yield(pendingMagicBuffer)
+                            pendingMagicBuffer.removeAll(keepingCapacity: false)
+                        }
+
+                        if let decompressor = streamDecompressor {
+                            let finalChunk = try decompressor.finalize()
+                            if !finalChunk.isEmpty {
+                                if let maxBytes = self.configuration.maxResponseBodyBytes {
+                                    totalOutputBytes += finalChunk.count
+                                    if totalOutputBytes > maxBytes {
+                                        throw BlazeError.decodingFailed("Response body exceeded limit of \(maxBytes) bytes.")
+                                    }
+                                }
+                                markYielded()
+                                continuation.yield(finalChunk)
+                            }
+                        }
+
+                        await responseHookTaskLock.value?.value
+                        return responseLock.value?.statusCode ?? 200
+                    }
+                    continuation.finish()
+                } catch {
+                    continuation.finish(throwing: BlazeError.classify(error))
                 }
             }
-            continuation.onTermination = { _ in
+
+            self.requestRegistry.register(id: requestID, key: request.cancellationKey) {
                 cancelToken.cancel()
                 runner.cancel()
+            }
+            continuation.onTermination = { [weak self] _ in
+                cancelToken.cancel()
+                runner.cancel()
+                self?.requestRegistry.unregister(id: requestID)
             }
         }
     }
@@ -798,7 +703,11 @@ extension BlazeClient {
         let priority = request.executionPriority ?? configuration.defaultPriority
         let allowedAttempts = max(0, maxReconnectAttempts)
         return AsyncThrowingStream { continuation in
-            let task = Task.detached(priority: priority.taskPriority) {
+            let task = Task(priority: priority.taskPriority) { [weak self] in
+                guard let self else {
+                    continuation.finish(throwing: BlazeError.cancelled)
+                    return
+                }
                 var lastEventID: String?
                 var retryMs = 500
                 var attempt = 0
@@ -884,81 +793,79 @@ extension BlazeClient {
         let initStart = ContinuousClock.now
         var baseURLRequest = try buildURLRequest(request, includeEncodedBody: false)
         let shouldCompress = request.compressBody ?? configuration.enableBrotliRequestBodyCompression
-
-        let uploadFileURL: URL
-        var tempFileToDelete: URL?
-
-        switch request.body {
-        case .fileURL(let url):
-            if shouldCompress {
-                let generated = FileManager.default.temporaryDirectory
-                    .appendingPathComponent("blaze-upload-\(UUID().uuidString).br")
-                try BlazeBrotliCodec.compressFile(at: url, to: generated)
-                baseURLRequest.setValue("br", forHTTPHeaderField: "Content-Encoding")
-                uploadFileURL = generated
-                tempFileToDelete = generated
-            } else {
-                uploadFileURL = url
-            }
-        case .multipartParts:
-            let encoder = (request.contentType.makeEncoder() as? BlazeMultipartBodyEncoder)
-                ?? BlazeMultipartBodyEncoder()
-            if request.headers["Content-Type"] == nil {
-                baseURLRequest.setValue(encoder.contentTypeHeader, forHTTPHeaderField: "Content-Type")
-            }
-            let rawFileURL = try encoder.encodeToTemporaryFile(request.body!)
-            if shouldCompress {
-                defer { try? FileManager.default.removeItem(at: rawFileURL) }
-                let compressedFileURL = FileManager.default.temporaryDirectory
-                    .appendingPathComponent("blaze-upload-\(UUID().uuidString).multipart.br")
-                try BlazeBrotliCodec.compressFile(at: rawFileURL, to: compressedFileURL)
-                baseURLRequest.setValue("br", forHTTPHeaderField: "Content-Encoding")
-                uploadFileURL = compressedFileURL
-                tempFileToDelete = compressedFileURL
-            } else {
-                uploadFileURL = rawFileURL
-                tempFileToDelete = rawFileURL
-            }
-        case .formFields where Self.isMultipart(request.contentType):
-            let encoder = (request.contentType.makeEncoder() as? BlazeMultipartBodyEncoder)
-                ?? BlazeMultipartBodyEncoder()
-            if request.headers["Content-Type"] == nil {
-                baseURLRequest.setValue(encoder.contentTypeHeader, forHTTPHeaderField: "Content-Type")
-            }
-            let rawFileURL = try encoder.encodeToTemporaryFile(request.body!)
-            if shouldCompress {
-                defer { try? FileManager.default.removeItem(at: rawFileURL) }
-                let compressedFileURL = FileManager.default.temporaryDirectory
-                    .appendingPathComponent("blaze-upload-\(UUID().uuidString).multipart.br")
-                try BlazeBrotliCodec.compressFile(at: rawFileURL, to: compressedFileURL)
-                baseURLRequest.setValue("br", forHTTPHeaderField: "Content-Encoding")
-                uploadFileURL = compressedFileURL
-                tempFileToDelete = compressedFileURL
-            } else {
-                uploadFileURL = rawFileURL
-                tempFileToDelete = rawFileURL
-            }
-        case .some(let otherBody):
-            let encoder = request.contentType.makeEncoder()
-            if request.headers["Content-Type"] == nil {
-                baseURLRequest.setValue(encoder.contentTypeHeader, forHTTPHeaderField: "Content-Type")
-            }
-            let rawEncoded = try encoder.encode(otherBody)
-            let finalData: Data
-            if shouldCompress && !rawEncoded.isEmpty {
-                finalData = try BlazeBrotliCodec.compress(rawEncoded)
-                baseURLRequest.setValue("br", forHTTPHeaderField: "Content-Encoding")
-            } else {
-                finalData = rawEncoded
-            }
-            let generated = FileManager.default.temporaryDirectory
-                .appendingPathComponent("blaze-upload-\(UUID().uuidString).bin")
-            try finalData.write(to: generated, options: [.atomic])
-            uploadFileURL = generated
-            tempFileToDelete = generated
-        case .none:
+        guard let body = request.body else {
             throw BlazeError.encodingFailed("BlazeClient.upload(_:) requires a non-nil request body.")
         }
+
+        let contentType = request.contentType
+        let hasExplicitContentType = request.headers["Content-Type"] != nil
+        let prepared: (uploadFileURL: URL, tempFileToDelete: URL?, contentTypeHeader: String?, contentEncodingHeader: String?) = try await BlazeRuntimeSupport.offloadIO {
+            switch body {
+            case .fileURL(let url):
+                if shouldCompress {
+                    let generated = FileManager.default.temporaryDirectory
+                        .appendingPathComponent("blaze-upload-\(UUID().uuidString).br")
+                    try BlazeBrotliCodec.compressFile(at: url, to: generated)
+                    return (generated, generated, nil, "br")
+                } else {
+                    return (url, nil, nil, nil)
+                }
+            case .multipartParts:
+                let encoder = (contentType.makeEncoder() as? BlazeMultipartBodyEncoder)
+                    ?? BlazeMultipartBodyEncoder()
+                let ctHeader = hasExplicitContentType ? nil : encoder.contentTypeHeader
+                let rawFileURL = try encoder.encodeToTemporaryFile(body)
+                if shouldCompress {
+                    defer { try? FileManager.default.removeItem(at: rawFileURL) }
+                    let compressedFileURL = FileManager.default.temporaryDirectory
+                        .appendingPathComponent("blaze-upload-\(UUID().uuidString).multipart.br")
+                    try BlazeBrotliCodec.compressFile(at: rawFileURL, to: compressedFileURL)
+                    return (compressedFileURL, compressedFileURL, ctHeader, "br")
+                } else {
+                    return (rawFileURL, rawFileURL, ctHeader, nil)
+                }
+            case .formFields where Self.isMultipart(contentType):
+                let encoder = (contentType.makeEncoder() as? BlazeMultipartBodyEncoder)
+                    ?? BlazeMultipartBodyEncoder()
+                let ctHeader = hasExplicitContentType ? nil : encoder.contentTypeHeader
+                let rawFileURL = try encoder.encodeToTemporaryFile(body)
+                if shouldCompress {
+                    defer { try? FileManager.default.removeItem(at: rawFileURL) }
+                    let compressedFileURL = FileManager.default.temporaryDirectory
+                        .appendingPathComponent("blaze-upload-\(UUID().uuidString).multipart.br")
+                    try BlazeBrotliCodec.compressFile(at: rawFileURL, to: compressedFileURL)
+                    return (compressedFileURL, compressedFileURL, ctHeader, "br")
+                } else {
+                    return (rawFileURL, rawFileURL, ctHeader, nil)
+                }
+            default:
+                let encoder = contentType.makeEncoder()
+                let ctHeader = hasExplicitContentType ? nil : encoder.contentTypeHeader
+                let rawEncoded = try encoder.encode(body)
+                let finalData: Data
+                let ceHeader: String?
+                if shouldCompress && !rawEncoded.isEmpty {
+                    finalData = try BlazeBrotliCodec.compress(rawEncoded)
+                    ceHeader = "br"
+                } else {
+                    finalData = rawEncoded
+                    ceHeader = nil
+                }
+                let generated = FileManager.default.temporaryDirectory
+                    .appendingPathComponent("blaze-upload-\(UUID().uuidString).bin")
+                try finalData.write(to: generated, options: [.atomic])
+                return (generated, generated, ctHeader, ceHeader)
+            }
+        }
+
+        if let ctHeader = prepared.contentTypeHeader {
+            baseURLRequest.setValue(ctHeader, forHTTPHeaderField: "Content-Type")
+        }
+        if let ceHeader = prepared.contentEncodingHeader {
+            baseURLRequest.setValue(ceHeader, forHTTPHeaderField: "Content-Encoding")
+        }
+        let uploadFileURL = prepared.uploadFileURL
+        let tempFileToDelete = prepared.tempFileToDelete
 
         defer {
             if let tempFileToDelete {
@@ -998,6 +905,7 @@ extension BlazeClient {
         }
         let taskHolder = BlazeTaskHolder<URLSessionDataTask>()
         let delegate = self.trustDelegate
+        let maxBodyBytes = configuration.maxResponseBodyBytes
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
                 let task = self.session.dataTask(with: urlRequest)
@@ -1005,7 +913,10 @@ extension BlazeClient {
                 if let redirectPolicy {
                     delegate.registerRedirectPolicy(forTaskIdentifier: task.taskIdentifier, policy: redirectPolicy)
                 }
-                let reg = BlazeDefaultTrustDelegate.UploadRegistration(continuation: continuation)
+                let reg = BlazeDefaultTrustDelegate.UploadRegistration(
+                    maxBodyBytes: maxBodyBytes,
+                    continuation: continuation
+                )
                 delegate.registerProgressHandler(forTaskIdentifier: task.taskIdentifier, handler: progressHandler)
                 delegate.registerDataTask(forTaskIdentifier: task.taskIdentifier, registration: reg)
                 taskHolder.register(task)
@@ -1029,6 +940,7 @@ extension BlazeClient {
     ) async throws -> (data: Data, response: HTTPURLResponse, metrics: URLSessionTaskMetrics?) {
         let taskHolder = BlazeTaskHolder<URLSessionUploadTask>()
         let delegate = self.trustDelegate
+        let maxBodyBytes = configuration.maxResponseBodyBytes
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
                 let task = self.session.uploadTask(with: urlRequest, fromFile: fileURL)
@@ -1036,7 +948,10 @@ extension BlazeClient {
                 if let redirectPolicy {
                     delegate.registerRedirectPolicy(forTaskIdentifier: task.taskIdentifier, policy: redirectPolicy)
                 }
-                let reg = BlazeDefaultTrustDelegate.UploadRegistration(continuation: continuation)
+                let reg = BlazeDefaultTrustDelegate.UploadRegistration(
+                    maxBodyBytes: maxBodyBytes,
+                    continuation: continuation
+                )
                 delegate.registerProgressHandler(forTaskIdentifier: task.taskIdentifier, handler: progressHandler)
                 delegate.registerUpload(forTaskIdentifier: task.taskIdentifier, registration: reg)
                 taskHolder.register(task)

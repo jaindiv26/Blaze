@@ -118,7 +118,7 @@ public struct BlazeCertificatePinning: Sendable, Equatable {
         if let monotonicDeadlineUptime, currentUptime >= monotonicDeadlineUptime {
             return (.performDefaultHandling, nil)
         }
-        if let expirationDate, !enforceMonotonicExpiration, now >= expirationDate {
+        if let expirationDate, now >= expirationDate {
             return (.performDefaultHandling, nil)
         }
         if !pinnedHosts.isEmpty && !matchesPinnedHost(host) {
@@ -422,18 +422,49 @@ internal final class BlazeDefaultTrustDelegate: NSObject, URLSessionDelegate, UR
         "x-api-key"
     ]
 
-    struct StreamRegistration: Sendable {
+    final class StreamRegistration: @unchecked Sendable {
         let continuation: AsyncThrowingStream<Data, Error>.Continuation
         let requiredContentTypePrefix: String?
+        let acceptableStatusCodes: ClosedRange<Int>
+        let acceptableContentTypes: Set<String>?
+        let captureBackendErrorBody: Bool
+        let maxBodyBytes: Int?
+        var receivedBytes: Int = 0
         let onResponse: (@Sendable (HTTPURLResponse) -> Void)?
+        var errorResponse: HTTPURLResponse?
+        var errorBuffer: Data?
+
+        init(
+            continuation: AsyncThrowingStream<Data, Error>.Continuation,
+            requiredContentTypePrefix: String?,
+            acceptableStatusCodes: ClosedRange<Int> = 200...299,
+            acceptableContentTypes: Set<String>? = nil,
+            captureBackendErrorBody: Bool = false,
+            maxBodyBytes: Int? = nil,
+            onResponse: (@Sendable (HTTPURLResponse) -> Void)?
+        ) {
+            self.continuation = continuation
+            self.requiredContentTypePrefix = requiredContentTypePrefix
+            self.acceptableStatusCodes = acceptableStatusCodes
+            self.acceptableContentTypes = acceptableContentTypes
+            self.captureBackendErrorBody = captureBackendErrorBody
+            self.maxBodyBytes = maxBodyBytes
+            self.onResponse = onResponse
+        }
     }
 
     final class UploadRegistration: @unchecked Sendable {
         var response: HTTPURLResponse?
         var data = Data()
+        let maxBodyBytes: Int?
+        var overflowError: Error?
         private let continuationLock: BlazeLock<CheckedContinuation<(data: Data, response: HTTPURLResponse, metrics: URLSessionTaskMetrics?), Error>?>
 
-        init(continuation: CheckedContinuation<(data: Data, response: HTTPURLResponse, metrics: URLSessionTaskMetrics?), Error>) {
+        init(
+            maxBodyBytes: Int? = nil,
+            continuation: CheckedContinuation<(data: Data, response: HTTPURLResponse, metrics: URLSessionTaskMetrics?), Error>
+        ) {
+            self.maxBodyBytes = maxBodyBytes
             self.continuationLock = BlazeLock(continuation)
         }
 
@@ -482,20 +513,24 @@ internal final class BlazeDefaultTrustDelegate: NSObject, URLSessionDelegate, UR
         }
     }
 
+    private struct TaskEntry: @unchecked Sendable {
+        var isActive: Bool = false
+        var metrics: URLSessionTaskMetrics?
+        var isTaintedCrossOrigin: Bool = false
+        var redirectPolicy: BlazeRedirectPolicy?
+        var progressHandler: (@Sendable (BlazeTransferProgress) -> Void)?
+        var dataReg: UploadRegistration?
+        var uploadReg: UploadRegistration?
+        var streamReg: StreamRegistration?
+        var downloadReg: DownloadRegistration?
+    }
+
     private let redirectPolicy: BlazeRedirectPolicy
     private let sensitiveRedirectHeaders: Set<String>
     private let authenticationChallengeHandler: BlazeAuthenticationChallengeHandler?
     private let onBackgroundDownloadCompleted: (@Sendable (BlazeDownloadResult) -> Void)?
     private let captureBackendErrorBody: Bool
-    private let metricsByTaskID = BlazeLock<[Int: URLSessionTaskMetrics]>([:])
-    private let activeTaskIDs = BlazeLock<Set<Int>>([])
-    private let taintedCrossOriginTaskIDs = BlazeLock<Set<Int>>([])
-    private let redirectPolicyByTaskID = BlazeLock<[Int: BlazeRedirectPolicy]>([:])
-    private let progressHandlersByTaskID = BlazeLock<[Int: @Sendable (BlazeTransferProgress) -> Void]>([:])
-    private let streamByTaskID = BlazeLock<[Int: StreamRegistration]>([:])
-    private let uploadByTaskID = BlazeLock<[Int: UploadRegistration]>([:])
-    private let dataByTaskID = BlazeLock<[Int: UploadRegistration]>([:])
-    private let downloadByTaskID = BlazeLock<[Int: DownloadRegistration]>([:])
+    private let tasksLock = BlazeLock<[Int: TaskEntry]>([:])
     private let backgroundHandlerLock = BlazeLock<(@Sendable () -> Void)?>(nil)
 
     init(
@@ -515,7 +550,7 @@ internal final class BlazeDefaultTrustDelegate: NSObject, URLSessionDelegate, UR
     }
 
     internal var pendingMetricsCountForTesting: Int {
-        metricsByTaskID.value.count
+        tasksLock.withLock { $0.values.count { $0.metrics != nil } }
     }
 
     func setBackgroundCompletionHandler(_ handler: @escaping @Sendable () -> Void) {
@@ -526,89 +561,121 @@ internal final class BlazeDefaultTrustDelegate: NSObject, URLSessionDelegate, UR
         forTaskIdentifier identifier: Int,
         handler: @escaping @Sendable (BlazeTransferProgress) -> Void
     ) {
-        activeTaskIDs.withLock { _ = $0.insert(identifier) }
-        progressHandlersByTaskID.withLock { $0[identifier] = handler }
+        tasksLock.withLock { map in
+            var entry = map[identifier] ?? TaskEntry()
+            entry.isActive = true
+            entry.progressHandler = handler
+            map[identifier] = entry
+        }
     }
 
     func registerRedirectPolicy(forTaskIdentifier identifier: Int, policy: BlazeRedirectPolicy) {
-        redirectPolicyByTaskID.withLock { $0[identifier] = policy }
+        tasksLock.withLock { map in
+            var entry = map[identifier] ?? TaskEntry()
+            entry.redirectPolicy = policy
+            map[identifier] = entry
+        }
     }
 
     func registerDataTask(
         forTaskIdentifier identifier: Int,
         registration: UploadRegistration
     ) {
-        activeTaskIDs.withLock { _ = $0.insert(identifier) }
-        dataByTaskID.withLock { $0[identifier] = registration }
+        tasksLock.withLock { map in
+            var entry = map[identifier] ?? TaskEntry()
+            entry.isActive = true
+            entry.dataReg = registration
+            map[identifier] = entry
+        }
     }
 
     func removeDataTask(forTaskIdentifier identifier: Int) -> UploadRegistration? {
-        activeTaskIDs.withLock { _ = $0.remove(identifier) }
-        taintedCrossOriginTaskIDs.withLock { _ = $0.remove(identifier) }
-        redirectPolicyByTaskID.withLock { _ = $0.removeValue(forKey: identifier) }
-        return dataByTaskID.withLock { $0.removeValue(forKey: identifier) }
+        tasksLock.withLock { map in
+            guard let entry = map.removeValue(forKey: identifier) else { return nil }
+            return entry.dataReg
+        }
     }
 
     func consumeMetrics(forTaskIdentifier identifier: Int) -> URLSessionTaskMetrics? {
-        activeTaskIDs.withLock { _ = $0.remove(identifier) }
-        progressHandlersByTaskID.withLock { _ = $0.removeValue(forKey: identifier) }
-        return metricsByTaskID.withLock { $0.removeValue(forKey: identifier) }
+        tasksLock.withLock { map in
+            guard var entry = map[identifier] else { return nil }
+            let metrics = entry.metrics
+            entry.isActive = false
+            entry.metrics = nil
+            entry.progressHandler = nil
+            if entry.dataReg == nil, entry.uploadReg == nil, entry.streamReg == nil, entry.downloadReg == nil {
+                map.removeValue(forKey: identifier)
+            } else {
+                map[identifier] = entry
+            }
+            return metrics
+        }
     }
 
     func registerStream(
         forTaskIdentifier identifier: Int,
         requiredContentTypePrefix: String? = nil,
+        acceptableStatusCodes: ClosedRange<Int> = 200...299,
+        acceptableContentTypes: Set<String>? = nil,
+        captureBackendErrorBody: Bool = false,
+        maxBodyBytes: Int? = nil,
         onResponse: (@Sendable (HTTPURLResponse) -> Void)? = nil,
         continuation: AsyncThrowingStream<Data, Error>.Continuation
     ) {
-        activeTaskIDs.withLock { _ = $0.insert(identifier) }
-        streamByTaskID.withLock {
-            $0[identifier] = StreamRegistration(
+        tasksLock.withLock { map in
+            var entry = map[identifier] ?? TaskEntry()
+            entry.isActive = true
+            entry.streamReg = StreamRegistration(
                 continuation: continuation,
                 requiredContentTypePrefix: requiredContentTypePrefix?.lowercased(),
+                acceptableStatusCodes: acceptableStatusCodes,
+                acceptableContentTypes: acceptableContentTypes.map { Set($0.map { $0.lowercased() }) },
+                captureBackendErrorBody: captureBackendErrorBody,
+                maxBodyBytes: maxBodyBytes,
                 onResponse: onResponse
             )
+            map[identifier] = entry
         }
     }
 
     func removeStream(forTaskIdentifier identifier: Int) {
-        activeTaskIDs.withLock { _ = $0.remove(identifier) }
-        taintedCrossOriginTaskIDs.withLock { _ = $0.remove(identifier) }
-        redirectPolicyByTaskID.withLock { _ = $0.removeValue(forKey: identifier) }
-        _ = metricsByTaskID.withLock { $0.removeValue(forKey: identifier) }
-        _ = streamByTaskID.withLock { $0.removeValue(forKey: identifier) }
+        tasksLock.withLock { _ = $0.removeValue(forKey: identifier) }
     }
 
     func registerUpload(
         forTaskIdentifier identifier: Int,
         registration: UploadRegistration
     ) {
-        activeTaskIDs.withLock { _ = $0.insert(identifier) }
-        uploadByTaskID.withLock { $0[identifier] = registration }
+        tasksLock.withLock { map in
+            var entry = map[identifier] ?? TaskEntry()
+            entry.isActive = true
+            entry.uploadReg = registration
+            map[identifier] = entry
+        }
     }
 
     func removeUpload(forTaskIdentifier identifier: Int) -> UploadRegistration? {
-        activeTaskIDs.withLock { _ = $0.remove(identifier) }
-        taintedCrossOriginTaskIDs.withLock { _ = $0.remove(identifier) }
-        redirectPolicyByTaskID.withLock { _ = $0.removeValue(forKey: identifier) }
-        _ = metricsByTaskID.withLock { $0.removeValue(forKey: identifier) }
-        return uploadByTaskID.withLock { $0.removeValue(forKey: identifier) }
+        tasksLock.withLock { map in
+            map.removeValue(forKey: identifier)?.uploadReg
+        }
     }
 
     func registerDownload(
         forTaskIdentifier identifier: Int,
         registration: DownloadRegistration
     ) {
-        activeTaskIDs.withLock { _ = $0.insert(identifier) }
-        downloadByTaskID.withLock { $0[identifier] = registration }
+        tasksLock.withLock { map in
+            var entry = map[identifier] ?? TaskEntry()
+            entry.isActive = true
+            entry.downloadReg = registration
+            map[identifier] = entry
+        }
     }
 
     func removeDownload(forTaskIdentifier identifier: Int) -> DownloadRegistration? {
-        activeTaskIDs.withLock { _ = $0.remove(identifier) }
-        taintedCrossOriginTaskIDs.withLock { _ = $0.remove(identifier) }
-        redirectPolicyByTaskID.withLock { _ = $0.removeValue(forKey: identifier) }
-        _ = metricsByTaskID.withLock { $0.removeValue(forKey: identifier) }
-        return downloadByTaskID.withLock { $0.removeValue(forKey: identifier) }
+        tasksLock.withLock { map in
+            map.removeValue(forKey: identifier)?.downloadReg
+        }
     }
 
     // MARK: TLS & Authentication Challenges
@@ -678,18 +745,23 @@ internal final class BlazeDefaultTrustDelegate: NSObject, URLSessionDelegate, UR
         completionHandler: @escaping @Sendable (URLRequest?) -> Void
     ) {
         let taskID = task.taskIdentifier
-        let effectivePolicy = redirectPolicyByTaskID.value[taskID] ?? redirectPolicy
         let hopSource = response.url ?? task.currentRequest?.url ?? task.originalRequest?.url
         let matchesOriginal = Self.isSameOrigin(original: task.originalRequest?.url, redirected: request.url)
         let matchesCurrent = Self.isSameOrigin(original: hopSource, redirected: request.url)
         let sameOrigin = matchesOriginal && matchesCurrent
 
-        let isTainted = taintedCrossOriginTaskIDs.withLock { tainted -> Bool in
+        let (effectivePolicy, isTainted) = tasksLock.withLock { map -> (BlazeRedirectPolicy, Bool) in
+            var entry = map[taskID] ?? TaskEntry()
+            let policy = entry.redirectPolicy ?? redirectPolicy
+            let tainted: Bool
             if !sameOrigin {
-                tainted.insert(taskID)
-                return true
+                entry.isTaintedCrossOrigin = true
+                tainted = true
+                map[taskID] = entry
+            } else {
+                tainted = entry.isTaintedCrossOrigin
             }
-            return tainted.contains(taskID)
+            return (policy, tainted)
         }
 
         switch effectivePolicy {
@@ -702,6 +774,12 @@ internal final class BlazeDefaultTrustDelegate: NSObject, URLSessionDelegate, UR
                     for key in fields.keys where sensitiveRedirectHeaders.contains(key.lowercased()) {
                         sanitized.setValue(nil, forHTTPHeaderField: key)
                     }
+                }
+                if sanitized.httpBody != nil || sanitized.httpBodyStream != nil {
+                    sanitized.httpBody = nil
+                    sanitized.httpBodyStream = nil
+                    sanitized.setValue(nil, forHTTPHeaderField: "Content-Length")
+                    sanitized.setValue(nil, forHTTPHeaderField: "Content-Type")
                 }
                 completionHandler(sanitized)
             }
@@ -720,10 +798,11 @@ internal final class BlazeDefaultTrustDelegate: NSObject, URLSessionDelegate, UR
         didFinishCollecting metrics: URLSessionTaskMetrics
     ) {
         let taskID = task.taskIdentifier
-        guard activeTaskIDs.value.contains(taskID) else {
-            return
+        tasksLock.withLock { map in
+            guard var entry = map[taskID], entry.isActive else { return }
+            entry.metrics = metrics
+            map[taskID] = entry
         }
-        metricsByTaskID.withLock { $0[taskID] = metrics }
     }
 
     func urlSession(
@@ -733,16 +812,42 @@ internal final class BlazeDefaultTrustDelegate: NSObject, URLSessionDelegate, UR
         totalBytesSent: Int64,
         totalBytesExpectedToSend: Int64
     ) {
-        let taskID = task.taskIdentifier
-        if let handler = progressHandlersByTaskID.value[taskID] {
-            handler(BlazeTransferProgress(
-                bytesTransferred: totalBytesSent,
-                totalBytesExpected: totalBytesExpectedToSend
-            ))
-        }
+        let handler = tasksLock.withLock { $0[task.taskIdentifier]?.progressHandler }
+        handler?(BlazeTransferProgress(
+            bytesTransferred: totalBytesSent,
+            totalBytesExpected: totalBytesExpectedToSend
+        ))
     }
 
     // MARK: Data / Upload / Streaming Delegate
+
+    private static func isStreamContentTypeAcceptable(
+        _ contentTypeHeader: String?,
+        requiredPrefix: String?,
+        acceptableContentTypes: Set<String>?
+    ) -> Bool {
+        let normalizedMime = contentTypeHeader?
+            .split(separator: ";", maxSplits: 1)
+            .first?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+
+        if let requiredPrefix {
+            guard let normalizedMime, normalizedMime.hasPrefix(requiredPrefix) else {
+                return false
+            }
+        }
+        if let acceptableContentTypes, !acceptableContentTypes.isEmpty {
+            guard let normalizedMime else { return false }
+            if acceptableContentTypes.contains(normalizedMime) { return true }
+            if let slash = normalizedMime.firstIndex(of: "/") {
+                let typeWildcard = String(normalizedMime[..<slash]) + "/*"
+                if acceptableContentTypes.contains(typeWildcard) { return true }
+            }
+            return acceptableContentTypes.contains("*/*")
+        }
+        return true
+    }
 
     func urlSession(
         _ session: URLSession,
@@ -750,54 +855,95 @@ internal final class BlazeDefaultTrustDelegate: NSObject, URLSessionDelegate, UR
         didReceive response: URLResponse,
         completionHandler: @escaping @Sendable (URLSession.ResponseDisposition) -> Void
     ) {
-        if let dataReg = dataByTaskID.value[dataTask.taskIdentifier] {
-            dataReg.response = response as? HTTPURLResponse
+        let entry = tasksLock.withLock { $0[dataTask.taskIdentifier] }
+        if let dataReg = entry?.dataReg {
+            let httpResponse = response as? HTTPURLResponse
+            dataReg.response = httpResponse
+            if let maxBytes = dataReg.maxBodyBytes,
+               response.expectedContentLength > 0,
+               response.expectedContentLength > Int64(maxBytes) {
+                dataReg.overflowError = BlazeError.decodingFailed("Response body exceeded limit of \(maxBytes) bytes.")
+                completionHandler(.cancel)
+                return
+            }
             completionHandler(.allow)
             return
         }
-        if let uploadReg = uploadByTaskID.value[dataTask.taskIdentifier] {
+        if let uploadReg = entry?.uploadReg {
             uploadReg.response = response as? HTTPURLResponse
+            if let maxBytes = uploadReg.maxBodyBytes,
+               response.expectedContentLength > 0,
+               response.expectedContentLength > Int64(maxBytes) {
+                uploadReg.overflowError = BlazeError.decodingFailed("Response body exceeded limit of \(maxBytes) bytes.")
+                completionHandler(.cancel)
+                return
+            }
             completionHandler(.allow)
             return
         }
 
-        guard let reg = streamByTaskID.value[dataTask.taskIdentifier] else {
+        guard let reg = entry?.streamReg else {
             completionHandler(.allow)
             return
         }
         guard let httpResponse = response as? HTTPURLResponse else {
-            streamByTaskID.withLock { _ = $0.removeValue(forKey: dataTask.taskIdentifier) }
+            tasksLock.withLock { _ = $0.removeValue(forKey: dataTask.taskIdentifier) }
             reg.continuation.finish(throwing: BlazeError.invalidResponse)
             completionHandler(.cancel)
             return
         }
         reg.onResponse?(httpResponse)
-        guard (200..<300).contains(httpResponse.statusCode) else {
-            let headers = BlazeHeaderExtractor.extract(from: httpResponse)
-            streamByTaskID.withLock { _ = $0.removeValue(forKey: dataTask.taskIdentifier) }
-            reg.continuation.finish(
-                throwing: BlazeError.backendFailure(statusCode: httpResponse.statusCode, headers: headers)
-            )
+        guard reg.acceptableStatusCodes.contains(httpResponse.statusCode) else {
+            if reg.captureBackendErrorBody {
+                reg.errorResponse = httpResponse
+                reg.errorBuffer = Data()
+                completionHandler(.allow)
+            } else {
+                let headers = BlazeHeaderExtractor.extract(from: httpResponse)
+                tasksLock.withLock { _ = $0.removeValue(forKey: dataTask.taskIdentifier) }
+                reg.continuation.finish(
+                    throwing: BlazeError.backendFailure(statusCode: httpResponse.statusCode, headers: headers)
+                )
+                completionHandler(.cancel)
+            }
+            return
+        }
+        let headers = BlazeHeaderExtractor.extract(from: httpResponse)
+        if !Self.isStreamContentTypeAcceptable(
+            headers["Content-Type"],
+            requiredPrefix: reg.requiredContentTypePrefix,
+            acceptableContentTypes: reg.acceptableContentTypes
+        ) {
+            tasksLock.withLock { _ = $0.removeValue(forKey: dataTask.taskIdentifier) }
+            reg.continuation.finish(throwing: BlazeError.invalidResponse)
             completionHandler(.cancel)
             return
         }
-        if let requiredPrefix = reg.requiredContentTypePrefix {
-            let headers = BlazeHeaderExtractor.extract(from: httpResponse)
-            if let contentType = headers["Content-Type"]?.lowercased(),
-               !contentType.hasPrefix(requiredPrefix) {
-                streamByTaskID.withLock { _ = $0.removeValue(forKey: dataTask.taskIdentifier) }
-                reg.continuation.finish(throwing: BlazeError.invalidResponse)
-                completionHandler(.cancel)
-                return
-            }
+        if let maxBytes = reg.maxBodyBytes,
+           httpResponse.expectedContentLength > 0,
+           httpResponse.expectedContentLength > Int64(maxBytes) {
+            tasksLock.withLock { _ = $0.removeValue(forKey: dataTask.taskIdentifier) }
+            reg.continuation.finish(
+                throwing: BlazeError.decodingFailed("Response body exceeded limit of \(maxBytes) bytes.")
+            )
+            completionHandler(.cancel)
+            return
         }
         completionHandler(.allow)
     }
 
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
-        if let dataReg = dataByTaskID.value[dataTask.taskIdentifier] {
+        let entry = tasksLock.withLock { $0[dataTask.taskIdentifier] }
+        if let dataReg = entry?.dataReg {
+            if let maxBytes = dataReg.maxBodyBytes,
+               dataReg.data.count + data.count > maxBytes {
+                dataReg.overflowError = BlazeError.decodingFailed("Response body exceeded limit of \(maxBytes) bytes.")
+                dataReg.data.removeAll(keepingCapacity: false)
+                dataTask.cancel()
+                return
+            }
             dataReg.data.append(data)
-            if let handler = progressHandlersByTaskID.value[dataTask.taskIdentifier] {
+            if let handler = entry?.progressHandler {
                 handler(BlazeTransferProgress(
                     bytesTransferred: Int64(dataReg.data.count),
                     totalBytesExpected: dataTask.countOfBytesExpectedToReceive
@@ -805,11 +951,41 @@ internal final class BlazeDefaultTrustDelegate: NSObject, URLSessionDelegate, UR
             }
             return
         }
-        if let uploadReg = uploadByTaskID.value[dataTask.taskIdentifier] {
+        if let uploadReg = entry?.uploadReg {
+            let cap = uploadReg.maxBodyBytes ?? (16 * 1024 * 1024)
+            if uploadReg.data.count + data.count > cap {
+                uploadReg.overflowError = BlazeError.decodingFailed("Response body exceeded limit of \(cap) bytes.")
+                uploadReg.data.removeAll(keepingCapacity: false)
+                dataTask.cancel()
+                return
+            }
             uploadReg.data.append(data)
             return
         }
-        if let reg = streamByTaskID.value[dataTask.taskIdentifier] {
+        if let reg = entry?.streamReg {
+            if reg.errorResponse != nil {
+                var buf = reg.errorBuffer ?? Data()
+                let remaining = Self.maxDownloadErrorBodyBytes - buf.count
+                if remaining > 0 {
+                    buf.append(data.prefix(remaining))
+                    reg.errorBuffer = buf
+                }
+                if buf.count >= Self.maxDownloadErrorBodyBytes {
+                    dataTask.cancel()
+                }
+                return
+            }
+            if let maxBytes = reg.maxBodyBytes {
+                reg.receivedBytes += data.count
+                if reg.receivedBytes > maxBytes {
+                    tasksLock.withLock { _ = $0.removeValue(forKey: dataTask.taskIdentifier) }
+                    reg.continuation.finish(
+                        throwing: BlazeError.decodingFailed("Response body exceeded limit of \(maxBytes) bytes.")
+                    )
+                    dataTask.cancel()
+                    return
+                }
+            }
             reg.continuation.yield(data)
         }
     }
@@ -823,7 +999,7 @@ internal final class BlazeDefaultTrustDelegate: NSObject, URLSessionDelegate, UR
         totalBytesWritten: Int64,
         totalBytesExpectedToWrite: Int64
     ) {
-        if let reg = downloadByTaskID.value[downloadTask.taskIdentifier] {
+        if let reg = tasksLock.withLock({ $0[downloadTask.taskIdentifier]?.downloadReg }) {
             reg.progress(
                 BlazeTransferProgress(
                     bytesTransferred: totalBytesWritten,
@@ -838,16 +1014,15 @@ internal final class BlazeDefaultTrustDelegate: NSObject, URLSessionDelegate, UR
         downloadTask: URLSessionDownloadTask,
         didFinishDownloadingTo location: URL
     ) {
-        // Hold `registration` in `downloadByTaskID` until `didCompleteWithError` fires so `didFinishCollecting`
-        // metrics and task completion errors are deterministically synchronized and cleaned up without leaking.
-        let registration = downloadByTaskID.value[downloadTask.taskIdentifier]
+        let registration = tasksLock.withLock { $0[downloadTask.taskIdentifier]?.downloadReg }
 
         guard let registration else {
             if let desc = downloadTask.taskDescription,
-               let fallbackDest = URL(string: desc),
-               fallbackDest.isFileURL,
+               let rawFallback = URL(string: desc),
+               rawFallback.isFileURL,
                let httpResponse = downloadTask.response as? HTTPURLResponse,
                (200..<300).contains(httpResponse.statusCode) {
+                let fallbackDest = BlazeRuntimeSupport.reresolvedContainerFileURL(rawFallback)
                 if (try? Self.moveDownloadedFile(from: location, to: fallbackDest)) != nil {
                     let result = BlazeDownloadResult(
                         requestID: UUID(),
@@ -908,21 +1083,29 @@ internal final class BlazeDefaultTrustDelegate: NSObject, URLSessionDelegate, UR
         let parent = destinationURL.deletingLastPathComponent()
         try fm.createDirectory(at: parent, withIntermediateDirectories: true)
         if fm.fileExists(atPath: destinationURL.path) {
-            try fm.removeItem(at: destinationURL)
+            _ = try fm.replaceItemAt(destinationURL, withItemAt: location)
+        } else {
+            do {
+                try fm.moveItem(at: location, to: destinationURL)
+            } catch CocoaError.fileWriteFileExists {
+                _ = try fm.replaceItemAt(destinationURL, withItemAt: location)
+            }
         }
-        try fm.moveItem(at: location, to: destinationURL)
     }
 
     // MARK: Task Completion & Background Session
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: (any Error)?) {
         let taskID = task.taskIdentifier
+        guard let entry = tasksLock.withLock({ $0.removeValue(forKey: taskID) }) else {
+            return
+        }
+        let metrics = entry.metrics
 
-        if let dataReg = dataByTaskID.withLock({ $0.removeValue(forKey: taskID) }) {
-            let metrics = consumeMetrics(forTaskIdentifier: taskID)
-            taintedCrossOriginTaskIDs.withLock { _ = $0.remove(taskID) }
-            redirectPolicyByTaskID.withLock { _ = $0.removeValue(forKey: taskID) }
-            if let error {
+        if let dataReg = entry.dataReg {
+            if let overflow = dataReg.overflowError {
+                dataReg.resume(with: .failure(overflow))
+            } else if let error {
                 dataReg.resume(with: .failure(error))
             } else if let httpResponse = dataReg.response ?? (task.response as? HTTPURLResponse) {
                 dataReg.resume(with: .success((dataReg.data, httpResponse, metrics)))
@@ -932,11 +1115,10 @@ internal final class BlazeDefaultTrustDelegate: NSObject, URLSessionDelegate, UR
             return
         }
 
-        if let uploadReg = uploadByTaskID.withLock({ $0.removeValue(forKey: taskID) }) {
-            let metrics = consumeMetrics(forTaskIdentifier: taskID)
-            taintedCrossOriginTaskIDs.withLock { _ = $0.remove(taskID) }
-            redirectPolicyByTaskID.withLock { _ = $0.removeValue(forKey: taskID) }
-            if let error {
+        if let uploadReg = entry.uploadReg {
+            if let overflow = uploadReg.overflowError {
+                uploadReg.resume(with: .failure(overflow))
+            } else if let error {
                 uploadReg.resume(with: .failure(error))
             } else if let httpResponse = uploadReg.response ?? (task.response as? HTTPURLResponse) {
                 uploadReg.resume(with: .success((uploadReg.data, httpResponse, metrics)))
@@ -946,11 +1128,17 @@ internal final class BlazeDefaultTrustDelegate: NSObject, URLSessionDelegate, UR
             return
         }
 
-        if let streamReg = streamByTaskID.withLock({ $0.removeValue(forKey: taskID) }) {
-            _ = consumeMetrics(forTaskIdentifier: taskID)
-            taintedCrossOriginTaskIDs.withLock { _ = $0.remove(taskID) }
-            redirectPolicyByTaskID.withLock { _ = $0.removeValue(forKey: taskID) }
-            if let error {
+        if let streamReg = entry.streamReg {
+            if let errorResponse = streamReg.errorResponse {
+                let headers = BlazeHeaderExtractor.extract(from: errorResponse)
+                streamReg.continuation.finish(
+                    throwing: BlazeError.backendFailure(
+                        statusCode: errorResponse.statusCode,
+                        headers: headers,
+                        bodyData: streamReg.errorBuffer
+                    )
+                )
+            } else if let error {
                 streamReg.continuation.finish(throwing: BlazeError.classify(error))
             } else {
                 streamReg.continuation.finish()
@@ -958,10 +1146,7 @@ internal final class BlazeDefaultTrustDelegate: NSObject, URLSessionDelegate, UR
             return
         }
 
-        if let downloadReg = downloadByTaskID.withLock({ $0.removeValue(forKey: taskID) }) {
-            let metrics = consumeMetrics(forTaskIdentifier: taskID)
-            taintedCrossOriginTaskIDs.withLock { _ = $0.remove(taskID) }
-            redirectPolicyByTaskID.withLock { _ = $0.removeValue(forKey: taskID) }
+        if let downloadReg = entry.downloadReg {
             if let pending = downloadReg.pendingResult {
                 if case .success(var res) = pending {
                     if let metrics {
@@ -985,10 +1170,6 @@ internal final class BlazeDefaultTrustDelegate: NSObject, URLSessionDelegate, UR
             }
             return
         }
-
-        _ = consumeMetrics(forTaskIdentifier: taskID)
-        taintedCrossOriginTaskIDs.withLock { _ = $0.remove(taskID) }
-        redirectPolicyByTaskID.withLock { _ = $0.removeValue(forKey: taskID) }
     }
 
     func urlSessionDidFinishEvents(forBackgroundURLSession session: URLSession) {
