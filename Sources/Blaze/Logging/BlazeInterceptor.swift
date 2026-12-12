@@ -96,6 +96,23 @@ public struct BlazeInterceptorRequestContext: Sendable, Equatable {
     }
 }
 
+/// Sanitized HTTP response metadata exposed to interceptors — strictly excludes response bodies.
+public struct BlazeInterceptorResponseContext: Sendable, Equatable {
+    public let requestContext: BlazeInterceptorRequestContext
+    public let statusCode: Int
+    public let headerNames: [String]
+
+    public init(
+        requestContext: BlazeInterceptorRequestContext,
+        statusCode: Int,
+        headers: BlazeHeaders
+    ) {
+        self.requestContext = requestContext
+        self.statusCode = statusCode
+        self.headerNames = headers.sortedPairs.map(\.name)
+    }
+}
+
 /// Sanitized log entry emitted on request completion (success or failure).
 /// Guarantees request and response bodies are NEVER logged.
 public struct BlazeNetworkLogEntry: Sendable, Equatable {
@@ -164,7 +181,12 @@ public struct BlazeNetworkLogEntry: Sendable, Equatable {
 /// Protocol for observing sanitized API lifecycle events.
 public protocol BlazeInterceptor: Sendable {
     func willSend(context: BlazeInterceptorRequestContext) async
+    func didReceiveResponse(context: BlazeInterceptorResponseContext) async
     func didComplete(entry: BlazeNetworkLogEntry) async
+}
+
+public extension BlazeInterceptor {
+    func didReceiveResponse(context: BlazeInterceptorResponseContext) async {}
 }
 
 /// Destination closure or custom handler for captured `BlazeNetworkLogEntry` records.

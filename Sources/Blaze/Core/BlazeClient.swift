@@ -98,7 +98,7 @@ public final class BlazeClient: @unchecked Sendable {
             maxTotalRetries: configuration.maxTotalRetries,
             requestAdapters: configuration.requestAdapters,
             authRefreshHandler: configuration.authRefreshHandler,
-            authCoordinator: BlazeAuthRefreshCoordinator(),
+            authCoordinator: configuration.sharedAuthCoordinator ?? BlazeAuthRefreshCoordinator(),
             circuitBreaker: resolvedBreaker,
             rateLimiter: resolvedLimiter,
             interceptors: resolvedInterceptors,
@@ -120,6 +120,9 @@ public final class BlazeClient: @unchecked Sendable {
         sessionConfig.timeoutIntervalForResource = configuration.resourceTimeout
         sessionConfig.waitsForConnectivity = configuration.waitsForConnectivity
         sessionConfig.allowsConstrainedNetworkAccess = configuration.allowsConstrainedNetworkAccess
+        if #available(iOS 26.1, macOS 26.1, *) {
+            sessionConfig.allowsUltraConstrainedNetworkAccess = configuration.allowsUltraConstrainedNetworkAccess
+        }
         sessionConfig.allowsExpensiveNetworkAccess = configuration.allowsExpensiveNetworkAccess
         sessionConfig.allowsCellularAccess = configuration.allowsCellularAccess
         sessionConfig.httpMaximumConnectionsPerHost = max(1, configuration.httpMaximumConnectionsPerHost)
@@ -136,7 +139,8 @@ public final class BlazeClient: @unchecked Sendable {
             redirectPolicy: configuration.redirectPolicy,
             additionalSensitiveRedirectHeaders: configuration.additionalSensitiveRedirectHeaders,
             authenticationChallengeHandler: configuration.authenticationChallengeHandler,
-            onBackgroundDownloadCompleted: configuration.onBackgroundDownloadCompleted
+            onBackgroundDownloadCompleted: configuration.onBackgroundDownloadCompleted,
+            captureBackendErrorBody: configuration.captureBackendErrorBody
         )
         let delegateQueue = OperationQueue()
         delegateQueue.name = "com.blaze.api.urlsession"
@@ -152,6 +156,11 @@ public final class BlazeClient: @unchecked Sendable {
             }
         } else {
             self.memoryPressureMonitor = nil
+        }
+
+        let tempDirectory = FileManager.default.temporaryDirectory
+        DispatchQueue.global(qos: .utility).async {
+            _ = Self.cleanupStaleTemporaryUploadFiles(olderThan: 3600, in: tempDirectory)
         }
     }
 
@@ -269,7 +278,7 @@ public final class BlazeClient: @unchecked Sendable {
 
             if self.configuration.enableRequestCoalescing, request.method == .get, request.body == nil {
                 let coalescingKey = try await self.resolveCoalescingKey(for: request, requestID: requestID)
-                return try await self.coalescer.run(
+                let sharedResponse = try await self.coalescer.run(
                     key: coalescingKey,
                     priority: priority.taskPriority,
                     onProgress: emitProgress
@@ -281,6 +290,17 @@ public final class BlazeClient: @unchecked Sendable {
                         progressHandler: coalescedProgress
                     )
                 }
+                if sharedResponse.requestID == requestID {
+                    return sharedResponse
+                }
+                return BlazeResponse(
+                    requestID: requestID,
+                    value: sharedResponse.value,
+                    statusCode: sharedResponse.statusCode,
+                    headers: sharedResponse.headers,
+                    url: sharedResponse.url,
+                    metric: sharedResponse.metric
+                )
             }
 
             return try await self.performRequest(
@@ -537,10 +557,10 @@ public final class BlazeClient: @unchecked Sendable {
 
         let initMs = initStart.duration(to: .now).milliseconds
 
-        // Fast-path RAM -> Disk cache hit respecting client & HTTP Cache-Control max-age / no-cache
+        // Fast-path non-blocking RAM -> Disk cache hit respecting HTTP Cache-Control / Expires / Age / Pragma
         if let resolvedCacheKey,
            case .returnCacheDataElseLoad(let maxAge) = effectiveCachePolicy,
-           let cached = responseCache.entry(for: resolvedCacheKey),
+           let cached = await responseCache.entryAsync(for: resolvedCacheKey),
            Self.isCacheEntryFresh(cached, clientMaxAge: maxAge) {
             let decoded = try decodePayload(
                 R.Response.self,
@@ -612,9 +632,12 @@ public final class BlazeClient: @unchecked Sendable {
         transportCall: @escaping @Sendable (URLRequest) async throws -> (data: Data, response: HTTPURLResponse, metrics: URLSessionTaskMetrics?)
     ) async throws -> BlazeResponse<R.Response> {
         var outboundRequest = baseURLRequest
-        let cachedForRevalidation = (cachePolicy == .revalidateETag)
-            ? cacheKey.flatMap { responseCache.entry(for: $0) }
-            : nil
+        let cachedForRevalidation: BlazeCachedAPIResponse?
+        if cachePolicy == .revalidateETag, let cacheKey {
+            cachedForRevalidation = await responseCache.entryAsync(for: cacheKey)
+        } else {
+            cachedForRevalidation = nil
+        }
 
         if let cachedForRevalidation {
             if let etag = cachedForRevalidation.etag, !etag.isEmpty {
@@ -694,7 +717,7 @@ public final class BlazeClient: @unchecked Sendable {
                         resolvedURL: result.finalURL,
                         effectiveHeaders: result.finalHeaders
                     )
-                    responseCache.store(
+                    await responseCache.storeAsync(
                         BlazeCachedAPIResponse(
                             data: cached.data,
                             statusCode: cached.statusCode,
@@ -760,7 +783,7 @@ public final class BlazeClient: @unchecked Sendable {
                         resolvedURL: result.finalURL,
                         effectiveHeaders: result.finalHeaders
                     )
-                    responseCache.store(
+                    await responseCache.storeAsync(
                         BlazeCachedAPIResponse(
                             data: decompressedData,
                             statusCode: result.statusCode,
@@ -830,8 +853,9 @@ public final class BlazeClient: @unchecked Sendable {
         statusCode: Int,
         options: BlazeJSONDecodingOptions?
     ) throws -> (value: T, parsingMs: Double) {
-        if type == BlazeEmptyResponse.self && (data.isEmpty || statusCode == 204 || statusCode == 205) {
-            return (BlazeEmptyResponse() as! T, 0)
+        if let empty = BlazeEmptyResponse() as? T,
+           (data.isEmpty || statusCode == 204 || statusCode == 205) {
+            return (empty, 0)
         }
         let parseStart = ContinuousClock.now
         let activeDecoder: any BlazeJSONDecoding
@@ -845,72 +869,27 @@ public final class BlazeClient: @unchecked Sendable {
         return (value, parsingMs)
     }
 
-    private static func cacheDirectives(from headers: BlazeHeaders) -> [String] {
-        guard let raw = headers["Cache-Control"] else { return [] }
-        return raw
-            .lowercased()
-            .split(separator: ",")
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-    }
-
-    private static func serverMaxAge(from directives: [String]) -> TimeInterval? {
-        for directive in directives where directive.hasPrefix("max-age=") {
-            if let seconds = TimeInterval(directive.dropFirst("max-age=".count)) {
-                return max(0, seconds)
-            }
-        }
-        return nil
-    }
-
     internal static func shouldSkipCacheStorage(
         headers: BlazeHeaders,
         statusCode: Int = 200,
         policy: BlazeAPICachePolicy
     ) -> Bool {
-        guard statusCode == 200 || statusCode == 203 else {
-            return true
-        }
-        if let vary = headers["Vary"],
-           vary.split(separator: ",").contains(where: { $0.trimmingCharacters(in: .whitespacesAndNewlines) == "*" }) {
-            return true
-        }
-        let directives = cacheDirectives(from: headers)
-        if directives.contains("no-store") {
-            return true
-        }
-        if directives.contains("no-cache") || serverMaxAge(from: directives) == 0 {
-            return policy != .revalidateETag
-        }
-        if directives.isEmpty,
-           let pragma = headers["Pragma"]?.lowercased(),
-           pragma.contains("no-cache") {
-            return policy != .revalidateETag
-        }
-        return false
+        BlazeHTTPCacheEvaluator.shouldSkipStorage(
+            headers: headers,
+            statusCode: statusCode,
+            allowConditionalRevalidation: policy == .revalidateETag
+        )
     }
 
-    private static func isCacheEntryFresh(_ cached: BlazeCachedAPIResponse, clientMaxAge: TimeInterval?) -> Bool {
-        let directives = cacheDirectives(from: cached.headers)
-        if directives.contains("no-store") || directives.contains("no-cache") {
-            return false
-        }
-        if directives.isEmpty,
-           let pragma = cached.headers["Pragma"]?.lowercased(),
-           pragma.contains("no-cache") {
-            return false
-        }
-        let headerMaxAge = serverMaxAge(from: directives)
-        if headerMaxAge == 0 {
-            return false
-        }
-        let age = Date().timeIntervalSince(cached.cachedAt)
-        if let clientMaxAge, age > clientMaxAge {
-            return false
-        }
-        if let headerMaxAge, age > headerMaxAge {
-            return false
-        }
-        return true
+    internal static func isCacheEntryFresh(
+        _ cached: BlazeCachedAPIResponse,
+        clientMaxAge: TimeInterval?
+    ) -> Bool {
+        BlazeHTTPCacheEvaluator.isEntryFresh(
+            headers: cached.headers,
+            cachedAt: cached.cachedAt,
+            clientMaxAge: clientMaxAge
+        )
     }
 
     internal static func wasResponseDecodedByTransport(

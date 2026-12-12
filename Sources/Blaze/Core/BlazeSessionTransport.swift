@@ -1,7 +1,166 @@
+import CryptoKit
 import Foundation
+import Security
 
 /// Challenge handler hook invoked on `URLSession` authentication / TLS trust challenges.
 public typealias BlazeAuthenticationChallengeHandler = @Sendable (URLAuthenticationChallenge) -> (URLSession.AuthChallengeDisposition, URLCredential?)
+
+/// Opt-in SPKI SHA-256 certificate pinning helper for `URLSession` server-trust challenges.
+///
+/// Enforces OS trust chain validation (`SecTrustEvaluateWithError`) first, then verifies that at least
+/// one certificate in the evaluated chain matches a pinned Base64-encoded SHA-256 SubjectPublicKeyInfo hash.
+/// Supports host scoping, pin-rotation backup pins, expiration fail-open, and an emergency kill switch.
+public struct BlazeCertificatePinning: Sendable, Equatable {
+    public let spkiSHA256Pins: Set<String>
+    public let pinnedHosts: Set<String>
+    public let expirationDate: Date?
+    public let isEnabled: Bool
+
+    public init(
+        spkiSHA256Pins: Set<String>,
+        pinnedHosts: Set<String> = [],
+        expirationDate: Date? = nil,
+        isEnabled: Bool = true
+    ) {
+        self.spkiSHA256Pins = spkiSHA256Pins
+        self.pinnedHosts = Set(pinnedHosts.map { $0.lowercased() }.filter { !$0.isEmpty })
+        self.expirationDate = expirationDate
+        self.isEnabled = isEnabled
+    }
+
+    /// Returns a `BlazeAuthenticationChallengeHandler` suitable for `BlazeConfiguration.authenticationChallengeHandler`.
+    public func challengeHandler() -> BlazeAuthenticationChallengeHandler {
+        { challenge in
+            self.evaluate(challenge)
+        }
+    }
+
+    /// Evaluates a `URLAuthenticationChallenge`.
+    public func evaluate(_ challenge: URLAuthenticationChallenge) -> (URLSession.AuthChallengeDisposition, URLCredential?) {
+        guard challenge.protectionSpace.authenticationMethod == NSURLAuthenticationMethodServerTrust,
+              let trust = challenge.protectionSpace.serverTrust else {
+            return (.performDefaultHandling, nil)
+        }
+        return evaluateTrust(trust, host: challenge.protectionSpace.host)
+    }
+
+    internal func evaluateTrust(
+        _ trust: SecTrust,
+        host: String,
+        now: Date = Date()
+    ) -> (URLSession.AuthChallengeDisposition, URLCredential?) {
+        guard isEnabled, !spkiSHA256Pins.isEmpty else {
+            return (.performDefaultHandling, nil)
+        }
+        if let expirationDate, now >= expirationDate {
+            return (.performDefaultHandling, nil)
+        }
+        if !pinnedHosts.isEmpty && !pinnedHosts.contains(host.lowercased()) {
+            return (.performDefaultHandling, nil)
+        }
+
+        var trustError: CFError?
+        guard SecTrustEvaluateWithError(trust, &trustError) else {
+            return (.cancelAuthenticationChallenge, nil)
+        }
+
+        guard let chain = SecTrustCopyCertificateChain(trust) as? [SecCertificate], !chain.isEmpty else {
+            return (.cancelAuthenticationChallenge, nil)
+        }
+
+        for certificate in chain {
+            if let pin = Self.spkiSHA256Base64(for: certificate),
+               spkiSHA256Pins.contains(pin) {
+                return (.useCredential, URLCredential(trust: trust))
+            }
+        }
+        return (.cancelAuthenticationChallenge, nil)
+    }
+
+    /// Computes the Base64-encoded SHA-256 hash of a `SecCertificate`'s ASN.1 SubjectPublicKeyInfo (SPKI).
+    public static func spkiSHA256Base64(for certificate: SecCertificate) -> String? {
+        guard let publicKey = SecCertificateCopyKey(certificate) else {
+            return nil
+        }
+        return spkiSHA256Base64(for: publicKey)
+    }
+
+    /// Computes the Base64-encoded SHA-256 hash of a `SecKey`'s ASN.1 SubjectPublicKeyInfo (SPKI).
+    public static func spkiSHA256Base64(for publicKey: SecKey) -> String? {
+        guard let spki = spkiData(for: publicKey) else {
+            return nil
+        }
+        return Data(SHA256.hash(data: spki)).base64EncodedString()
+    }
+
+    internal static func spkiData(for publicKey: SecKey) -> Data? {
+        guard let rawKey = SecKeyCopyExternalRepresentation(publicKey, nil) as Data?,
+              let attributes = SecKeyCopyAttributes(publicKey) as? [CFString: Any],
+              let keyType = attributes[kSecAttrKeyType] as? String else {
+            return nil
+        }
+        let keySizeBits = attributes[kSecAttrKeySizeInBits] as? Int ?? 0
+
+        let algorithmIdentifier: [UInt8]
+        switch keyType {
+        case String(kSecAttrKeyTypeRSA):
+            algorithmIdentifier = [
+                0x30, 0x0d,
+                0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01,
+                0x05, 0x00
+            ]
+        case String(kSecAttrKeyTypeECSECPrimeRandom), String(kSecAttrKeyTypeEC):
+            switch keySizeBits {
+            case 256:
+                algorithmIdentifier = [
+                    0x30, 0x13,
+                    0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01,
+                    0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07
+                ]
+            case 384:
+                algorithmIdentifier = [
+                    0x30, 0x10,
+                    0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01,
+                    0x06, 0x05, 0x2b, 0x81, 0x04, 0x00, 0x22
+                ]
+            case 521:
+                algorithmIdentifier = [
+                    0x30, 0x10,
+                    0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01,
+                    0x06, 0x05, 0x2b, 0x81, 0x04, 0x00, 0x23
+                ]
+            default:
+                return nil
+            }
+        default:
+            return nil
+        }
+
+        var bitString = Data([0x03])
+        bitString.append(contentsOf: derLengthBytes(1 + rawKey.count))
+        bitString.append(0x00)
+        bitString.append(rawKey)
+
+        var spki = Data([0x30])
+        spki.append(contentsOf: derLengthBytes(algorithmIdentifier.count + bitString.count))
+        spki.append(contentsOf: algorithmIdentifier)
+        spki.append(bitString)
+        return spki
+    }
+
+    private static func derLengthBytes(_ length: Int) -> [UInt8] {
+        if length < 0x80 {
+            return [UInt8(length)]
+        }
+        var bytes: [UInt8] = []
+        var value = length
+        while value > 0 {
+            bytes.insert(UInt8(value & 0xFF), at: 0)
+            value >>= 8
+        }
+        return [0x80 | UInt8(bytes.count)] + bytes
+    }
+}
 
 /// Utility for extracting normalized `BlazeHeaders` from `HTTPURLResponse` or raw header dictionaries.
 internal enum BlazeHeaderExtractor {
@@ -94,6 +253,8 @@ public final class BlazeHostManager: @unchecked Sendable {
 /// redirect policies (scheme, host, and port origin checks), delegate-based uploads (foreground & background sessions),
 /// byte streaming, file downloads, and background session events.
 internal final class BlazeDefaultTrustDelegate: NSObject, URLSessionDelegate, URLSessionTaskDelegate, URLSessionDataDelegate, URLSessionDownloadDelegate, @unchecked Sendable {
+    internal static let maxDownloadErrorBodyBytes = 1_048_576
+
     private static let defaultSensitiveRedirectHeaders: Set<String> = [
         "authorization",
         "proxy-authorization",
@@ -104,6 +265,7 @@ internal final class BlazeDefaultTrustDelegate: NSObject, URLSessionDelegate, UR
     struct StreamRegistration: Sendable {
         let continuation: AsyncThrowingStream<Data, Error>.Continuation
         let requiredContentTypePrefix: String?
+        let onResponse: (@Sendable (HTTPURLResponse) -> Void)?
     }
 
     final class UploadRegistration: @unchecked Sendable {
@@ -163,6 +325,7 @@ internal final class BlazeDefaultTrustDelegate: NSObject, URLSessionDelegate, UR
     private let sensitiveRedirectHeaders: Set<String>
     private let authenticationChallengeHandler: BlazeAuthenticationChallengeHandler?
     private let onBackgroundDownloadCompleted: (@Sendable (BlazeDownloadResult) -> Void)?
+    private let captureBackendErrorBody: Bool
     private let metricsByTaskID = BlazeLock<[Int: URLSessionTaskMetrics]>([:])
     private let progressHandlersByTaskID = BlazeLock<[Int: @Sendable (BlazeTransferProgress) -> Void]>([:])
     private let streamByTaskID = BlazeLock<[Int: StreamRegistration]>([:])
@@ -174,7 +337,8 @@ internal final class BlazeDefaultTrustDelegate: NSObject, URLSessionDelegate, UR
         redirectPolicy: BlazeRedirectPolicy = .followAll,
         additionalSensitiveRedirectHeaders: Set<String> = [],
         authenticationChallengeHandler: BlazeAuthenticationChallengeHandler? = nil,
-        onBackgroundDownloadCompleted: (@Sendable (BlazeDownloadResult) -> Void)? = nil
+        onBackgroundDownloadCompleted: (@Sendable (BlazeDownloadResult) -> Void)? = nil,
+        captureBackendErrorBody: Bool = false
     ) {
         self.redirectPolicy = redirectPolicy
         self.sensitiveRedirectHeaders = Self.defaultSensitiveRedirectHeaders.union(
@@ -182,6 +346,7 @@ internal final class BlazeDefaultTrustDelegate: NSObject, URLSessionDelegate, UR
         )
         self.authenticationChallengeHandler = authenticationChallengeHandler
         self.onBackgroundDownloadCompleted = onBackgroundDownloadCompleted
+        self.captureBackendErrorBody = captureBackendErrorBody
     }
 
     func setBackgroundCompletionHandler(_ handler: @escaping @Sendable () -> Void) {
@@ -203,12 +368,14 @@ internal final class BlazeDefaultTrustDelegate: NSObject, URLSessionDelegate, UR
     func registerStream(
         forTaskIdentifier identifier: Int,
         requiredContentTypePrefix: String? = nil,
+        onResponse: (@Sendable (HTTPURLResponse) -> Void)? = nil,
         continuation: AsyncThrowingStream<Data, Error>.Continuation
     ) {
         streamByTaskID.withLock {
             $0[identifier] = StreamRegistration(
                 continuation: continuation,
-                requiredContentTypePrefix: requiredContentTypePrefix?.lowercased()
+                requiredContentTypePrefix: requiredContentTypePrefix?.lowercased(),
+                onResponse: onResponse
             )
         }
     }
@@ -371,6 +538,7 @@ internal final class BlazeDefaultTrustDelegate: NSObject, URLSessionDelegate, UR
             completionHandler(.cancel)
             return
         }
+        reg.onResponse?(httpResponse)
         guard (200..<300).contains(httpResponse.statusCode) else {
             let headers = BlazeHeaderExtractor.extract(from: httpResponse)
             streamByTaskID.withLock { _ = $0.removeValue(forKey: dataTask.taskIdentifier) }
@@ -456,7 +624,14 @@ internal final class BlazeDefaultTrustDelegate: NSObject, URLSessionDelegate, UR
 
         let responseHeaders = BlazeHeaderExtractor.extract(from: httpResponse)
         guard (200..<300).contains(httpResponse.statusCode) else {
-            let bodyData = try? Data(contentsOf: location)
+            let bodyData: Data?
+            if captureBackendErrorBody,
+               let handle = try? FileHandle(forReadingFrom: location) {
+                defer { try? handle.close() }
+                bodyData = try? handle.read(upToCount: Self.maxDownloadErrorBodyBytes)
+            } else {
+                bodyData = nil
+            }
             registration.resume(
                 with: .failure(
                     BlazeError.backendFailure(

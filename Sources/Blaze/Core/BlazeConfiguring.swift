@@ -11,6 +11,7 @@ public protocol BlazeBaseConfiguring: Sendable {
     var resourceTimeout: TimeInterval { get }
     var waitsForConnectivity: Bool { get }
     var allowsConstrainedNetworkAccess: Bool { get }
+    var allowsUltraConstrainedNetworkAccess: Bool { get }
     var allowsExpensiveNetworkAccess: Bool { get }
     var allowsCellularAccess: Bool { get }
     var httpMaximumConnectionsPerHost: Int { get }
@@ -28,6 +29,7 @@ public extension BlazeBaseConfiguring {
     var resourceTimeout: TimeInterval { 60 }
     var waitsForConnectivity: Bool { false }
     var allowsConstrainedNetworkAccess: Bool { true }
+    var allowsUltraConstrainedNetworkAccess: Bool { true }
     var allowsExpensiveNetworkAccess: Bool { true }
     var allowsCellularAccess: Bool { true }
     var httpMaximumConnectionsPerHost: Int { 6 }
@@ -128,11 +130,15 @@ public extension BlazeResilienceConfiguring {
 public protocol BlazeAuthConfiguring: Sendable {
     var requestAdapters: [any BlazeRequestAdapter] { get }
     var authRefreshHandler: (any BlazeAuthRefreshHandler)? { get }
+    /// Optional shared `BlazeAuthRefreshCoordinator` coordinating single-flight credential refresh
+    /// across multiple clients (e.g., `BlazeClient`, `BlazeCDNClient`, and `BlazeWebSocketClient`).
+    var sharedAuthCoordinator: BlazeAuthRefreshCoordinator? { get }
 }
 
 public extension BlazeAuthConfiguring {
     var requestAdapters: [any BlazeRequestAdapter] { [] }
     var authRefreshHandler: (any BlazeAuthRefreshHandler)? { nil }
+    var sharedAuthCoordinator: BlazeAuthRefreshCoordinator? { nil }
 }
 
 /// Opt-in lifecycle metrics & sanitized interceptor logging (disabled by default).

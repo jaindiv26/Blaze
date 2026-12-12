@@ -35,7 +35,10 @@ public enum BlazeBrotliCodec: Sendable {
         let tokens = contentEncoding
             .lowercased()
             .split(separator: ",")
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .map { token -> String in
+                let base = token.split(separator: ";", maxSplits: 1, omittingEmptySubsequences: false).first ?? token
+                return base.trimmingCharacters(in: .whitespacesAndNewlines)
+            }
 
         if tokens.contains("br") || tokens.contains("brotli") {
             return try decompress(data, maxDecompressedSize: maxDecompressedSize)

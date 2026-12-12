@@ -1,4 +1,5 @@
 import Foundation
+import Network
 
 // MARK: - Server-Sent Events (SSE)
 
@@ -18,8 +19,11 @@ public struct BlazeSSEEvent: Sendable, Equatable {
 }
 
 /// Incremental WHATWG-compliant parser converting UTF-8 byte chunks (including split multi-byte sequences,
-/// BOM headers, and `\r\n`/`\r`/`\n` boundaries) into `BlazeSSEEvent` records.
+/// BOM headers, and `\r\n`/`\r`/`\n` boundaries) into `BlazeSSEEvent` records with bounded buffer protection.
 internal struct BlazeSSEParser: Sendable {
+    static let defaultMaxBufferedBytes = 16 * 1024 * 1024
+
+    let maxBufferedBytes: Int
     private var pendingBytes = Data()
     private var strippedBOM = false
     private var pendingCR = false
@@ -29,12 +33,25 @@ internal struct BlazeSSEParser: Sendable {
     private var dataLines: [String] = []
     private var currentRetryMs: Int?
 
-    mutating func feed(_ chunk: Data) -> [BlazeSSEEvent] {
+    init(maxBufferedBytes: Int = BlazeSSEParser.defaultMaxBufferedBytes) {
+        self.maxBufferedBytes = max(1, maxBufferedBytes)
+    }
+
+    mutating func feed(_ chunk: Data) throws -> [BlazeSSEEvent] {
         guard !chunk.isEmpty else { return [] }
+        let projectedBytes = pendingBytes.count + buffer.utf8.count + accumulatedDataBytes + chunk.count
+        if projectedBytes > maxBufferedBytes {
+            resetBuffers()
+            throw BlazeError.decodingFailed("SSE stream buffer exceeded limit of \(maxBufferedBytes) bytes.")
+        }
         pendingBytes.append(chunk)
         let decoded = extractUTF8Text(flushingAll: false)
         guard !decoded.isEmpty else { return [] }
         appendNormalized(decoded)
+        if buffer.utf8.count + accumulatedDataBytes > maxBufferedBytes {
+            resetBuffers()
+            throw BlazeError.decodingFailed("SSE stream buffer exceeded limit of \(maxBufferedBytes) bytes.")
+        }
         return drainCompleteLines()
     }
 
@@ -52,6 +69,19 @@ internal struct BlazeSSEParser: Sendable {
             events.append(finalEvent)
         }
         return events
+    }
+
+    private var accumulatedDataBytes: Int {
+        dataLines.reduce(0) { $0 + $1.utf8.count }
+    }
+
+    private mutating func resetBuffers() {
+        pendingBytes.removeAll(keepingCapacity: false)
+        buffer.removeAll(keepingCapacity: false)
+        dataLines.removeAll(keepingCapacity: false)
+        currentEvent = nil
+        currentRetryMs = nil
+        pendingCR = false
     }
 
     private mutating func extractUTF8Text(flushingAll: Bool) -> String {
@@ -182,7 +212,10 @@ internal struct BlazeSSEParser: Sendable {
     }
 
     private mutating func flushEvent() -> BlazeSSEEvent? {
-        guard !dataLines.isEmpty || currentEvent != nil else {
+        // WHATWG HTML §9.2.6: If the data buffer is empty, abort dispatching and reset event type & retry
+        // while preserving `Last-Event-ID`.
+        guard !dataLines.isEmpty else {
+            currentEvent = nil
             currentRetryMs = nil
             return nil
         }
@@ -228,6 +261,10 @@ public protocol BlazeWebSocketConfiguring: BlazeAuthConfiguring, BlazeUserAgentC
     var reconnectBaseDelay: TimeInterval { get }
     var waitForConnectivityBeforeReconnect: Bool { get }
     var connectivityWaitTimeout: TimeInterval { get }
+    var allowsConstrainedNetworkAccess: Bool { get }
+    var allowsUltraConstrainedNetworkAccess: Bool { get }
+    var allowsExpensiveNetworkAccess: Bool { get }
+    var allowsCellularAccess: Bool { get }
     var maximumMessageSize: Int { get }
     var maxBufferedOutboundMessages: Int { get }
     var executionPriority: BlazeExecutionPriority { get }
@@ -243,6 +280,10 @@ public extension BlazeWebSocketConfiguring {
     var reconnectBaseDelay: TimeInterval { 1.0 }
     var waitForConnectivityBeforeReconnect: Bool { false }
     var connectivityWaitTimeout: TimeInterval { 15.0 }
+    var allowsConstrainedNetworkAccess: Bool { true }
+    var allowsUltraConstrainedNetworkAccess: Bool { true }
+    var allowsExpensiveNetworkAccess: Bool { true }
+    var allowsCellularAccess: Bool { true }
     var maximumMessageSize: Int { 16 * 1024 * 1024 }
     var maxBufferedOutboundMessages: Int { 0 }
     var executionPriority: BlazeExecutionPriority { .userInitiated }
@@ -261,6 +302,10 @@ public struct BlazeWebSocketConfiguration: BlazeWebSocketConfiguring, Sendable {
     public var reconnectBaseDelay: TimeInterval
     public var waitForConnectivityBeforeReconnect: Bool
     public var connectivityWaitTimeout: TimeInterval
+    public var allowsConstrainedNetworkAccess: Bool
+    public var allowsUltraConstrainedNetworkAccess: Bool
+    public var allowsExpensiveNetworkAccess: Bool
+    public var allowsCellularAccess: Bool
     public var maximumMessageSize: Int
     public var maxBufferedOutboundMessages: Int
     public var executionPriority: BlazeExecutionPriority
@@ -268,6 +313,7 @@ public struct BlazeWebSocketConfiguration: BlazeWebSocketConfiguring, Sendable {
     public var userAgentConfigurationSetting: BlazeUserAgentConfiguration
     public var requestAdapters: [any BlazeRequestAdapter]
     public var authRefreshHandler: (any BlazeAuthRefreshHandler)?
+    public var sharedAuthCoordinator: BlazeAuthRefreshCoordinator?
     public var protocolClasses: [AnyClass]?
 
     public var userAgentConfiguration: BlazeUserAgentConfiguration? {
@@ -284,6 +330,10 @@ public struct BlazeWebSocketConfiguration: BlazeWebSocketConfiguring, Sendable {
         reconnectBaseDelay: TimeInterval = 1.0,
         waitForConnectivityBeforeReconnect: Bool = false,
         connectivityWaitTimeout: TimeInterval = 15.0,
+        allowsConstrainedNetworkAccess: Bool = true,
+        allowsUltraConstrainedNetworkAccess: Bool = true,
+        allowsExpensiveNetworkAccess: Bool = true,
+        allowsCellularAccess: Bool = true,
         maximumMessageSize: Int = 16 * 1024 * 1024,
         maxBufferedOutboundMessages: Int = 0,
         executionPriority: BlazeExecutionPriority = .userInitiated,
@@ -291,6 +341,7 @@ public struct BlazeWebSocketConfiguration: BlazeWebSocketConfiguring, Sendable {
         userAgentConfiguration: BlazeUserAgentConfiguration = .default,
         requestAdapters: [any BlazeRequestAdapter] = [],
         authRefreshHandler: (any BlazeAuthRefreshHandler)? = nil,
+        sharedAuthCoordinator: BlazeAuthRefreshCoordinator? = nil,
         protocolClasses: [AnyClass]? = nil
     ) {
         self.url = url
@@ -302,6 +353,10 @@ public struct BlazeWebSocketConfiguration: BlazeWebSocketConfiguring, Sendable {
         self.reconnectBaseDelay = max(0.05, reconnectBaseDelay)
         self.waitForConnectivityBeforeReconnect = waitForConnectivityBeforeReconnect
         self.connectivityWaitTimeout = max(0.2, connectivityWaitTimeout)
+        self.allowsConstrainedNetworkAccess = allowsConstrainedNetworkAccess
+        self.allowsUltraConstrainedNetworkAccess = allowsUltraConstrainedNetworkAccess
+        self.allowsExpensiveNetworkAccess = allowsExpensiveNetworkAccess
+        self.allowsCellularAccess = allowsCellularAccess
         self.maximumMessageSize = max(1024, maximumMessageSize)
         self.maxBufferedOutboundMessages = max(0, maxBufferedOutboundMessages)
         self.executionPriority = executionPriority
@@ -309,6 +364,7 @@ public struct BlazeWebSocketConfiguration: BlazeWebSocketConfiguring, Sendable {
         self.userAgentConfigurationSetting = userAgentConfiguration
         self.requestAdapters = requestAdapters
         self.authRefreshHandler = authRefreshHandler
+        self.sharedAuthCoordinator = sharedAuthCoordinator
         self.protocolClasses = protocolClasses
     }
 }
@@ -368,7 +424,9 @@ public actor BlazeWebSocketClient {
     private let userAgentProvider: BlazeUserAgentProvider?
     private let session: URLSession
     private let sessionDelegate: BlazeWebSocketSessionDelegate
-    private let authCoordinator = BlazeAuthRefreshCoordinator()
+    private let authCoordinator: BlazeAuthRefreshCoordinator
+    private let recoveryMonitor: NWPathMonitor?
+    private var lastObservedSatisfied: Bool?
     private var webSocketTask: URLSessionWebSocketTask?
     private var connectTask: Task<Void, Never>?
     private var receiveLoopTask: Task<Void, Never>?
@@ -396,6 +454,7 @@ public actor BlazeWebSocketClient {
         startNetworkMonitor: Bool = false
     ) {
         self.configuration = configuration
+        self.authCoordinator = configuration.sharedAuthCoordinator ?? BlazeAuthRefreshCoordinator()
         if let userAgentProvider {
             self.userAgentProvider = userAgentProvider
         } else if let uaConfig = configuration.userAgentConfiguration {
@@ -408,6 +467,12 @@ public actor BlazeWebSocketClient {
         }
 
         let sessionConfig = URLSessionConfiguration.ephemeral
+        sessionConfig.allowsConstrainedNetworkAccess = configuration.allowsConstrainedNetworkAccess
+        if #available(iOS 26.1, macOS 26.1, *) {
+            sessionConfig.allowsUltraConstrainedNetworkAccess = configuration.allowsUltraConstrainedNetworkAccess
+        }
+        sessionConfig.allowsExpensiveNetworkAccess = configuration.allowsExpensiveNetworkAccess
+        sessionConfig.allowsCellularAccess = configuration.allowsCellularAccess
         sessionConfig.httpAdditionalHeaders = nil
         if let protocolClasses = configuration.protocolClasses {
             sessionConfig.protocolClasses = protocolClasses
@@ -420,15 +485,27 @@ public actor BlazeWebSocketClient {
         delegateQueue.maxConcurrentOperationCount = 1
         self.session = URLSession(configuration: sessionConfig, delegate: delegate, delegateQueue: delegateQueue)
 
+        let monitor: NWPathMonitor? = startNetworkMonitor ? NWPathMonitor() : nil
+        self.recoveryMonitor = monitor
+
         delegate.onOpen = { [weak self] taskID, negotiatedProtocol in
             Task { await self?.handleDelegateOpen(taskID: taskID, negotiatedProtocol: negotiatedProtocol) }
         }
         delegate.onClose = { [weak self] taskID, code, _ in
             Task { await self?.handleDelegateClose(taskID: taskID, closeCode: code) }
         }
+
+        if let monitor {
+            monitor.pathUpdateHandler = { [weak self] path in
+                let isSatisfied = path.status == .satisfied
+                Task { await self?.handleNetworkTransition(isSatisfied: isSatisfied) }
+            }
+            monitor.start(queue: DispatchQueue(label: "com.blaze.websocket.nwpath", qos: .utility))
+        }
     }
 
     deinit {
+        recoveryMonitor?.cancel()
         connectTask?.cancel()
         receiveLoopTask?.cancel()
         pingLoopTask?.cancel()
@@ -594,6 +671,18 @@ public actor BlazeWebSocketClient {
         }
     }
 
+    private func handleNetworkTransition(isSatisfied: Bool) {
+        let previous = lastObservedSatisfied
+        lastObservedSatisfied = isSatisfied
+        guard previous == false, isSatisfied else { return }
+        guard configuration.autoReconnect, !isManuallyDisconnected else { return }
+        if case .failed = currentState {
+            Task { [weak self] in
+                await self?.connect()
+            }
+        }
+    }
+
     internal func flushOutboundBuffer(forTaskIdentifier taskID: Int) async {
         do {
             try await acquireSendTurn()
@@ -663,8 +752,7 @@ public actor BlazeWebSocketClient {
             startReceiveLoop(for: task)
         } catch {
             let classified = BlazeError.classify(error)
-            updateState(.failed(classified))
-            failSubscribers(with: classified)
+            handleTerminalFailure(classified)
         }
     }
 
@@ -777,6 +865,9 @@ public actor BlazeWebSocketClient {
     private func handleTerminalFailure(_ error: BlazeError) {
         pingLoopTask?.cancel()
         pingLoopTask = nil
+        receiveLoopTask = nil
+        webSocketTask?.cancel(with: .goingAway, reason: nil)
+        webSocketTask = nil
         updateState(.failed(error))
         failSubscribers(with: error)
     }

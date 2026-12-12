@@ -64,7 +64,7 @@ internal final class BlazeImagePurgeObserver {
 /// - Snaps dimensions into deterministic CDN buckets (`BlazeImageBucketPolicy`)
 /// - Selects AVIF on iOS 18+ and WebP below iOS 18 with sorted query parameters & isolated CDN headers
 /// - Reloads automatically when `path`, `query`, `headers`, `hostOverride`, `formatOverride`, `qualityOverride`,
-///   `priority`, or target layout dimensions change
+///   `priority`, or target bucketed layout dimensions change
 /// - Releases offscreen in-memory bitmaps on `BlazeCDNClient.didPurgeMemoryNotification` (OOM warnings)
 ///   and seamlessly reloads from disk cache when returning on screen
 public struct BlazeImage<Placeholder: View>: View {
@@ -120,10 +120,13 @@ public struct BlazeImage<Placeholder: View>: View {
             width: max(0, measuredSize.width * displayScale),
             height: max(0, measuredSize.height * displayScale)
         )
+        let rawPixelWidth = Int(pixelSize.width)
+        let rawPixelHeight = Int(pixelSize.height)
+        let bucketPolicy = client.configuration.bucketPolicy
         let identity = BlazeImageIdentity(
             path: path,
-            pixelWidth: Int(pixelSize.width),
-            pixelHeight: Int(pixelSize.height),
+            pixelWidth: bucketPolicy.bucketedDimension(for: pixelSize.width) ?? rawPixelWidth,
+            pixelHeight: bucketPolicy.bucketedDimension(for: pixelSize.height) ?? rawPixelHeight,
             formatOverride: formatOverride,
             qualityOverride: qualityOverride,
             query: query,

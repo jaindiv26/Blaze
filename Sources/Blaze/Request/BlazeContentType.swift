@@ -150,27 +150,34 @@ public struct BlazeJSONBodyEncoder: BlazeBodyEncoder {
     public let contentTypeHeader = "application/json; charset=utf-8"
     private let keyEncodingStrategy: JSONEncoder.KeyEncodingStrategy
     private let dateEncodingStrategy: JSONEncoder.DateEncodingStrategy
+    public let sortKeys: Bool
 
     public init(
         keyEncodingStrategy: JSONEncoder.KeyEncodingStrategy = .useDefaultKeys,
-        dateEncodingStrategy: JSONEncoder.DateEncodingStrategy = .iso8601
+        dateEncodingStrategy: JSONEncoder.DateEncodingStrategy = .iso8601,
+        sortKeys: Bool = false
     ) {
         self.keyEncodingStrategy = keyEncodingStrategy
         self.dateEncodingStrategy = dateEncodingStrategy
+        self.sortKeys = sortKeys
     }
 
     public func encode(_ body: BlazeRequestBody) throws -> Data {
         let encoder = JSONEncoder()
         encoder.keyEncodingStrategy = keyEncodingStrategy
         encoder.dateEncodingStrategy = dateEncodingStrategy
-        encoder.outputFormatting = [.sortedKeys]
 
         switch body {
         case .encodable(let encodable):
+            if sortKeys {
+                encoder.outputFormatting = [.sortedKeys]
+            }
             return try encoder.encode(AnyEncodableBox(encodable))
         case .jsonObject(let object):
+            encoder.outputFormatting = [.sortedKeys]
             return try encoder.encode(object)
         case .formFields(let fields):
+            encoder.outputFormatting = [.sortedKeys]
             let dict = Dictionary(fields.map { ($0.name, $0.value) }, uniquingKeysWith: { _, new in new })
             return try encoder.encode(dict)
         case .text(let string):

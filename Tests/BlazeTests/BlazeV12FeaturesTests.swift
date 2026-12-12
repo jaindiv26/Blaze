@@ -598,8 +598,8 @@ struct BlazeV12FeaturesTests {
         ])
 
         var parser = BlazeSSEParser()
-        let split1 = parser.feed(Data("id: 10\neve".utf8))
-        let split2 = parser.feed(Data("nt: ping\ndata: ok\n\n".utf8))
+        let split1 = try parser.feed(Data("id: 10\neve".utf8))
+        let split2 = try parser.feed(Data("nt: ping\ndata: ok\n\n".utf8))
         #expect(split1.isEmpty)
         #expect(split2 == [BlazeSSEEvent(id: "10", event: "ping", data: "ok")])
     }

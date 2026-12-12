@@ -10,6 +10,7 @@ public protocol BlazeCDNBaseConfiguring: Sendable {
     var resourceTimeout: TimeInterval { get }
     var waitsForConnectivity: Bool { get }
     var allowsConstrainedNetworkAccess: Bool { get }
+    var allowsUltraConstrainedNetworkAccess: Bool { get }
     var allowsExpensiveNetworkAccess: Bool { get }
     var allowsCellularAccess: Bool { get }
     var httpMaximumConnectionsPerHost: Int { get }
@@ -27,6 +28,7 @@ public extension BlazeCDNBaseConfiguring {
     var resourceTimeout: TimeInterval { 120 }
     var waitsForConnectivity: Bool { false }
     var allowsConstrainedNetworkAccess: Bool { true }
+    var allowsUltraConstrainedNetworkAccess: Bool { true }
     var allowsExpensiveNetworkAccess: Bool { true }
     var allowsCellularAccess: Bool { true }
     var httpMaximumConnectionsPerHost: Int { 6 }

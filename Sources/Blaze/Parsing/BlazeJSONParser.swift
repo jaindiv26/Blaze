@@ -3,17 +3,17 @@ import Foundation
 
 /// Thread-safe `Sendable` wrapper for `DateFormatter` configuration used during JSON decoding.
 public final class BlazeDateFormatterBox: @unchecked Sendable {
-    private let lock = NSLock()
-    private let template: DateFormatter
+    private let templateLock: BlazeLock<DateFormatter>
 
     public init(_ formatter: DateFormatter) {
-        self.template = (formatter.copy() as? DateFormatter) ?? formatter
+        let initial = (formatter.copy() as? DateFormatter) ?? formatter
+        self.templateLock = BlazeLock(initial)
     }
 
     public func makeFormatter() -> DateFormatter {
-        lock.lock()
-        defer { lock.unlock() }
-        return (template.copy() as? DateFormatter) ?? template
+        templateLock.withLock { template in
+            (template.copy() as? DateFormatter) ?? template
+        }
     }
 }
 
@@ -54,10 +54,17 @@ public struct BlazeJSONDecodingOptions: Sendable {
 /// and optional `ZippyJSONDecoder`.
 public struct BlazeJSONParser: BlazeJSONDecoding, Sendable {
     public static let defaultUseZippyJSON = false
+    private static let maxPooledKeys = 16
 
     private enum StandardPoolKey: Hashable, Sendable {
         enum KeyMode: Hashable, Sendable { case useDefaultKeys, convertFromSnakeCase }
-        enum DateMode: Hashable, Sendable { case deferredToDate, secondsSince1970, millisecondsSince1970, iso8601 }
+        enum DateMode: Hashable, Sendable {
+            case deferredToDate
+            case secondsSince1970
+            case millisecondsSince1970
+            case iso8601
+            case formatted(ObjectIdentifier)
+        }
 
         case config(KeyMode, DateMode)
 
@@ -74,13 +81,19 @@ public struct BlazeJSONParser: BlazeJSONDecoding, Sendable {
             case .secondsSince1970: dateMode = .secondsSince1970
             case .millisecondsSince1970: dateMode = .millisecondsSince1970
             case .iso8601: dateMode = .iso8601
-            case .formatted, .custom: return nil
+            case .formatted(let box): dateMode = .formatted(ObjectIdentifier(box))
+            case .custom: return nil
             }
             self = .config(keyMode, dateMode)
         }
     }
 
-    private static let standardDecoderPool = BlazeLock<[StandardPoolKey: [JSONDecoder]]>([:])
+    private struct PoolState: @unchecked Sendable {
+        var buckets: [StandardPoolKey: [JSONDecoder]] = [:]
+        var keyOrder: [StandardPoolKey] = []
+    }
+
+    private static let standardDecoderPool = BlazeLock<PoolState>(PoolState())
 
     public let useZippyJSON: Bool
     public let options: BlazeJSONDecodingOptions
@@ -99,11 +112,11 @@ public struct BlazeJSONParser: BlazeJSONDecoding, Sendable {
     }
 
     public func decode<T: Decodable>(_ type: T.Type, from data: Data) throws -> T {
-        if type == BlazeEmptyResponse.self && data.isEmpty {
-            return BlazeEmptyResponse() as! T
+        if let empty = BlazeEmptyResponse() as? T, data.isEmpty {
+            return empty
         }
-        if type == Data.self {
-            return data as! T
+        if let rawData = data as? T {
+            return rawData
         }
 
         do {
@@ -114,8 +127,8 @@ public struct BlazeJSONParser: BlazeJSONDecoding, Sendable {
                 return try decoder.decode(type, from: data)
             } else if let poolKey = StandardPoolKey(options) {
                 let decoder: JSONDecoder = Self.standardDecoderPool.withLock { pool in
-                    if var list = pool[poolKey], let popped = list.popLast() {
-                        pool[poolKey] = list
+                    if var list = pool.buckets[poolKey], let popped = list.popLast() {
+                        pool.buckets[poolKey] = list
                         return popped
                     }
                     let created = JSONDecoder()
@@ -125,10 +138,17 @@ public struct BlazeJSONParser: BlazeJSONDecoding, Sendable {
                 }
                 defer {
                     Self.standardDecoderPool.withLock { pool in
-                        var list = pool[poolKey, default: []]
+                        if pool.buckets[poolKey] == nil {
+                            if pool.buckets.count >= Self.maxPooledKeys, !pool.keyOrder.isEmpty {
+                                let evicted = pool.keyOrder.removeFirst()
+                                pool.buckets.removeValue(forKey: evicted)
+                            }
+                            pool.keyOrder.append(poolKey)
+                        }
+                        var list = pool.buckets[poolKey, default: []]
                         if list.count < 4 {
                             list.append(decoder)
-                            pool[poolKey] = list
+                            pool.buckets[poolKey] = list
                         }
                     }
                 }

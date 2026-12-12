@@ -92,7 +92,7 @@ internal struct BlazeResilientResult<Output: Sendable>: Sendable {
         self.networkTimeMs = networkTimeMs
         self.backoffWaitTimeMs = backoffWaitTimeMs
         self.lastContext = lastContext
-        self.finalURL = finalURL ?? URL(string: "https://localhost")!
+        self.finalURL = finalURL ?? URL(fileURLWithPath: "/")
         self.finalHeaders = finalHeaders
     }
 
@@ -199,6 +199,22 @@ internal struct BlazeResilientExecutor: Sendable {
         return true
     }
 
+    private func notifyDidReceiveResponse(
+        statusCode: Int,
+        headers: BlazeHeaders,
+        requestContext: BlazeInterceptorRequestContext
+    ) async {
+        guard !interceptors.isEmpty else { return }
+        let responseContext = BlazeInterceptorResponseContext(
+            requestContext: requestContext,
+            statusCode: statusCode,
+            headers: headers
+        )
+        for interceptor in interceptors {
+            await interceptor.didReceiveResponse(context: responseContext)
+        }
+    }
+
     func execute<Output: Sendable>(
         requestID: UUID,
         method: BlazeHTTPMethod,
@@ -299,6 +315,11 @@ internal struct BlazeResilientExecutor: Sendable {
 
                 switch attemptOutcome {
                 case .success(let output, let statusCode, let responseHeaders, let rawMetrics):
+                    await notifyDidReceiveResponse(
+                        statusCode: statusCode,
+                        headers: responseHeaders,
+                        requestContext: context
+                    )
                     if let breaker = circuitBreaker, !host.isEmpty {
                         await breaker.recordSuccess(for: host)
                     }
@@ -318,6 +339,11 @@ internal struct BlazeResilientExecutor: Sendable {
                     )
 
                 case .httpStatus(let statusCode, let responseHeaders, let bodyData, let rawMetrics):
+                    await notifyDidReceiveResponse(
+                        statusCode: statusCode,
+                        headers: responseHeaders,
+                        requestContext: context
+                    )
                     let transport = rawMetrics.map { BlazeTransportMetrics.from($0) }
                     lastTransport = transport
 

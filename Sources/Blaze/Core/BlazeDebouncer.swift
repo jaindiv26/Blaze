@@ -349,37 +349,89 @@ internal actor BlazeInFlightCoalescer {
     }
 }
 
-/// Ensures concurrent `401` failures coalesce into a single credential refresh call
-/// and prevents stale in-flight `401` responses from triggering duplicate refreshes.
-internal actor BlazeAuthRefreshCoordinator {
-    private var refreshTask: Task<Void, Error>?
+/// Ensures concurrent `401` failures (even shared across `BlazeClient`, `BlazeCDNClient`, and `BlazeWebSocketClient`)
+/// coalesce into a single credential refresh call, support cooperative per-waiter cancellation,
+/// and prevent stale in-flight `401` responses from triggering duplicate refreshes.
+public actor BlazeAuthRefreshCoordinator {
+    private final class RefreshSlot: @unchecked Sendable {
+        let id = UUID()
+        var waiters: [UUID: CoalescedWaiter<Void>] = [:]
+        var task: Task<Void, Never>?
+    }
+
+    private var activeSlot: RefreshSlot?
     private var generation: UInt64 = 0
 
-    var currentGeneration: UInt64 {
+    public init() {}
+
+    public var currentGeneration: UInt64 {
         generation
     }
 
-    func refreshIfNeeded(
+    public func refreshIfNeeded(
         using handler: any BlazeAuthRefreshHandler,
         seenGeneration: UInt64? = nil
     ) async throws {
+        try Task.checkCancellation()
         if let seenGeneration, seenGeneration != generation {
             return
         }
-        if let existing = refreshTask {
-            return try await existing.value
+
+        let slot: RefreshSlot
+        let shouldStartTask: Bool
+        if let existing = activeSlot {
+            slot = existing
+            shouldStartTask = false
+        } else {
+            slot = RefreshSlot()
+            activeSlot = slot
+            shouldStartTask = true
         }
-        let task = Task<Void, Error> {
-            try await handler.refreshCredentials()
+
+        let waiter = CoalescedWaiter<Void>()
+        slot.waiters[waiter.id] = waiter
+
+        if shouldStartTask {
+            let slotID = slot.id
+            slot.task = Task.detached(priority: .userInitiated) { [weak self] in
+                do {
+                    try await handler.refreshCredentials()
+                    await self?.completeRefresh(slotID: slotID, result: .success(()))
+                } catch {
+                    await self?.completeRefresh(slotID: slotID, result: .failure(error))
+                }
+            }
         }
-        refreshTask = task
-        do {
-            try await task.value
+
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                waiter.attachOrCancel(continuation)
+            }
+        } onCancel: {
+            waiter.resume(with: .failure(CancellationError()))
+            Task { await self.cancelWaiter(slotID: slot.id, waiterID: waiter.id) }
+        }
+    }
+
+    private func completeRefresh(slotID: UUID, result: Result<Void, Error>) {
+        guard let slot = activeSlot, slot.id == slotID else { return }
+        activeSlot = nil
+        if case .success = result {
             generation &+= 1
-            refreshTask = nil
-        } catch {
-            refreshTask = nil
-            throw error
+        }
+        let waiters = Array(slot.waiters.values)
+        slot.waiters.removeAll()
+        for waiter in waiters {
+            waiter.resume(with: result)
+        }
+    }
+
+    private func cancelWaiter(slotID: UUID, waiterID: UUID) {
+        guard let slot = activeSlot, slot.id == slotID else { return }
+        slot.waiters.removeValue(forKey: waiterID)
+        if slot.waiters.isEmpty {
+            activeSlot = nil
+            slot.task?.cancel()
         }
     }
 }

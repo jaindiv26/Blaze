@@ -87,9 +87,21 @@ public protocol BlazeAPIResponseCaching: Sendable {
     var inMemoryEntryCount: Int { get }
     var diskEntryCount: Int { get }
     func entry(for key: String) -> BlazeCachedAPIResponse?
+    func entryAsync(for key: String) async -> BlazeCachedAPIResponse?
     func store(_ response: BlazeCachedAPIResponse, for key: String)
+    func storeAsync(_ response: BlazeCachedAPIResponse, for key: String) async
     func purgeInMemory()
     func clearAll()
+}
+
+public extension BlazeAPIResponseCaching {
+    func entryAsync(for key: String) async -> BlazeCachedAPIResponse? {
+        entry(for: key)
+    }
+
+    func storeAsync(_ response: BlazeCachedAPIResponse, for key: String) async {
+        store(response, for: key)
+    }
 }
 
 /// Abstraction over per-host circuit breakers.

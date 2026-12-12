@@ -91,6 +91,8 @@ public struct BlazeConfiguration: BlazeClientConfiguring, Sendable {
     public var waitsForConnectivity: Bool
     /// Configures `URLSessionConfiguration.allowsConstrainedNetworkAccess` (Low Data Mode).
     public var allowsConstrainedNetworkAccess: Bool
+    /// Configures `URLSessionConfiguration.allowsUltraConstrainedNetworkAccess` on supported OS versions.
+    public var allowsUltraConstrainedNetworkAccess: Bool
     /// Configures `URLSessionConfiguration.allowsExpensiveNetworkAccess`.
     public var allowsExpensiveNetworkAccess: Bool
     /// Configures `URLSessionConfiguration.allowsCellularAccess`.
@@ -103,6 +105,8 @@ public struct BlazeConfiguration: BlazeClientConfiguring, Sendable {
     public var requestAdapters: [any BlazeRequestAdapter]
     /// Optional single-flight auth/credential refresh handler on `401` responses.
     public var authRefreshHandler: (any BlazeAuthRefreshHandler)?
+    /// Optional shared auth refresh coordinator coordinating refreshes across API, CDN, and WebSocket clients.
+    public var sharedAuthCoordinator: BlazeAuthRefreshCoordinator?
     /// Additional custom interceptors.
     public var interceptors: [any BlazeInterceptor]
     /// Custom log outputs used when `enableInterceptorLogging` is enabled.
@@ -174,12 +178,14 @@ public struct BlazeConfiguration: BlazeClientConfiguring, Sendable {
         resourceTimeout: TimeInterval = 60,
         waitsForConnectivity: Bool = false,
         allowsConstrainedNetworkAccess: Bool = true,
+        allowsUltraConstrainedNetworkAccess: Bool = true,
         allowsExpensiveNetworkAccess: Bool = true,
         allowsCellularAccess: Bool = true,
         httpMaximumConnectionsPerHost: Int = 6,
         protocolClasses: [AnyClass]? = nil,
         requestAdapters: [any BlazeRequestAdapter] = [],
         authRefreshHandler: (any BlazeAuthRefreshHandler)? = nil,
+        sharedAuthCoordinator: BlazeAuthRefreshCoordinator? = nil,
         interceptors: [any BlazeInterceptor] = [],
         logOutputs: [any BlazeLogOutput] = [BlazeOSLogOutput()],
         metricSinks: [any BlazeMetricSink] = []
@@ -226,12 +232,14 @@ public struct BlazeConfiguration: BlazeClientConfiguring, Sendable {
         self.resourceTimeout = resourceTimeout
         self.waitsForConnectivity = waitsForConnectivity
         self.allowsConstrainedNetworkAccess = allowsConstrainedNetworkAccess
+        self.allowsUltraConstrainedNetworkAccess = allowsUltraConstrainedNetworkAccess
         self.allowsExpensiveNetworkAccess = allowsExpensiveNetworkAccess
         self.allowsCellularAccess = allowsCellularAccess
         self.httpMaximumConnectionsPerHost = max(1, httpMaximumConnectionsPerHost)
         self.protocolClasses = protocolClasses
         self.requestAdapters = requestAdapters
         self.authRefreshHandler = authRefreshHandler
+        self.sharedAuthCoordinator = sharedAuthCoordinator
         self.interceptors = interceptors
         self.logOutputs = logOutputs
         self.metricSinks = metricSinks

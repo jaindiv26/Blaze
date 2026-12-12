@@ -1149,19 +1149,19 @@ struct BlazeFixesAndCoverageTests {
 
         // Direct BlazeSSEParser UTF-8 BOM, split multi-byte UTF-8 (2/3/4 byte), invalid lead byte, and split \r\n
         var parser = BlazeSSEParser()
-        #expect(parser.feed(Data([0xEF])).isEmpty)
-        #expect(parser.feed(Data([0xBB])).isEmpty)
-        #expect(parser.feed(Data([0xBF])).isEmpty)
-        #expect(parser.feed(Data("data: ".utf8) + Data([0xF0, 0x9F])).isEmpty)
-        #expect(parser.feed(Data([0x9A, 0x80]) + Data([0xC3])).isEmpty)
-        #expect(parser.feed(Data([0xBC]) + Data([0xE2, 0x82])).isEmpty)
-        let evs = parser.feed(Data([0xAC]) + Data("\r".utf8))
+        #expect(try parser.feed(Data([0xEF])).isEmpty)
+        #expect(try parser.feed(Data([0xBB])).isEmpty)
+        #expect(try parser.feed(Data([0xBF])).isEmpty)
+        #expect(try parser.feed(Data("data: ".utf8) + Data([0xF0, 0x9F])).isEmpty)
+        #expect(try parser.feed(Data([0x9A, 0x80]) + Data([0xC3])).isEmpty)
+        #expect(try parser.feed(Data([0xBC]) + Data([0xE2, 0x82])).isEmpty)
+        let evs = try parser.feed(Data([0xAC]) + Data("\r".utf8))
         #expect(evs.isEmpty)
-        let flushed = parser.feed(Data("\n\n".utf8))
+        let flushed = try parser.feed(Data("\n\n".utf8))
         #expect(flushed.first?.data == "🚀ü€")
 
         var parser2 = BlazeSSEParser()
-        #expect(parser2.feed(Data([0xFF])).isEmpty)
+        #expect(try parser2.feed(Data([0xFF])).isEmpty)
         #expect(parser2.finish().isEmpty)
 
         // Live LoopbackWebSocketServer: 401 -> authRefresh -> connect -> subprotocol -> buffered flush -> ping -> closeCode
@@ -1829,8 +1829,8 @@ struct BlazeFixesAndCoverageTests {
 
         // 9. BlazeWebSocketClient performReconnectStep, handleDelegateOpen, sendPingSafely timeout/cancel race & BlazeSSEParser trailing UTF-8
         var sseParser = BlazeSSEParser()
-        #expect(sseParser.feed(Data([0x80, 0x80, 0x80])).isEmpty)
-        let idEvents = sseParser.feed(Data("id: first\ndata: a\n\nid:\ndata: b\n\n".utf8))
+        #expect(try sseParser.feed(Data([0x80, 0x80, 0x80])).isEmpty)
+        let idEvents = try sseParser.feed(Data("id: first\ndata: a\n\nid:\ndata: b\n\n".utf8))
         #expect(idEvents.map(\.id) == ["first", nil])
 
         let pingBox = BlazePingContinuationBox()

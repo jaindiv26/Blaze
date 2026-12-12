@@ -103,6 +103,7 @@ public struct BlazeCDNConfiguration: BlazeCDNClientConfiguring, Sendable {
     public var resourceTimeout: TimeInterval
     public var waitsForConnectivity: Bool
     public var allowsConstrainedNetworkAccess: Bool
+    public var allowsUltraConstrainedNetworkAccess: Bool
     public var allowsExpensiveNetworkAccess: Bool
     public var allowsCellularAccess: Bool
     public var httpMaximumConnectionsPerHost: Int
@@ -124,6 +125,7 @@ public struct BlazeCDNConfiguration: BlazeCDNClientConfiguring, Sendable {
     /// Optional CDN request adapters (e.g. signed CDN query/cookie injection) & single-flight refresh.
     public var requestAdapters: [any BlazeRequestAdapter]
     public var authRefreshHandler: (any BlazeAuthRefreshHandler)?
+    public var sharedAuthCoordinator: BlazeAuthRefreshCoordinator?
     /// Optional CDN telemetry tracking.
     public var enableMetricsTracking: Bool
     public var metricSinks: [any BlazeMetricSink]
@@ -163,6 +165,7 @@ public struct BlazeCDNConfiguration: BlazeCDNClientConfiguring, Sendable {
         resourceTimeout: TimeInterval = 120,
         waitsForConnectivity: Bool = false,
         allowsConstrainedNetworkAccess: Bool = true,
+        allowsUltraConstrainedNetworkAccess: Bool = true,
         allowsExpensiveNetworkAccess: Bool = true,
         allowsCellularAccess: Bool = true,
         httpMaximumConnectionsPerHost: Int = 6,
@@ -181,6 +184,7 @@ public struct BlazeCDNConfiguration: BlazeCDNClientConfiguring, Sendable {
         maxTotalRetries: Int? = nil,
         requestAdapters: [any BlazeRequestAdapter] = [],
         authRefreshHandler: (any BlazeAuthRefreshHandler)? = nil,
+        sharedAuthCoordinator: BlazeAuthRefreshCoordinator? = nil,
         enableMetricsTracking: Bool = false,
         metricSinks: [any BlazeMetricSink] = [],
         mp4CodecQueryKey: String = "codec",
@@ -201,6 +205,7 @@ public struct BlazeCDNConfiguration: BlazeCDNClientConfiguring, Sendable {
         self.resourceTimeout = resourceTimeout
         self.waitsForConnectivity = waitsForConnectivity
         self.allowsConstrainedNetworkAccess = allowsConstrainedNetworkAccess
+        self.allowsUltraConstrainedNetworkAccess = allowsUltraConstrainedNetworkAccess
         self.allowsExpensiveNetworkAccess = allowsExpensiveNetworkAccess
         self.allowsCellularAccess = allowsCellularAccess
         self.httpMaximumConnectionsPerHost = max(1, httpMaximumConnectionsPerHost)
@@ -219,6 +224,7 @@ public struct BlazeCDNConfiguration: BlazeCDNClientConfiguring, Sendable {
         self.maxTotalRetries = maxTotalRetries.map { max(0, $0) }
         self.requestAdapters = requestAdapters
         self.authRefreshHandler = authRefreshHandler
+        self.sharedAuthCoordinator = sharedAuthCoordinator
         self.enableMetricsTracking = enableMetricsTracking
         self.metricSinks = metricSinks
         self.mp4CodecQueryKey = mp4CodecQueryKey

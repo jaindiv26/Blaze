@@ -494,8 +494,8 @@ struct BlazeCDNMiscStreamingAndSwiftUICoverageTests {
     func sseAndWebSocketFullCoverage() async throws {
         // SSE Parser edge cases
         var parser = BlazeSSEParser()
-        #expect(parser.feed(Data([0xFF, 0xFE])).isEmpty) // invalid UTF-8
-        #expect(parser.feed(Data()).isEmpty)
+        #expect(try parser.feed(Data([0xFF, 0xFE])).isEmpty) // invalid UTF-8
+        #expect(try parser.feed(Data()).isEmpty)
 
         let rawSSE = """
         : keep-alive comment
@@ -512,7 +512,7 @@ struct BlazeCDNMiscStreamingAndSwiftUICoverageTests {
         event: trailing-without-newline
         data: tail
         """
-        var events = parser.feed(Data(rawSSE.utf8))
+        var events = try parser.feed(Data(rawSSE.utf8))
         events.append(contentsOf: parser.finish())
         #expect(events.count == 2)
         #expect(events[0].id == "1")

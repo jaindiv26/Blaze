@@ -187,10 +187,15 @@ public final class BlazeUserAgentProvider: @unchecked Sendable {
     }
 
     internal func refreshCellularNetworkTypeIfActive(resolvedCellularGeneration: String? = nil) {
+        let shouldResolve = stateLock.withLock { state in
+            state.config.networkTypeOverride == nil && state.isCellularActive
+        }
+        guard shouldResolve else { return }
+        let nextType = resolvedCellularGeneration ?? Self.resolveCellularGeneration()
         stateLock.withLock { state in
-            guard state.config.networkTypeOverride == nil, state.isCellularActive else { return }
-            let nextType = resolvedCellularGeneration ?? Self.resolveCellularGeneration()
-            guard state.detectedNetworkType != nextType else { return }
+            guard state.config.networkTypeOverride == nil,
+                  state.isCellularActive,
+                  state.detectedNetworkType != nextType else { return }
             state.detectedNetworkType = nextType
             state.cachedHeaderString = nil
         }
