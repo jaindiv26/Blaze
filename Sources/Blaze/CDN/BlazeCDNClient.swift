@@ -86,28 +86,71 @@ internal final class BlazeNukeDataLoader: DataLoading, @unchecked Sendable {
             resolvedPriority = defaultPriority
         }
 
+        let gate = CompletionGate(completion: completion)
         let task = Task.detached(priority: resolvedPriority.taskPriority) { [executor] in
             do {
+                try Task.checkCancellation()
                 let (data, response) = try await executor(request, resolvedPriority)
                 try Task.checkCancellation()
-                didReceiveData(data, response)
-                completion(nil)
+                if let completionHandler = gate.claimForSuccess() {
+                    didReceiveData(data, response)
+                    completionHandler(nil)
+                }
             } catch is CancellationError {
-                completion(URLError(.cancelled))
+                gate.finish(with: URLError(.cancelled))
             } catch {
-                completion(error)
+                gate.finish(with: error)
             }
         }
-        return TaskCancellable(task: task)
+        return TaskCancellable(task: task, gate: gate)
+    }
+
+    private final class CompletionGate: @unchecked Sendable {
+        private struct State {
+            var isFinished = false
+            var completion: (@Sendable ((any Error)?) -> Void)?
+        }
+
+        private let stateLock: BlazeLock<State>
+
+        init(completion: @escaping @Sendable ((any Error)?) -> Void) {
+            self.stateLock = BlazeLock(State(isFinished: false, completion: completion))
+        }
+
+        func claimForSuccess() -> (@Sendable ((any Error)?) -> Void)? {
+            stateLock.withLock { state in
+                guard !state.isFinished else { return nil }
+                state.isFinished = true
+                let block = state.completion
+                state.completion = nil
+                return block
+            }
+        }
+
+        func finish(with error: (any Error)?) {
+            let block = stateLock.withLock { state -> (@Sendable ((any Error)?) -> Void)? in
+                guard !state.isFinished else { return nil }
+                state.isFinished = true
+                let completion = state.completion
+                state.completion = nil
+                return completion
+            }
+            block?(error)
+        }
     }
 
     private final class TaskCancellable: Nuke.Cancellable, @unchecked Sendable {
         private let task: Task<Void, Never>
-        init(task: Task<Void, Never>) {
+        private let gate: CompletionGate
+
+        init(task: Task<Void, Never>, gate: CompletionGate) {
             self.task = task
+            self.gate = gate
         }
+
         func cancel() {
             task.cancel()
+            gate.finish(with: URLError(.cancelled))
         }
     }
 }
@@ -141,6 +184,21 @@ public final class BlazeCDNClient: @unchecked Sendable {
     private let binaryCoalescer = BlazeInFlightCoalescer()
     private let purgeCountLock = BlazeLock(0)
     private var memoryPressureMonitor: BlazeMemoryPressureMonitor?
+
+    private struct BinaryIndexEntry: Sendable {
+        let fileURL: URL
+        var totalSize: Int
+        var modifiedAt: Date
+    }
+
+    private struct BinaryIndexState: Sendable {
+        var isPopulated = false
+        var entries: [String: BinaryIndexEntry] = [:]
+        var totalBytes: Int = 0
+        var generation: UInt64 = 0
+    }
+
+    private let binaryIndexLock = BlazeLock<BinaryIndexState>(BinaryIndexState())
 
     private struct CacheMetadata: Codable {
         let cachedAt: Date
@@ -220,7 +278,7 @@ public final class BlazeCDNClient: @unchecked Sendable {
         sessionConfig.timeoutIntervalForResource = configuration.resourceTimeout
         sessionConfig.waitsForConnectivity = configuration.waitsForConnectivity
         sessionConfig.allowsConstrainedNetworkAccess = configuration.allowsConstrainedNetworkAccess
-        if #available(iOS 26.1, macOS 26.1, *) {
+        if #available(iOS 26.1, *) {
             sessionConfig.allowsUltraConstrainedNetworkAccess = configuration.allowsUltraConstrainedNetworkAccess
         }
         sessionConfig.allowsExpensiveNetworkAccess = configuration.allowsExpensiveNetworkAccess
@@ -289,6 +347,7 @@ public final class BlazeCDNClient: @unchecked Sendable {
         let dir = cdnCacheRoot.appendingPathComponent(namespace, isDirectory: true)
         self.diskCacheDirectory = dir
         let fm = self.fileManager
+        let initialGeneration = binaryIndexLock.value.generation
         cdnIOQueue.async {
             try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
             Self.excludeDirectoryFromBackup(dir)
@@ -350,6 +409,7 @@ public final class BlazeCDNClient: @unchecked Sendable {
                 await resilientExecutor.recordFailure(
                     context: failure.context,
                     error: failure.error,
+                    underlyingErrorInfo: failure.underlyingErrorInfo,
                     initMs: 0,
                     networkMs: failure.networkTimeMs,
                     backoffWaitMs: failure.backoffWaitTimeMs,
@@ -399,6 +459,10 @@ public final class BlazeCDNClient: @unchecked Sendable {
             }
         } else {
             self.memoryPressureMonitor = nil
+        }
+
+        cdnIOQueue.async { [weak self] in
+            self?.populateBinaryIndexFromDisk(expectedGeneration: initialGeneration)
         }
     }
 
@@ -659,7 +723,9 @@ public final class BlazeCDNClient: @unchecked Sendable {
                 let streamAsset = AVURLAsset(url: endpoint.url, options: [
                     "AVURLAssetHTTPHeaderFieldsKey": Self.httpHeaderFields(from: adapted)
                 ])
-                let hasH264 = await BlazeMP4AssetResult.inspectH264Codec(in: streamAsset)
+                let hasH264 = request.inspectCodec
+                    ? await BlazeMP4AssetResult.inspectH264Codec(in: streamAsset)
+                    : false
                 return BlazeMP4AssetResult(
                     resolvedURL: endpoint.url,
                     localURL: nil,
@@ -679,7 +745,9 @@ public final class BlazeCDNClient: @unchecked Sendable {
                 priority: priority
             )
             let localAsset = AVURLAsset(url: localURL)
-            let hasH264 = await BlazeMP4AssetResult.inspectH264Codec(in: localAsset)
+            let hasH264 = request.inspectCodec
+                ? await BlazeMP4AssetResult.inspectH264Codec(in: localAsset)
+                : false
             let loadedData = request.loadDataIntoMemory
                 ? Self.readOptionalDiskData(at: localURL, loadIntoMemory: true)
                 : nil
@@ -761,21 +829,48 @@ public final class BlazeCDNClient: @unchecked Sendable {
     public func clearCaches() {
         purgeInMemoryAssets(reason: .manual)
         imagePipeline.cache.removeAll()
+        binaryIndexLock.withLock { state in
+            state.entries.removeAll()
+            state.totalBytes = 0
+            state.isPopulated = true
+            state.generation &+= 1
+        }
+        ioQueue.async {
+            self.performClearBinaryCacheOnIOQueue()
+        }
+    }
+
+    public func clearCachesAsync() async {
+        purgeInMemoryAssets(reason: .manual)
+        imagePipeline.cache.removeAll()
+        binaryIndexLock.withLock { state in
+            state.entries.removeAll()
+            state.totalBytes = 0
+            state.isPopulated = true
+            state.generation &+= 1
+        }
+        await withCheckedContinuation { continuation in
+            ioQueue.async {
+                self.performClearBinaryCacheOnIOQueue()
+                continuation.resume()
+            }
+        }
+    }
+
+    private func performClearBinaryCacheOnIOQueue() {
         let dir = diskCacheDirectory
         let fm = fileManager
         let trashURL = dir.deletingLastPathComponent()
             .appendingPathComponent(".trash-\(UUID().uuidString)", isDirectory: true)
-        ioQueue.sync {
-            if fm.fileExists(atPath: dir.path) {
-                if (try? fm.moveItem(at: dir, to: trashURL)) == nil {
-                    for item in diskCacheEntries(includingPropertiesForKeys: nil) {
-                        try? fm.removeItem(at: item)
-                    }
+        if fm.fileExists(atPath: dir.path) {
+            if (try? fm.moveItem(at: dir, to: trashURL)) == nil {
+                for item in diskCacheEntries(includingPropertiesForKeys: nil) {
+                    try? fm.removeItem(at: item)
                 }
             }
-            try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
-            Self.excludeDirectoryFromBackup(dir)
         }
+        try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        Self.excludeDirectoryFromBackup(dir)
         DispatchQueue.global(qos: .utility).async {
             if fm.fileExists(atPath: trashURL.path) {
                 try? fm.removeItem(at: trashURL)
@@ -784,13 +879,88 @@ public final class BlazeCDNClient: @unchecked Sendable {
     }
 
     public func binaryDiskCacheUsageBytes() -> Int {
-        ioQueue.sync {
-            let files = diskCacheEntries(includingPropertiesForKeys: [.fileSizeKey])
-            return files.reduce(0) { sum, url in
-                let name = url.lastPathComponent
-                if name.hasPrefix(".staging-") || name.hasPrefix(".trash-") { return sum }
-                return sum + BlazeRuntimeSupport.diskEntrySize(for: url)
+        guard fileManager.fileExists(atPath: diskCacheDirectory.path) else {
+            binaryIndexLock.withLock { state in
+                state.entries.removeAll()
+                state.totalBytes = 0
+                state.isPopulated = true
             }
+            return 0
+        }
+        let snapshot = binaryIndexLock.value
+        if snapshot.isPopulated {
+            return snapshot.totalBytes
+        }
+        return ioQueue.sync {
+            let gen = binaryIndexLock.value.generation
+            if !binaryIndexLock.value.isPopulated {
+                populateBinaryIndexFromDisk(expectedGeneration: gen)
+            }
+            return binaryIndexLock.value.totalBytes
+        }
+    }
+
+    public func binaryDiskCacheUsageBytesAsync() async -> Int {
+        guard fileManager.fileExists(atPath: diskCacheDirectory.path) else {
+            binaryIndexLock.withLock { state in
+                state.entries.removeAll()
+                state.totalBytes = 0
+                state.isPopulated = true
+            }
+            return 0
+        }
+        let snapshot = binaryIndexLock.value
+        if snapshot.isPopulated {
+            return snapshot.totalBytes
+        }
+        return await withCheckedContinuation { continuation in
+            ioQueue.async {
+                let gen = self.binaryIndexLock.value.generation
+                if !self.binaryIndexLock.value.isPopulated {
+                    self.populateBinaryIndexFromDisk(expectedGeneration: gen)
+                }
+                continuation.resume(returning: self.binaryIndexLock.value.totalBytes)
+            }
+        }
+    }
+
+    private func populateBinaryIndexFromDisk(expectedGeneration: UInt64) {
+        let items = diskCacheEntries(includingPropertiesForKeys: [.fileSizeKey, .contentModificationDateKey])
+        var grouped: [String: (fileURL: URL?, size: Int, modifiedAt: Date)] = [:]
+        for item in items {
+            let name = item.lastPathComponent
+            if name.hasPrefix(".staging-") || name.hasPrefix(".trash-") { continue }
+            let attrs = BlazeRuntimeSupport.diskEntryAttributes(for: item)
+            if item.pathExtension == "meta" {
+                let assetKey = item.deletingPathExtension().lastPathComponent
+                var current = grouped[assetKey] ?? (nil, 0, .distantPast)
+                current.size += attrs.size
+                grouped[assetKey] = current
+            } else {
+                let assetKey = name
+                var current = grouped[assetKey] ?? (item, 0, attrs.modifiedAt)
+                current.fileURL = item
+                current.size += attrs.size
+                current.modifiedAt = attrs.modifiedAt
+                grouped[assetKey] = current
+            }
+        }
+
+        var built: [String: BinaryIndexEntry] = [:]
+        var total = 0
+        for (key, info) in grouped {
+            guard let fileURL = info.fileURL else { continue }
+            built[key] = BinaryIndexEntry(fileURL: fileURL, totalSize: info.size, modifiedAt: info.modifiedAt)
+            total += info.size
+        }
+
+        binaryIndexLock.withLock { state in
+            guard state.generation == expectedGeneration else { return }
+            for (key, entry) in built where state.entries[key] == nil {
+                state.entries[key] = entry
+                state.totalBytes += entry.totalSize
+            }
+            state.isPopulated = true
         }
     }
 
@@ -882,29 +1052,51 @@ public final class BlazeCDNClient: @unchecked Sendable {
     internal func pruneBinaryDiskCacheIfNeeded(excluding keepFile: URL) {
         let limit = configuration.diskCacheSizeLimitBytes
         guard limit > 0 else { return }
-        let items = diskCacheEntries(includingPropertiesForKeys: [.fileSizeKey, .contentModificationDateKey])
 
-        var entries: [(url: URL, size: Int, modifiedAt: Date)] = []
-        var totalSize = 0
-        for item in items {
-            let name = item.lastPathComponent
-            if name.hasPrefix(".staging-") || name.hasPrefix(".trash-") { continue }
-            let attrs = BlazeRuntimeSupport.diskEntryAttributes(for: item)
-            totalSize += attrs.size
-            if item.pathExtension != "meta" {
-                entries.append((item, attrs.size, attrs.modifiedAt))
-            }
+        if !binaryIndexLock.value.isPopulated {
+            populateBinaryIndexFromDisk(expectedGeneration: binaryIndexLock.value.generation)
         }
 
-        guard totalSize > limit else { return }
-        let sortedOldestFirst = entries.sorted { $0.modifiedAt < $1.modifiedAt }
-        for entry in sortedOldestFirst where totalSize > limit {
-            if entry.url == keepFile { continue }
-            let metaURL = metadataFileURL(for: entry.url)
-            let metaSize = (try? metaURL.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
-            try? fileManager.removeItem(at: entry.url)
+        let sortedCandidates: [BinaryIndexEntry]? = binaryIndexLock.withLock { state in
+            guard state.totalBytes > limit else { return nil }
+            return state.entries.values.sorted { $0.modifiedAt < $1.modifiedAt }
+        }
+        guard let sortedCandidates else { return }
+
+        var remainingBytes = binaryIndexLock.value.totalBytes
+        var evictedKeys: [String] = []
+        for entry in sortedCandidates where remainingBytes > limit {
+            if entry.fileURL == keepFile { continue }
+            let metaURL = metadataFileURL(for: entry.fileURL)
+            try? fileManager.removeItem(at: entry.fileURL)
             try? fileManager.removeItem(at: metaURL)
-            totalSize -= (entry.size + metaSize)
+            remainingBytes = max(0, remainingBytes - entry.totalSize)
+            evictedKeys.append(entry.fileURL.lastPathComponent)
+        }
+
+        if !evictedKeys.isEmpty {
+            binaryIndexLock.withLock { state in
+                for key in evictedKeys {
+                    if let removed = state.entries.removeValue(forKey: key) {
+                        state.totalBytes = max(0, state.totalBytes - removed.totalSize)
+                    }
+                }
+            }
+        }
+    }
+
+    private func recordBinaryIndexUpdate(for targetFile: URL, modifiedAt: Date) {
+        let key = targetFile.lastPathComponent
+        let fileSize = BlazeRuntimeSupport.diskEntrySize(for: targetFile)
+        let metaSize = BlazeRuntimeSupport.diskEntrySize(for: metadataFileURL(for: targetFile))
+        let combined = fileSize + metaSize
+        binaryIndexLock.withLock { state in
+            if let existing = state.entries[key] {
+                state.totalBytes = max(0, state.totalBytes - existing.totalSize)
+            }
+            state.entries[key] = BinaryIndexEntry(fileURL: targetFile, totalSize: combined, modifiedAt: modifiedAt)
+            state.totalBytes += combined
+            state.isPopulated = true
         }
     }
 
@@ -923,16 +1115,30 @@ public final class BlazeCDNClient: @unchecked Sendable {
         let targetFile = cachedFileURL(for: url, headers: isolationHeaders, fileExtension: fileExtension)
         let cachedMetadata: CacheMetadata?
         if cachingEnabled {
-            cachedMetadata = try await performIO { [self] in
-                guard self.fileManager.fileExists(atPath: targetFile.path) else {
-                    return nil
+            let key = targetFile.lastPathComponent
+            let fastMiss = binaryIndexLock.withLock { state in
+                state.isPopulated && state.entries[key] == nil
+            }
+            if fastMiss {
+                cachedMetadata = nil
+            } else {
+                cachedMetadata = try await performIO { [self] in
+                    guard self.fileManager.fileExists(atPath: targetFile.path) else {
+                        return nil
+                    }
+                    let meta = self.readMetadata(for: targetFile) ?? CacheMetadata(cachedAt: Date.distantPast, etag: nil)
+                    guard meta.isCacheable != false else {
+                        return nil
+                    }
+                    let touchDate = Date()
+                    self.binaryIndexLock.withLock { state in
+                        state.entries[key]?.modifiedAt = touchDate
+                    }
+                    self.ioQueue.async {
+                        self.touchFile(targetFile)
+                    }
+                    return meta
                 }
-                let meta = self.readMetadata(for: targetFile) ?? CacheMetadata(cachedAt: Date.distantPast, etag: nil)
-                guard meta.isCacheable != false else {
-                    return nil
-                }
-                self.touchFile(targetFile)
-                return meta
             }
         } else {
             cachedMetadata = nil
@@ -988,7 +1194,6 @@ public final class BlazeCDNClient: @unchecked Sendable {
                     )
                     : nil
                 try await self.performIO { [self] in
-                    self.touchFile(targetFile)
                     let newETag = downloadOutcome.headers["ETag"] ?? previous.etag
                     let meta = CacheMetadata(
                         cachedAt: revalidatedAt,
@@ -999,6 +1204,10 @@ public final class BlazeCDNClient: @unchecked Sendable {
                         initialAge: refreshedPolicy?.initialAge
                     )
                     self.writeMetadata(meta, for: targetFile)
+                    self.recordBinaryIndexUpdate(for: targetFile, modifiedAt: revalidatedAt)
+                    self.ioQueue.async {
+                        self.touchFile(targetFile)
+                    }
                 }
                 return (targetFile, true)
             }
@@ -1042,7 +1251,10 @@ public final class BlazeCDNClient: @unchecked Sendable {
                             for: targetFile
                         )
                     }
+                    self.recordBinaryIndexUpdate(for: targetFile, modifiedAt: now)
                     self.pruneBinaryDiskCacheIfNeeded(excluding: targetFile)
+                } else {
+                    self.recordBinaryIndexUpdate(for: targetFile, modifiedAt: now)
                 }
             }
             return (targetFile, false)
@@ -1130,6 +1342,7 @@ public final class BlazeCDNClient: @unchecked Sendable {
             await executor.recordFailure(
                 context: failure.context,
                 error: failure.error,
+                underlyingErrorInfo: failure.underlyingErrorInfo,
                 initMs: 0,
                 networkMs: failure.networkTimeMs,
                 backoffWaitMs: failure.backoffWaitTimeMs,
@@ -1179,32 +1392,22 @@ public final class BlazeCDNClient: @unchecked Sendable {
         priority: BlazeExecutionPriority,
         session: URLSession,
         delegate: BlazeDefaultTrustDelegate
-    ) async throws -> (Data, HTTPURLResponse, URLSessionTaskMetrics?) {
+    ) async throws -> (data: Data, response: HTTPURLResponse, metrics: URLSessionTaskMetrics?) {
         let taskHolder = BlazeTaskHolder<URLSessionDataTask>()
-        let taskIDLock = BlazeLock<Int>(-1)
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
-                let task = session.dataTask(with: urlRequest) { data, response, error in
-                    let collectedMetrics = delegate.consumeMetrics(forTaskIdentifier: taskIDLock.value)
-
-                    if let error {
-                        continuation.resume(throwing: BlazeError.classify(error))
-                        return
-                    }
-                    guard let httpResponse = response as? HTTPURLResponse else {
-                        continuation.resume(throwing: BlazeError.invalidResponse)
-                        return
-                    }
-                    continuation.resume(returning: (BlazeRuntimeSupport.unwrapData(data), httpResponse, collectedMetrics))
-                }
-                taskIDLock.setValue(task.taskIdentifier)
+                let task = session.dataTask(with: urlRequest)
                 task.priority = priority.urlSessionTaskPriority
+                let reg = BlazeDefaultTrustDelegate.UploadRegistration(continuation: continuation)
+                delegate.registerDataTask(forTaskIdentifier: task.taskIdentifier, registration: reg)
                 taskHolder.register(task)
                 task.resume()
             }
         } onCancel: {
             if let task = taskHolder.cancel() {
+                let reg = delegate.removeDataTask(forTaskIdentifier: task.taskIdentifier)
                 _ = delegate.consumeMetrics(forTaskIdentifier: task.taskIdentifier)
+                reg?.resume(with: .failure(BlazeError.cancelled))
             }
         }
     }

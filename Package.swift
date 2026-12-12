@@ -23,6 +23,9 @@ let package = Package(
                 .product(name: "Nuke", package: "Nuke"),
                 .product(name: "ZippyJSON", package: "ZippyJSON")
             ],
+            resources: [
+                .process("PrivacyInfo.xcprivacy")
+            ],
             swiftSettings: [
                 .swiftLanguageMode(.v6)
             ]

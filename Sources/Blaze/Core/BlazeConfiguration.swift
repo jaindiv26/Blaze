@@ -113,6 +113,26 @@ public struct BlazeConfiguration: BlazeClientConfiguring, Sendable {
     public var logOutputs: [any BlazeLogOutput]
     /// Custom metric sinks used when `enableMetricsTracking` is enabled.
     public var metricSinks: [any BlazeMetricSink]
+    /// Acceptable HTTP status code range for API responses (defaults to `200...299`).
+    public var acceptableStatusCodes: ClosedRange<Int>
+    /// Optional acceptable MIME content types for API responses (`nil` skips MIME checks).
+    public var acceptableContentTypes: Set<String>?
+    /// Cooldown duration (seconds) after an HTTP/3 QUIC transport failure before re-enabling HTTP/3 for that host (`0` disables cooldown).
+    public var http3FallbackCooldown: TimeInterval
+    /// Lowercased header names excluded when computing API response cache keys.
+    public var cacheIgnoredHeaders: Set<String>
+
+    public static let defaultCacheIgnoredHeaders: Set<String> = [
+        "user-agent",
+        "accept-encoding",
+        "x-request-id",
+        "x-correlation-id",
+        "x-trace-id",
+        "traceparent",
+        "tracestate",
+        "if-none-match",
+        "if-modified-since"
+    ]
 
     /// Explicitly guarantees NO SSL pinning is enforced by Blaze by default (standard OS TLS validation only).
     public let sslPinningEnabled: Bool = false
@@ -188,7 +208,11 @@ public struct BlazeConfiguration: BlazeClientConfiguring, Sendable {
         sharedAuthCoordinator: BlazeAuthRefreshCoordinator? = nil,
         interceptors: [any BlazeInterceptor] = [],
         logOutputs: [any BlazeLogOutput] = [BlazeOSLogOutput()],
-        metricSinks: [any BlazeMetricSink] = []
+        metricSinks: [any BlazeMetricSink] = [],
+        acceptableStatusCodes: ClosedRange<Int> = 200...299,
+        acceptableContentTypes: Set<String>? = nil,
+        http3FallbackCooldown: TimeInterval = 300,
+        cacheIgnoredHeaders: Set<String> = BlazeConfiguration.defaultCacheIgnoredHeaders
     ) {
         self.baseURL = baseURL
         self.commonHeaders = commonHeaders
@@ -243,5 +267,9 @@ public struct BlazeConfiguration: BlazeClientConfiguring, Sendable {
         self.interceptors = interceptors
         self.logOutputs = logOutputs
         self.metricSinks = metricSinks
+        self.acceptableStatusCodes = acceptableStatusCodes
+        self.acceptableContentTypes = acceptableContentTypes
+        self.http3FallbackCooldown = max(0, http3FallbackCooldown)
+        self.cacheIgnoredHeaders = Set(cacheIgnoredHeaders.map { $0.lowercased() })
     }
 }

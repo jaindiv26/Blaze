@@ -270,6 +270,14 @@ internal final class BlazeResponseCache: @unchecked Sendable {
         }
     }
 
+    func remove(for key: String) {
+        lock.withLock { state in
+            if let removed = removeNode(key, in: &state) {
+                state.totalBytes -= removed.data.count
+            }
+        }
+    }
+
     @discardableResult
     func purgeAll() -> Int {
         let (count, oldNodes) = lock.withLock { state -> (Int, [String: Node]) in
@@ -341,6 +349,19 @@ internal final class BlazeAPIDiskCache: @unchecked Sendable {
         let lastModified: String?
     }
 
+    private struct IndexEntry: Sendable {
+        let stem: String
+        var totalSize: Int
+        var lastAccess: Date
+    }
+
+    private struct IndexState: Sendable {
+        var isPopulated = false
+        var entries: [String: IndexEntry] = [:]
+        var totalBytes: Int = 0
+        var generation: UInt64 = 0
+    }
+
     private let maxBytes: Int
     internal let directory: URL
     private let fileManager = FileManager.default
@@ -348,6 +369,7 @@ internal final class BlazeAPIDiskCache: @unchecked Sendable {
     private let encryptionKey: SymmetricKey?
     private let jsonEncoder = JSONEncoder()
     private let jsonDecoder = JSONDecoder()
+    private let indexLock = BlazeLock<IndexState>(IndexState())
 
     init(namespace: String, maxBytes: Int, encryptionKey: SymmetricKey? = nil) {
         self.maxBytes = max(0, maxBytes)
@@ -367,11 +389,65 @@ internal final class BlazeAPIDiskCache: @unchecked Sendable {
         self.directory = dir
         if self.maxBytes > 0 {
             let fm = self.fileManager
+            let expectedGeneration = indexLock.value.generation
             ioQueue.async {
                 try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
                 Self.excludeFromBackup(dir)
                 Self.cleanupOrphanedTrashDirectories(in: dir.deletingLastPathComponent(), fileManager: fm)
+                self.populateIndexFromDisk(expectedGeneration: expectedGeneration)
             }
+        } else {
+            indexLock.withLock { $0.isPopulated = true }
+        }
+    }
+
+    private func populateIndexFromDisk(expectedGeneration: UInt64) {
+        guard let items = try? fileManager.contentsOfDirectory(
+            at: directory,
+            includingPropertiesForKeys: [.fileSizeKey, .contentModificationDateKey]
+        ) else {
+            indexLock.withLock { state in
+                if state.generation == expectedGeneration {
+                    state.entries.removeAll()
+                    state.totalBytes = 0
+                    state.isPopulated = true
+                }
+            }
+            return
+        }
+
+        var sizesByStem: [String: (datSize: Int, metaSize: Int, modifiedAt: Date, hasDat: Bool)] = [:]
+        for item in items {
+            let ext = item.pathExtension
+            guard ext == "dat" || ext == "meta" else { continue }
+            let stem = item.deletingPathExtension().lastPathComponent
+            let attrs = BlazeRuntimeSupport.diskEntryAttributes(for: item)
+            var current = sizesByStem[stem] ?? (0, 0, .distantPast, false)
+            if ext == "dat" {
+                current.datSize = attrs.size
+                current.modifiedAt = attrs.modifiedAt
+                current.hasDat = true
+            } else {
+                current.metaSize = attrs.size
+            }
+            sizesByStem[stem] = current
+        }
+
+        var builtEntries: [String: IndexEntry] = [:]
+        var total = 0
+        for (stem, info) in sizesByStem where info.hasDat {
+            let size = info.datSize + info.metaSize
+            builtEntries[stem] = IndexEntry(stem: stem, totalSize: size, lastAccess: info.modifiedAt)
+            total += size
+        }
+
+        indexLock.withLock { state in
+            guard state.generation == expectedGeneration else { return }
+            for (stem, entry) in builtEntries where state.entries[stem] == nil {
+                state.entries[stem] = entry
+                state.totalBytes += entry.totalSize
+            }
+            state.isPopulated = true
         }
     }
 
@@ -428,52 +504,175 @@ internal final class BlazeAPIDiskCache: @unchecked Sendable {
         }
     }
 
+    func remove(for key: String) {
+        guard maxBytes > 0 else { return }
+        let stem = Self.keyDigest(for: key)
+        indexLock.withLock { state in
+            if let removed = state.entries.removeValue(forKey: stem) {
+                state.totalBytes = max(0, state.totalBytes - removed.totalSize)
+            }
+        }
+        ioQueue.async {
+            self.performRemove(forStem: stem)
+        }
+    }
+
+    func removeAsync(for key: String) async {
+        guard maxBytes > 0 else { return }
+        let stem = Self.keyDigest(for: key)
+        indexLock.withLock { state in
+            if let removed = state.entries.removeValue(forKey: stem) {
+                state.totalBytes = max(0, state.totalBytes - removed.totalSize)
+            }
+        }
+        await withCheckedContinuation { continuation in
+            ioQueue.async {
+                self.performRemove(forStem: stem)
+                continuation.resume()
+            }
+        }
+    }
+
     func clearAll() {
-        ioQueue.sync {
-            guard fileManager.fileExists(atPath: directory.path) else { return }
-            let trashURL = directory
-                .deletingLastPathComponent()
-                .appendingPathComponent(".trash-\(UUID().uuidString)", isDirectory: true)
-            do {
-                try fileManager.moveItem(at: directory, to: trashURL)
-                try? fileManager.createDirectory(at: directory, withIntermediateDirectories: true)
-                Self.excludeFromBackup(directory)
-                let fm = self.fileManager
-                DispatchQueue.global(qos: .utility).async {
-                    try? fm.removeItem(at: trashURL)
-                }
-            } catch {
-                guard let items = try? fileManager.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil) else {
-                    return
-                }
-                for item in items {
-                    try? fileManager.removeItem(at: item)
-                }
+        indexLock.withLock { state in
+            state.entries.removeAll()
+            state.totalBytes = 0
+            state.isPopulated = true
+            state.generation &+= 1
+        }
+        ioQueue.async {
+            self.performClearAllOnIOQueue()
+        }
+    }
+
+    func clearAllAsync() async {
+        indexLock.withLock { state in
+            state.entries.removeAll()
+            state.totalBytes = 0
+            state.isPopulated = true
+            state.generation &+= 1
+        }
+        await withCheckedContinuation { continuation in
+            ioQueue.async {
+                self.performClearAllOnIOQueue()
+                continuation.resume()
+            }
+        }
+    }
+
+    private func performClearAllOnIOQueue() {
+        guard fileManager.fileExists(atPath: directory.path) else { return }
+        let trashURL = directory
+            .deletingLastPathComponent()
+            .appendingPathComponent(".trash-\(UUID().uuidString)", isDirectory: true)
+        do {
+            try fileManager.moveItem(at: directory, to: trashURL)
+            try? fileManager.createDirectory(at: directory, withIntermediateDirectories: true)
+            Self.excludeFromBackup(directory)
+            let fm = self.fileManager
+            DispatchQueue.global(qos: .utility).async {
+                try? fm.removeItem(at: trashURL)
+            }
+        } catch {
+            guard let items = try? fileManager.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil) else {
+                return
+            }
+            for item in items {
+                try? fileManager.removeItem(at: item)
             }
         }
     }
 
     var entryCount: Int {
-        ioQueue.sync {
-            guard let items = try? fileManager.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil) else {
-                return 0
+        guard maxBytes > 0 else { return 0 }
+        guard fileManager.fileExists(atPath: directory.path) else {
+            indexLock.withLock { state in
+                state.entries.removeAll()
+                state.totalBytes = 0
+                state.isPopulated = true
             }
-            return items.filter { $0.pathExtension == "dat" }.count
+            return 0
+        }
+        let snapshot = indexLock.value
+        if snapshot.isPopulated {
+            return snapshot.entries.count
+        }
+        return ioQueue.sync {
+            let gen = indexLock.value.generation
+            if !indexLock.value.isPopulated {
+                populateIndexFromDisk(expectedGeneration: gen)
+            }
+            return indexLock.value.entries.count
         }
     }
 
+    func entryCountAsync() async -> Int {
+        guard maxBytes > 0 else { return 0 }
+        guard fileManager.fileExists(atPath: directory.path) else {
+            indexLock.withLock { state in
+                state.entries.removeAll()
+                state.totalBytes = 0
+                state.isPopulated = true
+            }
+            return 0
+        }
+        let snapshot = indexLock.value
+        if snapshot.isPopulated {
+            return snapshot.entries.count
+        }
+        return await withCheckedContinuation { continuation in
+            ioQueue.async {
+                let gen = self.indexLock.value.generation
+                if !self.indexLock.value.isPopulated {
+                    self.populateIndexFromDisk(expectedGeneration: gen)
+                }
+                continuation.resume(returning: self.indexLock.value.entries.count)
+            }
+        }
+    }
+
+    private func performRemove(forStem stem: String) {
+        let dataURL = directory.appendingPathComponent("\(stem).dat")
+        let metaURL = directory.appendingPathComponent("\(stem).meta")
+        try? fileManager.removeItem(at: dataURL)
+        try? fileManager.removeItem(at: metaURL)
+    }
+
     private func performEntryRead(for key: String) -> BlazeCachedAPIResponse? {
-        let dataURL = dataFileURL(for: key)
-        let metaURL = metaFileURL(for: key)
+        let stem = Self.keyDigest(for: key)
+        let indexSnapshot = indexLock.value
+        if indexSnapshot.isPopulated && indexSnapshot.entries[stem] == nil {
+            return nil
+        }
+
+        let dataURL = dataFileURL(forStem: stem)
+        let metaURL = metaFileURL(forStem: stem)
         guard fileManager.fileExists(atPath: dataURL.path),
               let rawMetaData = try? Data(contentsOf: metaURL, options: .mappedIfSafe),
               let rawBodyData = try? Data(contentsOf: dataURL, options: .mappedIfSafe),
               let metaData = decryptIfNeeded(rawMetaData),
               let bodyData = decryptIfNeeded(rawBodyData),
               let meta = try? jsonDecoder.decode(Metadata.self, from: metaData) else {
+            indexLock.withLock { state in
+                if let removed = state.entries.removeValue(forKey: stem) {
+                    state.totalBytes = max(0, state.totalBytes - removed.totalSize)
+                }
+            }
             return nil
         }
-        touch(dataURL)
+
+        let accessTime = Date()
+        indexLock.withLock { state in
+            if var existing = state.entries[stem] {
+                existing.lastAccess = accessTime
+                state.entries[stem] = existing
+            } else {
+                let totalSize = rawBodyData.count + rawMetaData.count
+                state.entries[stem] = IndexEntry(stem: stem, totalSize: totalSize, lastAccess: accessTime)
+                state.totalBytes += totalSize
+            }
+        }
+
         return BlazeCachedAPIResponse(
             data: bodyData,
             statusCode: meta.statusCode,
@@ -486,10 +685,12 @@ internal final class BlazeAPIDiskCache: @unchecked Sendable {
     }
 
     private func performStore(_ response: BlazeCachedAPIResponse, for key: String) {
+        let storeGeneration = indexLock.value.generation
         try? fileManager.createDirectory(at: directory, withIntermediateDirectories: true)
         Self.excludeFromBackup(directory)
-        let dataURL = dataFileURL(for: key)
-        let metaURL = metaFileURL(for: key)
+        let stem = Self.keyDigest(for: key)
+        let dataURL = dataFileURL(forStem: stem)
+        let metaURL = metaFileURL(forStem: stem)
         let meta = Metadata(
             statusCode: response.statusCode,
             headers: response.headers,
@@ -511,8 +712,22 @@ internal final class BlazeAPIDiskCache: @unchecked Sendable {
             to: metaURL,
             options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication]
         )
-        touch(dataURL)
-        pruneIfNeeded(excluding: dataURL)
+
+        let entrySize = dataToWrite.count + metaToWrite.count
+        let now = Date()
+        let shouldPrune = indexLock.withLock { state -> Bool in
+            guard state.generation == storeGeneration else { return false }
+            if let old = state.entries[stem] {
+                state.totalBytes = max(0, state.totalBytes - old.totalSize)
+            }
+            state.entries[stem] = IndexEntry(stem: stem, totalSize: entrySize, lastAccess: now)
+            state.totalBytes += entrySize
+            return state.totalBytes > maxBytes
+        }
+
+        if shouldPrune {
+            pruneIfNeeded(excluding: dataURL)
+        }
     }
 
     private func encryptIfNeeded(_ data: Data) -> Data? {
@@ -526,44 +741,90 @@ internal final class BlazeAPIDiskCache: @unchecked Sendable {
         return try? AES.GCM.open(sealedBox, using: encryptionKey)
     }
 
-    private func dataFileURL(for key: String) -> URL {
+    private static func keyDigest(for key: String) -> String {
         let digest = SHA256.hash(data: Data(key.utf8))
-        let hex = digest.map { String(format: "%02x", $0) }.joined()
-        return directory.appendingPathComponent("\(hex).dat")
+        return digest.map { String(format: "%02x", $0) }.joined()
+    }
+
+    private func dataFileURL(forStem stem: String) -> URL {
+        directory.appendingPathComponent("\(stem).dat")
+    }
+
+    private func metaFileURL(forStem stem: String) -> URL {
+        directory.appendingPathComponent("\(stem).meta")
+    }
+
+    private func dataFileURL(for key: String) -> URL {
+        dataFileURL(forStem: Self.keyDigest(for: key))
     }
 
     private func metaFileURL(for key: String) -> URL {
-        dataFileURL(for: key).deletingPathExtension().appendingPathExtension("meta")
-    }
-
-    private func touch(_ url: URL) {
-        try? fileManager.setAttributes([.modificationDate: Date()], ofItemAtPath: url.path)
+        metaFileURL(forStem: Self.keyDigest(for: key))
     }
 
     internal func pruneIfNeeded(excluding keepURL: URL) {
+        let keepStem = keepURL.deletingPathExtension().lastPathComponent
+        let indexedSnapshot = indexLock.value
+        if indexedSnapshot.isPopulated, indexedSnapshot.entries[keepStem] != nil {
+            if indexedSnapshot.totalBytes <= maxBytes {
+                return
+            }
+            var totalSize = indexedSnapshot.totalBytes
+            let ordered = indexedSnapshot.entries.values.sorted { $0.lastAccess < $1.lastAccess }
+            var evictedStems: [(stem: String, size: Int)] = []
+            for entry in ordered where totalSize > maxBytes {
+                if entry.stem == keepStem { continue }
+                performRemove(forStem: entry.stem)
+                totalSize -= entry.totalSize
+                evictedStems.append((entry.stem, entry.totalSize))
+            }
+            if !evictedStems.isEmpty {
+                indexLock.withLock { state in
+                    for removed in evictedStems {
+                        if let current = state.entries.removeValue(forKey: removed.stem) {
+                            state.totalBytes = max(0, state.totalBytes - current.totalSize)
+                        }
+                    }
+                }
+            }
+            return
+        }
+
         guard let items = try? fileManager.contentsOfDirectory(
             at: directory,
             includingPropertiesForKeys: [.fileSizeKey, .contentModificationDateKey]
         ) else {
             return
         }
-        var dataFiles: [(url: URL, size: Int, modifiedAt: Date)] = []
+        var dataFiles: [(url: URL, stem: String, size: Int, metaSize: Int, modifiedAt: Date)] = []
         var totalSize = 0
         for item in items {
             let attrs = BlazeRuntimeSupport.diskEntryAttributes(for: item)
             totalSize += attrs.size
             if item.pathExtension == "dat" {
-                dataFiles.append((item, attrs.size, attrs.modifiedAt))
+                let meta = item.deletingPathExtension().appendingPathExtension("meta")
+                let metaSize = (try? meta.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+                dataFiles.append((item, item.deletingPathExtension().lastPathComponent, attrs.size, metaSize, attrs.modifiedAt))
             }
         }
         guard totalSize > maxBytes else { return }
+        var evictedStems: Set<String> = []
         for entry in dataFiles.sorted(by: { $0.modifiedAt < $1.modifiedAt }) where totalSize > maxBytes {
             if entry.url == keepURL { continue }
             let meta = entry.url.deletingPathExtension().appendingPathExtension("meta")
-            let metaSize = (try? meta.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
             try? fileManager.removeItem(at: entry.url)
             try? fileManager.removeItem(at: meta)
-            totalSize -= (entry.size + metaSize)
+            totalSize -= (entry.size + entry.metaSize)
+            evictedStems.insert(entry.stem)
+        }
+        if !evictedStems.isEmpty {
+            indexLock.withLock { state in
+                for stem in evictedStems {
+                    if let removed = state.entries.removeValue(forKey: stem) {
+                        state.totalBytes = max(0, state.totalBytes - removed.totalSize)
+                    }
+                }
+            }
         }
     }
 }
@@ -593,6 +854,10 @@ public final class BlazeTwoTierResponseCache: BlazeAPIResponseCaching, @unchecke
 
     public var diskEntryCount: Int {
         diskCache?.entryCount ?? 0
+    }
+
+    public func diskEntryCountAsync() async -> Int {
+        await diskCache?.entryCountAsync() ?? 0
     }
 
     public func entry(for key: String) -> BlazeCachedAPIResponse? {
@@ -627,6 +892,16 @@ public final class BlazeTwoTierResponseCache: BlazeAPIResponseCaching, @unchecke
         await diskCache?.storeAsync(response, for: key)
     }
 
+    public func remove(for key: String) {
+        memoryCache.remove(for: key)
+        diskCache?.remove(for: key)
+    }
+
+    public func removeAsync(for key: String) async {
+        memoryCache.remove(for: key)
+        await diskCache?.removeAsync(for: key)
+    }
+
     public func purgeInMemory() {
         memoryCache.purgeAll()
     }
@@ -634,5 +909,10 @@ public final class BlazeTwoTierResponseCache: BlazeAPIResponseCaching, @unchecke
     public func clearAll() {
         memoryCache.purgeAll()
         diskCache?.clearAll()
+    }
+
+    public func clearAllAsync() async {
+        memoryCache.purgeAll()
+        await diskCache?.clearAllAsync()
     }
 }

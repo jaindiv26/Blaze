@@ -82,6 +82,8 @@ public struct BlazeMP4AssetRequest: Sendable, Equatable {
     public let priority: BlazeExecutionPriority?
     /// When `false`, skips reading file bytes into memory (`result.data == nil`) for low-RAM video playback via `localURL`/`avAsset`.
     public let loadDataIntoMemory: Bool
+    /// When `false`, skips loading video tracks to inspect the H.264 codec (useful for background prefetching).
+    public let inspectCodec: Bool
 
     public init(
         path: String,
@@ -91,7 +93,8 @@ public struct BlazeMP4AssetRequest: Sendable, Equatable {
         codec: BlazeVideoCodec = .h264Latest,
         cachePolicy: BlazeCDNCachePolicy? = nil,
         priority: BlazeExecutionPriority? = nil,
-        loadDataIntoMemory: Bool = true
+        loadDataIntoMemory: Bool = true,
+        inspectCodec: Bool = true
     ) {
         self.path = path
         self.query = query
@@ -101,6 +104,7 @@ public struct BlazeMP4AssetRequest: Sendable, Equatable {
         self.cachePolicy = cachePolicy
         self.priority = priority
         self.loadDataIntoMemory = loadDataIntoMemory
+        self.inspectCodec = inspectCodec
     }
 }
 

@@ -1,8 +1,6 @@
 import Foundation
 import Network
-#if canImport(CoreTelephony) && !targetEnvironment(macCatalyst)
 @preconcurrency import CoreTelephony
-#endif
 
 /// Configuration for building the global Blaze `User-Agent` header.
 public struct BlazeUserAgentConfiguration: Sendable, Equatable {
@@ -79,7 +77,6 @@ public final class BlazeUserAgentProvider: @unchecked Sendable {
     private let monitor: NWPathMonitor
     private let monitorQueue = DispatchQueue(label: "com.blaze.useragent.nwpath", qos: .background)
     private let notificationTokensLock = BlazeLock<[UncheckedObserverToken]>([])
-    #if canImport(CoreTelephony) && !targetEnvironment(macCatalyst)
     private static let telephonyLock = BlazeLock<CTTelephonyNetworkInfo?>(nil)
 
     private static func sharedTelephonyNetworkInfo() -> CTTelephonyNetworkInfo {
@@ -92,7 +89,6 @@ public final class BlazeUserAgentProvider: @unchecked Sendable {
             return created
         }
     }
-    #endif
 
     public init(configuration: BlazeUserAgentConfiguration = .default, startMonitoring: Bool = true) {
         let initialNet = configuration.networkTypeOverride ?? "4G"
@@ -119,12 +115,13 @@ public final class BlazeUserAgentProvider: @unchecked Sendable {
             }
             self.monitor.start(queue: monitorQueue)
 
-            #if canImport(CoreTelephony) && !targetEnvironment(macCatalyst)
-            _ = Self.sharedTelephonyNetworkInfo()
             let telephonyQueue = OperationQueue()
             telephonyQueue.name = "com.blaze.useragent.telephony"
             telephonyQueue.qualityOfService = .background
             telephonyQueue.maxConcurrentOperationCount = 1
+            telephonyQueue.addOperation {
+                _ = Self.sharedTelephonyNetworkInfo()
+            }
             let token = NotificationCenter.default.addObserver(
                 forName: .CTServiceRadioAccessTechnologyDidChange,
                 object: nil,
@@ -133,7 +130,6 @@ public final class BlazeUserAgentProvider: @unchecked Sendable {
                 self?.refreshCellularNetworkTypeIfActive()
             }
             self.notificationTokensLock.withLock { $0.append(UncheckedObserverToken(raw: token)) }
-            #endif
         }
     }
 
@@ -286,12 +282,14 @@ public final class BlazeUserAgentProvider: @unchecked Sendable {
         let buildVersion = sanitizeProductComponent(config.buildVersionOverride ?? sys.bundleBuildVersion)
         let netType = sanitizeProductComponent(config.networkTypeOverride ?? detectedNetworkType)
 
+        let osLabel = "iOS"
+
         var components: [String] = [
             "\(resolvedAppName)/\(appVersion)",
             "Build/\(buildVersion)",
             "Network/\(netType)",
-            "iOS/\(sys.osVersion)",
-            "iOSBuild/\(sys.osBuild)",
+            "\(osLabel)/\(sys.osVersion)",
+            "\(osLabel)Build/\(sys.osBuild)",
             "Blaze/\(BlazeMetadata.version)"
         ]
 
@@ -360,20 +358,15 @@ public final class BlazeUserAgentProvider: @unchecked Sendable {
     }
 
     internal static func resolveCellularGeneration() -> String {
-        #if canImport(CoreTelephony) && !targetEnvironment(macCatalyst)
         let info = sharedTelephonyNetworkInfo()
         let selectedTech = selectRadioTechnology(
             dataServiceIdentifier: info.dataServiceIdentifier,
             radioTechnologiesByService: info.serviceCurrentRadioAccessTechnology
         )
         return resolveCellularGeneration(radioTechnology: selectedTech)
-        #else
-        return "4G"
-        #endif
     }
 
     internal static func resolveCellularGeneration(radioTechnology: String?) -> String {
-        #if canImport(CoreTelephony) && !targetEnvironment(macCatalyst)
         if let tech = radioTechnology {
             if #available(iOS 14.1, *) {
                 if tech == CTRadioAccessTechnologyNRNSA || tech == CTRadioAccessTechnologyNR {
@@ -399,7 +392,6 @@ public final class BlazeUserAgentProvider: @unchecked Sendable {
                 return "4G"
             }
         }
-        #endif
         return "4G"
     }
 }

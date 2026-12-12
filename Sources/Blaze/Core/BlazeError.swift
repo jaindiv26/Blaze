@@ -1,5 +1,25 @@
 import Foundation
 
+/// Structured diagnostic metadata extracted from an unexpected `NSError` or `Error` chain.
+public struct BlazeUnderlyingErrorInfo: Sendable, Equatable {
+    public let domain: String
+    public let code: Int
+    public let localizedDescription: String
+    public let underlyingChain: [String]
+
+    public init(
+        domain: String,
+        code: Int,
+        localizedDescription: String,
+        underlyingChain: [String] = []
+    ) {
+        self.domain = domain
+        self.code = code
+        self.localizedDescription = localizedDescription
+        self.underlyingChain = underlyingChain
+    }
+}
+
 /// High-level error category surfaced by Blaze interceptors & metrics (without body content).
 public enum BlazeErrorType: String, Sendable, Equatable, Codable {
     case backend = "BACKEND"
@@ -72,6 +92,22 @@ public enum BlazeError: Error, Sendable, Equatable {
         return nil
     }
 
+    public var isCancelled: Bool {
+        if case .cancelled = self { return true }
+        if case .networkFailure(let err) = self { return err.code == .cancelled }
+        return false
+    }
+
+    public var isNetworkError: Bool {
+        if case .networkFailure(let err) = self { return err.code != .cancelled }
+        return false
+    }
+
+    public var isServerError: Bool {
+        if case .backendFailure(let code, _, _) = self { return (500...599).contains(code) }
+        return false
+    }
+
     /// Raw error response payload (if captured and `encodeBackendErrorBody` is enabled). Never logged.
     public var backendErrorData: Data? {
         if case .backendFailure(_, _, let bodyData) = self {
@@ -113,6 +149,32 @@ public enum BlazeError: Error, Sendable, Equatable {
             detail = "Data corrupted at '\(formatPath(context.codingPath))': \(context.debugDescription)"
         }
         return detail
+    }
+
+    /// Extracts domain, code, localized description, and nested `NSUnderlyingErrorKey` descriptions from any error.
+    public static func extractUnderlyingInfo(from error: any Error) -> BlazeUnderlyingErrorInfo {
+        let nsError = error as NSError
+        var chain: [String] = []
+        var current: NSError? = nsError.userInfo[NSUnderlyingErrorKey] as? NSError
+        var depth = 0
+        while let nested = current, depth < 8 {
+            chain.append("\(nested.domain)(\(nested.code)): \(nested.localizedDescription)")
+            current = nested.userInfo[NSUnderlyingErrorKey] as? NSError
+            depth += 1
+        }
+        return BlazeUnderlyingErrorInfo(
+            domain: nsError.domain,
+            code: nsError.code,
+            localizedDescription: error.localizedDescription,
+            underlyingChain: chain
+        )
+    }
+
+    /// Classifies any Swift `Error` into a `BlazeError`, returning structured underlying error metadata alongside it.
+    public static func classifyDetailed(_ error: any Error) -> (error: BlazeError, underlyingInfo: BlazeUnderlyingErrorInfo?) {
+        let classified = classify(error)
+        let info = extractUnderlyingInfo(from: error)
+        return (classified, info)
     }
 
     /// Classifies any Swift `Error` into a `BlazeError`.

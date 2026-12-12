@@ -94,19 +94,22 @@ public struct BlazeDownloadResult: Sendable, Equatable {
     public let statusCode: Int
     public let headers: BlazeHeaders
     public let sourceURL: URL?
+    public let transport: BlazeTransportMetrics?
 
     public init(
         requestID: UUID,
         fileURL: URL,
         statusCode: Int,
         headers: BlazeHeaders,
-        sourceURL: URL?
+        sourceURL: URL?,
+        transport: BlazeTransportMetrics? = nil
     ) {
         self.requestID = requestID
         self.fileURL = fileURL
         self.statusCode = statusCode
         self.headers = headers
         self.sourceURL = sourceURL
+        self.transport = transport
     }
 }
 
@@ -189,6 +192,12 @@ public protocol BlazeRequest: Sendable {
     var compressBody: Bool? { get }
     var idempotencyKey: String? { get }
     var jsonDecodingOptions: BlazeJSONDecodingOptions? { get }
+    var requestAdapters: [any BlazeRequestAdapter] { get }
+    var interceptors: [any BlazeInterceptor] { get }
+    var redirectPolicy: BlazeRedirectPolicy? { get }
+    var acceptableStatusCodes: ClosedRange<Int>? { get }
+    var acceptableContentTypes: Set<String>? { get }
+    var streamDecompressionEnabled: Bool? { get }
 }
 
 public extension BlazeRequest {
@@ -212,6 +221,12 @@ public extension BlazeRequest {
     var compressBody: Bool? { nil }
     var idempotencyKey: String? { nil }
     var jsonDecodingOptions: BlazeJSONDecodingOptions? { nil }
+    var requestAdapters: [any BlazeRequestAdapter] { [] }
+    var interceptors: [any BlazeInterceptor] { [] }
+    var redirectPolicy: BlazeRedirectPolicy? { nil }
+    var acceptableStatusCodes: ClosedRange<Int>? { nil }
+    var acceptableContentTypes: Set<String>? { nil }
+    var streamDecompressionEnabled: Bool? { nil }
 }
 
 /// Concrete convenience implementation of `BlazeRequest` for ad-hoc or builder-style calls.
@@ -234,6 +249,12 @@ public struct AnyBlazeRequest<Response: Decodable & Sendable>: BlazeRequest {
     public let compressBody: Bool?
     public let idempotencyKey: String?
     public let jsonDecodingOptions: BlazeJSONDecodingOptions?
+    public let requestAdapters: [any BlazeRequestAdapter]
+    public let interceptors: [any BlazeInterceptor]
+    public let redirectPolicy: BlazeRedirectPolicy?
+    public let acceptableStatusCodes: ClosedRange<Int>?
+    public let acceptableContentTypes: Set<String>?
+    public let streamDecompressionEnabled: Bool?
 
     public init(
         method: BlazeHTTPMethod = .get,
@@ -253,7 +274,13 @@ public struct AnyBlazeRequest<Response: Decodable & Sendable>: BlazeRequest {
         cacheScope: String? = nil,
         compressBody: Bool? = nil,
         idempotencyKey: String? = nil,
-        jsonDecodingOptions: BlazeJSONDecodingOptions? = nil
+        jsonDecodingOptions: BlazeJSONDecodingOptions? = nil,
+        requestAdapters: [any BlazeRequestAdapter] = [],
+        interceptors: [any BlazeInterceptor] = [],
+        redirectPolicy: BlazeRedirectPolicy? = nil,
+        acceptableStatusCodes: ClosedRange<Int>? = nil,
+        acceptableContentTypes: Set<String>? = nil,
+        streamDecompressionEnabled: Bool? = nil
     ) {
         self.method = method
         self.path = path
@@ -273,5 +300,11 @@ public struct AnyBlazeRequest<Response: Decodable & Sendable>: BlazeRequest {
         self.compressBody = compressBody
         self.idempotencyKey = idempotencyKey
         self.jsonDecodingOptions = jsonDecodingOptions
+        self.requestAdapters = requestAdapters
+        self.interceptors = interceptors
+        self.redirectPolicy = redirectPolicy
+        self.acceptableStatusCodes = acceptableStatusCodes
+        self.acceptableContentTypes = acceptableContentTypes
+        self.streamDecompressionEnabled = streamDecompressionEnabled
     }
 }

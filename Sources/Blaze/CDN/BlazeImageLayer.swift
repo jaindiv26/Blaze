@@ -1,8 +1,6 @@
 import Foundation
 import Nuke
-#if canImport(UIKit)
 import UIKit
-#endif
 
 /// Descriptor for loading or prefetching CDN images via Nuke with OS-aware format selection,
 /// bucketing, sorted query parameters, and isolated CDN headers.

@@ -198,21 +198,48 @@ public struct BlazeFormURLEncodedBodyEncoder: BlazeBodyEncoder {
         "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._*".utf8
     )
 
-    public init() {}
+    public let dropEmptyValues: Bool
+    public let sortKeys: Bool
+    private let keyEncodingStrategy: JSONEncoder.KeyEncodingStrategy
+    private let dateEncodingStrategy: JSONEncoder.DateEncodingStrategy
+
+    public init() {
+        self.dropEmptyValues = true
+        self.sortKeys = true
+        self.keyEncodingStrategy = .useDefaultKeys
+        self.dateEncodingStrategy = .iso8601
+    }
+
+    public init(
+        dropEmptyValues: Bool = true,
+        sortKeys: Bool = true,
+        keyEncodingStrategy: JSONEncoder.KeyEncodingStrategy = .useDefaultKeys,
+        dateEncodingStrategy: JSONEncoder.DateEncodingStrategy = .iso8601
+    ) {
+        self.dropEmptyValues = dropEmptyValues
+        self.sortKeys = sortKeys
+        self.keyEncodingStrategy = keyEncodingStrategy
+        self.dateEncodingStrategy = dateEncodingStrategy
+    }
 
     public func encode(_ body: BlazeRequestBody) throws -> Data {
         let pairs: [(String, String)]
         switch body {
         case .formFields(let fields):
-            pairs = fields.filter {
-                !$0.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
-                !$0.value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            pairs = fields.filter { field in
+                guard !field.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return false }
+                if dropEmptyValues {
+                    return !field.value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                }
+                return true
             }
         case .jsonObject(let obj):
             pairs = obj.compactMap { key, val -> (String, String)? in
                 guard !key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
                 switch val {
-                case .string(let s): return s.isEmpty ? nil : (key, s)
+                case .string(let s):
+                    if dropEmptyValues && s.isEmpty { return nil }
+                    return (key, s)
                 case .int(let i): return (key, String(i))
                 case .double(let d): return (key, String(d))
                 case .bool(let b): return (key, b ? "true" : "false")
@@ -220,7 +247,10 @@ public struct BlazeFormURLEncodedBodyEncoder: BlazeBodyEncoder {
                 }
             }
         case .encodable(let value):
-            let jsonData = try JSONEncoder().encode(AnyEncodableBox(value))
+            let jsonEncoder = JSONEncoder()
+            jsonEncoder.keyEncodingStrategy = keyEncodingStrategy
+            jsonEncoder.dateEncodingStrategy = dateEncodingStrategy
+            let jsonData = try jsonEncoder.encode(AnyEncodableBox(value))
             let object = try JSONSerialization.jsonObject(with: jsonData)
             guard let dict = object as? [String: Any] else {
                 throw BlazeError.encodingFailed("Encodable value did not serialize to a top-level dictionary for form encoding.")
@@ -228,18 +258,25 @@ public struct BlazeFormURLEncodedBodyEncoder: BlazeBodyEncoder {
             pairs = try dict.compactMap { key, raw in
                 let stringVal: String?
                 switch raw {
-                case let s as String: stringVal = s
+                case let s as String:
+                    stringVal = s
                 case let b as NSNumber where CFGetTypeID(b) == CFBooleanGetTypeID():
                     stringVal = b.boolValue ? "true" : "false"
-                case let n as NSNumber: stringVal = n.stringValue
-                case is NSNull: stringVal = nil
+                case let d as NSDecimalNumber:
+                    stringVal = d.stringValue
+                case let n as NSNumber:
+                    stringVal = n.stringValue
+                case is NSNull:
+                    stringVal = nil
                 default:
                     let nested = try JSONSerialization.data(withJSONObject: raw, options: [.sortedKeys])
                     stringVal = String(decoding: nested, as: UTF8.self)
                 }
                 guard let resolved = stringVal,
-                      !key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-                      !resolved.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                      !key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                    return nil
+                }
+                if dropEmptyValues && resolved.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     return nil
                 }
                 return (key, resolved)
@@ -254,10 +291,10 @@ public struct BlazeFormURLEncodedBodyEncoder: BlazeBodyEncoder {
             throw BlazeError.encodingFailed("Multipart parts cannot be encoded as form-urlencoded.")
         }
 
-        let sortedPairs = pairs.sorted {
-            $0.0 == $1.0 ? $0.1 < $1.1 : $0.0 < $1.0
-        }
-        let encoded = sortedPairs.map { key, value in
+        let orderedPairs = sortKeys
+            ? pairs.sorted { $0.0 == $1.0 ? $0.1 < $1.1 : $0.0 < $1.0 }
+            : pairs
+        let encoded = orderedPairs.map { key, value in
             "\(Self.formEscape(key))=\(Self.formEscape(value))"
         }.joined(separator: "&")
         return Data(encoded.utf8)

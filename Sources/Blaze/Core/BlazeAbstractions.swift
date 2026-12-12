@@ -90,6 +90,8 @@ public protocol BlazeAPIResponseCaching: Sendable {
     func entryAsync(for key: String) async -> BlazeCachedAPIResponse?
     func store(_ response: BlazeCachedAPIResponse, for key: String)
     func storeAsync(_ response: BlazeCachedAPIResponse, for key: String) async
+    func remove(for key: String)
+    func removeAsync(for key: String) async
     func purgeInMemory()
     func clearAll()
 }
@@ -101,6 +103,12 @@ public extension BlazeAPIResponseCaching {
 
     func storeAsync(_ response: BlazeCachedAPIResponse, for key: String) async {
         store(response, for: key)
+    }
+
+    func remove(for key: String) {}
+
+    func removeAsync(for key: String) async {
+        remove(for: key)
     }
 }
 

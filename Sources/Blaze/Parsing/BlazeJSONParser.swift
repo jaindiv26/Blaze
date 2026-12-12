@@ -48,6 +48,36 @@ public struct BlazeJSONDecodingOptions: Sendable {
     }
 
     public static let `default` = BlazeJSONDecodingOptions()
+
+    internal var cacheKeyToken: String {
+        let keyPart: String
+        switch keyDecodingStrategy {
+        case .useDefaultKeys:
+            keyPart = "kdef"
+        case .convertFromSnakeCase:
+            keyPart = "ksnake"
+        case .custom:
+            keyPart = "kcustom"
+        }
+
+        let datePart: String
+        switch dateDecodingStrategy {
+        case .deferredToDate:
+            datePart = "ddef"
+        case .secondsSince1970:
+            datePart = "ds"
+        case .millisecondsSince1970:
+            datePart = "dms"
+        case .iso8601:
+            datePart = "diso"
+        case .formatted(let box):
+            datePart = "dfmt:\(ObjectIdentifier(box))"
+        case .custom:
+            datePart = "dcustom"
+        }
+
+        return "\(keyPart):\(datePart)"
+    }
 }
 
 /// Toggleable JSON decoder choosing between native iOS 17+ `Foundation.JSONDecoder` (default)
@@ -93,7 +123,13 @@ public struct BlazeJSONParser: BlazeJSONDecoding, Sendable {
         var keyOrder: [StandardPoolKey] = []
     }
 
+    private struct ZippyPoolState: @unchecked Sendable {
+        var buckets: [StandardPoolKey: [ZippyJSONDecoder]] = [:]
+        var keyOrder: [StandardPoolKey] = []
+    }
+
     private static let standardDecoderPool = BlazeLock<PoolState>(PoolState())
+    private static let zippyDecoderPool = BlazeLock<ZippyPoolState>(ZippyPoolState())
 
     public let useZippyJSON: Bool
     public let options: BlazeJSONDecodingOptions
@@ -121,10 +157,40 @@ public struct BlazeJSONParser: BlazeJSONDecoding, Sendable {
 
         do {
             if useZippyJSON {
-                let decoder = ZippyJSONDecoder()
-                decoder.keyDecodingStrategy = Self.zippyKeyStrategy(options.keyDecodingStrategy)
-                decoder.dateDecodingStrategy = Self.zippyDateStrategy(options.dateDecodingStrategy)
-                return try decoder.decode(type, from: data)
+                if let poolKey = StandardPoolKey(options) {
+                    let decoder: ZippyJSONDecoder = Self.zippyDecoderPool.withLock { pool in
+                        if var list = pool.buckets[poolKey], let popped = list.popLast() {
+                            pool.buckets[poolKey] = list
+                            return popped
+                        }
+                        let created = ZippyJSONDecoder()
+                        created.keyDecodingStrategy = Self.zippyKeyStrategy(options.keyDecodingStrategy)
+                        created.dateDecodingStrategy = Self.zippyDateStrategy(options.dateDecodingStrategy)
+                        return created
+                    }
+                    defer {
+                        Self.zippyDecoderPool.withLock { pool in
+                            if pool.buckets[poolKey] == nil {
+                                if pool.buckets.count >= Self.maxPooledKeys, !pool.keyOrder.isEmpty {
+                                    let evicted = pool.keyOrder.removeFirst()
+                                    pool.buckets.removeValue(forKey: evicted)
+                                }
+                                pool.keyOrder.append(poolKey)
+                            }
+                            var list = pool.buckets[poolKey, default: []]
+                            if list.count < 4 {
+                                list.append(decoder)
+                                pool.buckets[poolKey] = list
+                            }
+                        }
+                    }
+                    return try decoder.decode(type, from: data)
+                } else {
+                    let decoder = ZippyJSONDecoder()
+                    decoder.keyDecodingStrategy = Self.zippyKeyStrategy(options.keyDecodingStrategy)
+                    decoder.dateDecodingStrategy = Self.zippyDateStrategy(options.dateDecodingStrategy)
+                    return try decoder.decode(type, from: data)
+                }
             } else if let poolKey = StandardPoolKey(options) {
                 let decoder: JSONDecoder = Self.standardDecoderPool.withLock { pool in
                     if var list = pool.buckets[poolKey], let popped = list.popLast() {

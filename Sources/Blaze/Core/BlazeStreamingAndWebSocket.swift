@@ -28,18 +28,25 @@ internal struct BlazeSSEParser: Sendable {
     private var strippedBOM = false
     private var pendingCR = false
     private var buffer = ""
+    private var bufferOffset: String.Index
     private var currentID: String?
     private var currentEvent: String?
     private var dataLines: [String] = []
+    private var accumulatedDataBytes: Int = 0
     private var currentRetryMs: Int?
 
     init(maxBufferedBytes: Int = BlazeSSEParser.defaultMaxBufferedBytes) {
         self.maxBufferedBytes = max(1, maxBufferedBytes)
+        self.bufferOffset = self.buffer.startIndex
+    }
+
+    private var unreadBufferByteCount: Int {
+        buffer.utf8.distance(from: bufferOffset, to: buffer.endIndex)
     }
 
     mutating func feed(_ chunk: Data) throws -> [BlazeSSEEvent] {
         guard !chunk.isEmpty else { return [] }
-        let projectedBytes = pendingBytes.count + buffer.utf8.count + accumulatedDataBytes + chunk.count
+        let projectedBytes = pendingBytes.count + unreadBufferByteCount + accumulatedDataBytes + chunk.count
         if projectedBytes > maxBufferedBytes {
             resetBuffers()
             throw BlazeError.decodingFailed("SSE stream buffer exceeded limit of \(maxBufferedBytes) bytes.")
@@ -48,7 +55,7 @@ internal struct BlazeSSEParser: Sendable {
         let decoded = extractUTF8Text(flushingAll: false)
         guard !decoded.isEmpty else { return [] }
         appendNormalized(decoded)
-        if buffer.utf8.count + accumulatedDataBytes > maxBufferedBytes {
+        if unreadBufferByteCount + accumulatedDataBytes > maxBufferedBytes {
             resetBuffers()
             throw BlazeError.decodingFailed("SSE stream buffer exceeded limit of \(maxBufferedBytes) bytes.")
         }
@@ -60,10 +67,14 @@ internal struct BlazeSSEParser: Sendable {
         pendingCR = false
 
         var events = drainCompleteLines()
-        if !buffer.isEmpty {
-            let tail = buffer
+        if bufferOffset < buffer.endIndex {
+            let tail = String(buffer[bufferOffset...])
             buffer.removeAll()
+            bufferOffset = buffer.startIndex
             _ = processLine(tail)
+        } else {
+            buffer.removeAll()
+            bufferOffset = buffer.startIndex
         }
         if let finalEvent = flushEvent() {
             events.append(finalEvent)
@@ -71,14 +82,12 @@ internal struct BlazeSSEParser: Sendable {
         return events
     }
 
-    private var accumulatedDataBytes: Int {
-        dataLines.reduce(0) { $0 + $1.utf8.count }
-    }
-
     private mutating func resetBuffers() {
         pendingBytes.removeAll(keepingCapacity: false)
         buffer.removeAll(keepingCapacity: false)
+        bufferOffset = buffer.startIndex
         dataLines.removeAll(keepingCapacity: false)
+        accumulatedDataBytes = 0
         currentEvent = nil
         currentRetryMs = nil
         pendingCR = false
@@ -139,31 +148,68 @@ internal struct BlazeSSEParser: Sendable {
     }
 
     private mutating func appendNormalized(_ text: String) {
-        var input = text
+        if !pendingCR && !text.utf8.contains(0x0D) {
+            if bufferOffset == buffer.endIndex && !buffer.isEmpty {
+                buffer.removeAll(keepingCapacity: true)
+                bufferOffset = buffer.startIndex
+            }
+            buffer.append(text)
+            return
+        }
+
+        if bufferOffset == buffer.endIndex && !buffer.isEmpty {
+            buffer.removeAll(keepingCapacity: true)
+            bufferOffset = buffer.startIndex
+        }
+
+        var normalized = String.UnicodeScalarView()
+        let scalars = text.unicodeScalars
+        var idx = scalars.startIndex
         if pendingCR {
-            if input.first == "\n" {
-                input.removeFirst()
+            if idx < scalars.endIndex && scalars[idx] == "\n" {
+                idx = scalars.index(after: idx)
             }
             pendingCR = false
         }
-        if input.hasSuffix("\r") {
-            input.removeLast()
-            pendingCR = true
-            input.append("\n")
+        while idx < scalars.endIndex {
+            let scalar = scalars[idx]
+            if scalar == "\r" {
+                normalized.append("\n")
+                let nextIdx = scalars.index(after: idx)
+                if nextIdx == scalars.endIndex {
+                    pendingCR = true
+                    idx = nextIdx
+                } else if scalars[nextIdx] == "\n" {
+                    idx = scalars.index(after: nextIdx)
+                } else {
+                    idx = nextIdx
+                }
+            } else {
+                normalized.append(scalar)
+                idx = scalars.index(after: idx)
+            }
         }
-        let normalized = input
-            .replacingOccurrences(of: "\r\n", with: "\n")
-            .replacingOccurrences(of: "\r", with: "\n")
-        buffer += normalized
+        buffer.append(String(normalized))
     }
 
     private mutating func drainCompleteLines() -> [BlazeSSEEvent] {
         var events: [BlazeSSEEvent] = []
-        while let newlineIndex = buffer.firstIndex(of: "\n") {
-            let line = String(buffer[..<newlineIndex])
-            buffer.removeSubrange(...newlineIndex)
+        while let newlineIndex = buffer[bufferOffset...].firstIndex(of: "\n") {
+            let line = String(buffer[bufferOffset..<newlineIndex])
+            bufferOffset = buffer.index(after: newlineIndex)
             if let event = processLine(line) {
                 events.append(event)
+            }
+        }
+        if bufferOffset == buffer.endIndex {
+            buffer.removeAll(keepingCapacity: true)
+            bufferOffset = buffer.startIndex
+        } else {
+            let consumedBytes = buffer.utf8.distance(from: buffer.startIndex, to: bufferOffset)
+            let totalBytes = buffer.utf8.count
+            if consumedBytes >= 4096 && consumedBytes * 2 >= totalBytes {
+                buffer.removeSubrange(..<bufferOffset)
+                bufferOffset = buffer.startIndex
             }
         }
         return events
@@ -193,6 +239,7 @@ internal struct BlazeSSEParser: Sendable {
         switch field {
         case "data":
             dataLines.append(value)
+            accumulatedDataBytes += value.utf8.count
         case "event":
             currentEvent = value
         case "id":
@@ -228,6 +275,7 @@ internal struct BlazeSSEParser: Sendable {
         )
         currentEvent = nil
         dataLines.removeAll()
+        accumulatedDataBytes = 0
         currentRetryMs = nil
         return event
     }
@@ -268,6 +316,7 @@ public protocol BlazeWebSocketConfiguring: BlazeAuthConfiguring, BlazeUserAgentC
     var maximumMessageSize: Int { get }
     var maxBufferedOutboundMessages: Int { get }
     var executionPriority: BlazeExecutionPriority { get }
+    var authenticationChallengeHandler: BlazeAuthenticationChallengeHandler? { get }
     var protocolClasses: [AnyClass]? { get }
 }
 
@@ -287,6 +336,7 @@ public extension BlazeWebSocketConfiguring {
     var maximumMessageSize: Int { 16 * 1024 * 1024 }
     var maxBufferedOutboundMessages: Int { 0 }
     var executionPriority: BlazeExecutionPriority { .userInitiated }
+    var authenticationChallengeHandler: BlazeAuthenticationChallengeHandler? { nil }
     var protocolClasses: [AnyClass]? { nil }
 }
 
@@ -314,6 +364,7 @@ public struct BlazeWebSocketConfiguration: BlazeWebSocketConfiguring, Sendable {
     public var requestAdapters: [any BlazeRequestAdapter]
     public var authRefreshHandler: (any BlazeAuthRefreshHandler)?
     public var sharedAuthCoordinator: BlazeAuthRefreshCoordinator?
+    public var authenticationChallengeHandler: BlazeAuthenticationChallengeHandler?
     public var protocolClasses: [AnyClass]?
 
     public var userAgentConfiguration: BlazeUserAgentConfiguration? {
@@ -342,6 +393,7 @@ public struct BlazeWebSocketConfiguration: BlazeWebSocketConfiguring, Sendable {
         requestAdapters: [any BlazeRequestAdapter] = [],
         authRefreshHandler: (any BlazeAuthRefreshHandler)? = nil,
         sharedAuthCoordinator: BlazeAuthRefreshCoordinator? = nil,
+        authenticationChallengeHandler: BlazeAuthenticationChallengeHandler? = nil,
         protocolClasses: [AnyClass]? = nil
     ) {
         self.url = url
@@ -365,6 +417,7 @@ public struct BlazeWebSocketConfiguration: BlazeWebSocketConfiguring, Sendable {
         self.requestAdapters = requestAdapters
         self.authRefreshHandler = authRefreshHandler
         self.sharedAuthCoordinator = sharedAuthCoordinator
+        self.authenticationChallengeHandler = authenticationChallengeHandler
         self.protocolClasses = protocolClasses
     }
 }
@@ -372,6 +425,7 @@ public struct BlazeWebSocketConfiguration: BlazeWebSocketConfiguring, Sendable {
 private final class BlazeWebSocketSessionDelegate: NSObject, URLSessionWebSocketDelegate, @unchecked Sendable {
     var onOpen: (@Sendable (Int, String?) -> Void)?
     var onClose: (@Sendable (Int, URLSessionWebSocketTask.CloseCode, Data?) -> Void)?
+    var authenticationChallengeHandler: BlazeAuthenticationChallengeHandler?
 
     func urlSession(
         _ session: URLSession,
@@ -388,6 +442,33 @@ private final class BlazeWebSocketSessionDelegate: NSObject, URLSessionWebSocket
         reason: Data?
     ) {
         onClose?(webSocketTask.taskIdentifier, closeCode, reason)
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        didReceive challenge: URLAuthenticationChallenge,
+        completionHandler: @escaping @Sendable (URLSession.AuthChallengeDisposition, URLCredential?) -> Void
+    ) {
+        if let authenticationChallengeHandler {
+            let (disposition, credential) = authenticationChallengeHandler(challenge)
+            completionHandler(disposition, credential)
+        } else {
+            completionHandler(.performDefaultHandling, nil)
+        }
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        didReceive challenge: URLAuthenticationChallenge,
+        completionHandler: @escaping @Sendable (URLSession.AuthChallengeDisposition, URLCredential?) -> Void
+    ) {
+        if let authenticationChallengeHandler {
+            let (disposition, credential) = authenticationChallengeHandler(challenge)
+            completionHandler(disposition, credential)
+        } else {
+            completionHandler(.performDefaultHandling, nil)
+        }
     }
 }
 
@@ -468,7 +549,7 @@ public actor BlazeWebSocketClient {
 
         let sessionConfig = URLSessionConfiguration.ephemeral
         sessionConfig.allowsConstrainedNetworkAccess = configuration.allowsConstrainedNetworkAccess
-        if #available(iOS 26.1, macOS 26.1, *) {
+        if #available(iOS 26.1, *) {
             sessionConfig.allowsUltraConstrainedNetworkAccess = configuration.allowsUltraConstrainedNetworkAccess
         }
         sessionConfig.allowsExpensiveNetworkAccess = configuration.allowsExpensiveNetworkAccess
@@ -478,6 +559,7 @@ public actor BlazeWebSocketClient {
             sessionConfig.protocolClasses = protocolClasses
         }
         let delegate = BlazeWebSocketSessionDelegate()
+        delegate.authenticationChallengeHandler = configuration.authenticationChallengeHandler
         self.sessionDelegate = delegate
         let delegateQueue = OperationQueue()
         delegateQueue.name = "com.blaze.websocket.urlsession"
@@ -636,13 +718,17 @@ public actor BlazeWebSocketClient {
         try await send(text: String(decoding: data, as: UTF8.self))
     }
 
-    /// Subscribes to inbound `BlazeWebSocketMessage` frames.
-    public func messages() -> AsyncThrowingStream<BlazeWebSocketMessage, Error> {
+    /// Subscribes to inbound `BlazeWebSocketMessage` frames with a bounded backpressure policy.
+    public func messages(
+        bufferingPolicy: AsyncThrowingStream<BlazeWebSocketMessage, Error>.Continuation.BufferingPolicy = .bufferingNewest(256)
+    ) -> AsyncThrowingStream<BlazeWebSocketMessage, Error> {
         let id = UUID()
-        return AsyncThrowingStream { continuation in
+        return AsyncThrowingStream(bufferingPolicy: bufferingPolicy) { continuation in
             self.subscribers[id] = continuation
-            continuation.onTermination = { _ in
-                Task { await self.removeSubscriber(id: id) }
+            continuation.onTermination = { [weak self] _ in
+                Task { [weak self] in
+                    await self?.removeSubscriber(id: id)
+                }
             }
         }
     }
@@ -653,8 +739,10 @@ public actor BlazeWebSocketClient {
         return AsyncStream(bufferingPolicy: .bufferingNewest(16)) { continuation in
             continuation.yield(self.currentState)
             self.stateSubscribers[id] = continuation
-            continuation.onTermination = { _ in
-                Task { await self.removeStateSubscriber(id: id) }
+            continuation.onTermination = { [weak self] _ in
+                Task { [weak self] in
+                    await self?.removeStateSubscriber(id: id)
+                }
             }
         }
     }
@@ -697,15 +785,25 @@ public actor BlazeWebSocketClient {
         }
         let pending = outboundBuffer
         outboundBuffer.removeAll()
-        for message in pending {
+        for (index, message) in pending.enumerated() {
             if isManuallyDisconnected || webSocketTask !== task {
+                if !isManuallyDisconnected {
+                    outboundBuffer.insert(contentsOf: pending[index...], at: 0)
+                }
                 break
             }
-            switch message {
-            case .text(let text):
-                try? await task.send(.string(text))
-            case .data(let data):
-                try? await task.send(.data(data))
+            do {
+                switch message {
+                case .text(let text):
+                    try await task.send(.string(text))
+                case .data(let data):
+                    try await task.send(.data(data))
+                }
+            } catch {
+                if !isManuallyDisconnected {
+                    outboundBuffer.insert(contentsOf: pending[index...], at: 0)
+                }
+                break
             }
         }
     }
@@ -810,17 +908,27 @@ public actor BlazeWebSocketClient {
             var reconnectAttempt = 0
             var currentTask = task
 
-            while !Task.isCancelled, let client = self {
-                let seenAuthGeneration = await client.authCoordinator.currentGeneration
+            while !Task.isCancelled {
+                let seenAuthGeneration: UInt64
+                if let client = self {
+                    seenAuthGeneration = await client.authCoordinator.currentGeneration
+                } else {
+                    break
+                }
+
                 do {
+                    // Never hold a strong `client` reference across the suspended `receive()` call
+                    // so `BlazeWebSocketClient` can deallocate and trigger `deinit` cleanly.
                     let message = try await currentTask.receive()
                     reconnectAttempt = 0
+                    guard let client = self else { break }
                     if case .string(let text) = message {
                         await client.yieldMessage(.text(text))
                     } else if case .data(let data) = message {
                         await client.yieldMessage(.data(data))
                     }
                 } catch {
+                    guard let client = self else { break }
                     if await client.isManuallyDisconnected || Task.isCancelled {
                         break
                     }
@@ -828,13 +936,14 @@ public actor BlazeWebSocketClient {
                     let httpStatus = (currentTask.response as? HTTPURLResponse)?.statusCode
 
                     var reconnectedTask: URLSessionWebSocketTask?
-                    while await client.shouldAttemptReconnect(afterAttempt: reconnectAttempt),
-                          !(await client.isManuallyDisconnected),
+                    while let loopClient = self,
+                          await loopClient.shouldAttemptReconnect(afterAttempt: reconnectAttempt),
+                          !(await loopClient.isManuallyDisconnected),
                           !Task.isCancelled {
                         reconnectAttempt += 1
-                        await client.updateState(.reconnecting(attempt: reconnectAttempt))
+                        await loopClient.updateState(.reconnecting(attempt: reconnectAttempt))
 
-                        if let nextTask = await client.performReconnectStep(
+                        if let nextTask = await loopClient.performReconnectStep(
                             attempt: reconnectAttempt,
                             classifiedError: classified,
                             httpStatus: httpStatus,
@@ -848,8 +957,9 @@ public actor BlazeWebSocketClient {
                     if let reconnectedTask {
                         currentTask = reconnectedTask
                     } else {
-                        if !(await client.isManuallyDisconnected) && !Task.isCancelled {
-                            await client.handleTerminalFailure(classified)
+                        if let terminalClient = self,
+                           !(await terminalClient.isManuallyDisconnected) && !Task.isCancelled {
+                            await terminalClient.handleTerminalFailure(classified)
                         }
                         break
                     }

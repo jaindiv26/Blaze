@@ -173,10 +173,15 @@ public struct BlazeRateLimiterPolicy: Sendable, Equatable {
 /// Actor throttling outbound requests per host cleanly using strict FIFO slot handoff
 /// while respecting Task cancellation.
 public actor BlazeRateLimiter: BlazeRateLimiting {
+    private struct WindowSlot {
+        let id: UUID
+        let instant: ContinuousClock.Instant
+    }
+
     private struct HostState {
         var activeCount: Int = 0
         var waiters: [CoalescedWaiter<Void>] = []
-        var recentTimestamps: [ContinuousClock.Instant] = []
+        var recentSlots: [WindowSlot] = []
     }
 
     public let policy: BlazeRateLimiterPolicy
@@ -188,16 +193,48 @@ public actor BlazeRateLimiter: BlazeRateLimiting {
 
     public func acquire(host: String) async throws {
         let key = host.lowercased()
-        var acquiredSlot = false
+        try Task.checkCancellation()
 
-        // 1. Concurrency gate with strict FIFO direct slot handoff (no newly arriving barging)
+        // 1. Deterministic FIFO sliding-window quota gate BEFORE occupying a concurrency slot
+        // so sleeping waiters never block concurrency slots or suffer thundering-herd starvation.
+        if let rawLimit = policy.maxRequestsPerWindow {
+            let maxPerWindow = max(1, rawLimit)
+            let tokenID = UUID()
+            let now = ContinuousClock.now
+            let cutoff = now - .seconds(policy.windowDuration)
+
+            var state = states[key] ?? HostState()
+            state.recentSlots.removeAll { $0.instant < cutoff }
+
+            let scheduledInstant: ContinuousClock.Instant
+            if state.recentSlots.count < maxPerWindow {
+                scheduledInstant = now
+            } else {
+                let referenceIndex = state.recentSlots.count - maxPerWindow
+                let candidate = state.recentSlots[referenceIndex].instant + .seconds(policy.windowDuration)
+                scheduledInstant = max(now, candidate)
+            }
+            state.recentSlots.append(WindowSlot(id: tokenID, instant: scheduledInstant))
+            states[key] = state
+
+            if scheduledInstant > now {
+                do {
+                    try await Task.sleep(for: scheduledInstant - now)
+                } catch {
+                    removeWindowSlot(host: key, id: tokenID)
+                    throw BlazeError.classify(error)
+                }
+            }
+            try Task.checkCancellation()
+        }
+
+        // 2. Concurrency gate with strict FIFO direct slot handoff (no newly arriving barging)
         if let maxConcurrent = policy.maxConcurrentRequestsPerHost {
             try Task.checkCancellation()
             var state = states[key] ?? HostState()
             if state.activeCount < maxConcurrent && state.waiters.isEmpty {
                 state.activeCount += 1
                 states[key] = state
-                acquiredSlot = true
             } else {
                 let waiter = CoalescedWaiter<Void>()
                 try await withTaskCancellationHandler {
@@ -212,8 +249,6 @@ public actor BlazeRateLimiter: BlazeRateLimiting {
                     waiter.resume(with: .failure(CancellationError()))
                     Task { await self.removeWaiter(host: key, id: waiter.id) }
                 }
-                // `release(host:)` transferred a live slot directly to this waiter.
-                acquiredSlot = true
                 do {
                     try Task.checkCancellation()
                 } catch {
@@ -226,38 +261,6 @@ public actor BlazeRateLimiter: BlazeRateLimiting {
             var state = states[key] ?? HostState()
             state.activeCount += 1
             states[key] = state
-            acquiredSlot = true
-        }
-
-        // 2. Sliding-window rate gate (guaranteed slot release on any cancellation/error)
-        if let rawLimit = policy.maxRequestsPerWindow, acquiredSlot {
-            let maxPerWindow = max(1, rawLimit)
-            do {
-                while true {
-                    try Task.checkCancellation()
-                    let now = ContinuousClock.now
-                    let cutoff = now - .seconds(policy.windowDuration)
-                    var current = states[key] ?? HostState()
-                    current.recentTimestamps.removeAll { $0 < cutoff }
-                    if current.recentTimestamps.count < maxPerWindow {
-                        current.recentTimestamps.append(now)
-                        states[key] = current
-                        break
-                    }
-                    if let earliest = current.recentTimestamps.first {
-                        let baseSleep = earliest + .seconds(policy.windowDuration) - now
-                        states[key] = current
-                        let jitterSeconds = min(0.015, policy.windowDuration * 0.05) * Double.random(in: 0.1...1.0)
-                        let sleepDuration = max(.zero, baseSleep) + .seconds(jitterSeconds)
-                        try await Task.sleep(for: sleepDuration)
-                    } else {
-                        states[key] = current
-                    }
-                }
-            } catch {
-                release(host: key)
-                throw BlazeError.classify(error)
-            }
         }
     }
 
@@ -276,8 +279,8 @@ public actor BlazeRateLimiter: BlazeRateLimiting {
 
         state.activeCount = max(0, state.activeCount - 1)
         let cutoff = ContinuousClock.now - .seconds(policy.windowDuration)
-        state.recentTimestamps.removeAll { $0 < cutoff }
-        if state.activeCount == 0 && state.waiters.isEmpty && state.recentTimestamps.isEmpty {
+        state.recentSlots.removeAll { $0.instant < cutoff }
+        if state.activeCount == 0 && state.waiters.isEmpty && state.recentSlots.isEmpty {
             states.removeValue(forKey: key)
         } else {
             states[key] = state
@@ -288,8 +291,18 @@ public actor BlazeRateLimiter: BlazeRateLimiting {
         guard var state = states[host] else { return }
         state.waiters.removeAll { $0.id == id }
         let cutoff = ContinuousClock.now - .seconds(policy.windowDuration)
-        state.recentTimestamps.removeAll { $0 < cutoff }
-        if state.activeCount == 0 && state.waiters.isEmpty && state.recentTimestamps.isEmpty {
+        state.recentSlots.removeAll { $0.instant < cutoff }
+        if state.activeCount == 0 && state.waiters.isEmpty && state.recentSlots.isEmpty {
+            states.removeValue(forKey: host)
+        } else {
+            states[host] = state
+        }
+    }
+
+    private func removeWindowSlot(host: String, id: UUID) {
+        guard var state = states[host] else { return }
+        state.recentSlots.removeAll { $0.id == id }
+        if state.activeCount == 0 && state.waiters.isEmpty && state.recentSlots.isEmpty {
             states.removeValue(forKey: host)
         } else {
             states[host] = state

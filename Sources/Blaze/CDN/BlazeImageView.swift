@@ -1,6 +1,6 @@
-#if canImport(SwiftUI)
 import Nuke
 import SwiftUI
+import UIKit
 
 private struct BlazeImageIdentity: Equatable, Sendable {
     let path: String
@@ -25,6 +25,7 @@ private struct BlazeImageIdentity: Equatable, Sendable {
 }
 
 private struct BlazeImageLoadTrigger: Equatable, Sendable {
+    let hasMeasuredBounds: Bool
     let identity: BlazeImageIdentity
     let reloadToken: Int
 }
@@ -82,6 +83,7 @@ public struct BlazeImage<Placeholder: View>: View {
 
     @Environment(\.displayScale) private var displayScale
     @State private var measuredSize: CGSize = .zero
+    @State private var hasMeasuredBounds = false
     @State private var loadedImage: PlatformImage?
     @State private var loadedIdentity: BlazeImageIdentity?
     @State private var isVisible = false
@@ -137,7 +139,7 @@ public struct BlazeImage<Placeholder: View>: View {
 
         ZStack {
             if let loadedImage {
-                platformImageView(loadedImage)
+                Image(uiImage: loadedImage)
                     .resizable()
                     .aspectRatio(contentMode: contentMode)
             } else {
@@ -172,7 +174,12 @@ public struct BlazeImage<Placeholder: View>: View {
         .onDisappear {
             isVisible = false
         }
-        .task(id: BlazeImageLoadTrigger(identity: identity, reloadToken: reloadToken)) {
+        .task(id: BlazeImageLoadTrigger(hasMeasuredBounds: hasMeasuredBounds, identity: identity, reloadToken: reloadToken)) {
+            guard hasMeasuredBounds else { return }
+            if pixelSize.width == 0 || pixelSize.height == 0 {
+                await Task.yield()
+                guard !Task.isCancelled else { return }
+            }
             if loadedIdentity != identity {
                 if loadedIdentity?.hasSameRequestParameters(as: identity) != true {
                     loadedImage = nil
@@ -205,17 +212,12 @@ public struct BlazeImage<Placeholder: View>: View {
     }
 
     private func updateMeasuredSize(_ newSize: CGSize) {
+        if !hasMeasuredBounds {
+            hasMeasuredBounds = true
+        }
         if measuredSize != newSize {
             measuredSize = newSize
         }
-    }
-
-    private func platformImageView(_ image: PlatformImage) -> Image {
-        #if canImport(UIKit)
-        Image(uiImage: image)
-        #elseif canImport(AppKit)
-        Image(nsImage: image)
-        #endif
     }
 }
 
@@ -247,4 +249,3 @@ public extension BlazeImage where Placeholder == Color {
         )
     }
 }
-#endif

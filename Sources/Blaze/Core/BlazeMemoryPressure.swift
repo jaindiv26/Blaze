@@ -1,7 +1,5 @@
 import Foundation
-#if canImport(UIKit)
 import UIKit
-#endif
 
 /// Reason a memory purge was triggered in Blaze.
 public enum BlazeMemoryPurgeReason: String, Sendable, Equatable {
@@ -28,7 +26,6 @@ internal final class BlazeMemoryPressureMonitor: @unchecked Sendable {
             return
         }
 
-        #if canImport(UIKit)
         let appToken = NotificationCenter.default.addObserver(
             forName: UIApplication.didReceiveMemoryWarningNotification,
             object: nil,
@@ -37,7 +34,6 @@ internal final class BlazeMemoryPressureMonitor: @unchecked Sendable {
             onPurge(.uiApplicationMemoryWarning)
         }
         tokensLock.withLock { $0.append(appToken) }
-        #endif
 
         let source = DispatchSource.makeMemoryPressureSource(
             eventMask: [.warning, .critical],

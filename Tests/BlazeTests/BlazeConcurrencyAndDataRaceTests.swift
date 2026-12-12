@@ -105,7 +105,7 @@ struct BlazeConcurrencyAndDataRaceTests {
             try await coalescer.run(key: "shared-key") {
                 executions.withLock { $0 += 1 }
                 firstStarted.setValue(true)
-                try await Task.sleep(for: .milliseconds(150))
+                try await Task.sleep(for: .milliseconds(350))
                 return BlazeResponse(
                     requestID: UUID(),
                     value: RaceItem(n: 42),
@@ -123,7 +123,7 @@ struct BlazeConcurrencyAndDataRaceTests {
         let t2 = Task {
             try await coalescer.run(key: "shared-key") {
                 executions.withLock { $0 += 1 }
-                try await Task.sleep(for: .milliseconds(150))
+                try await Task.sleep(for: .milliseconds(350))
                 return BlazeResponse(
                     requestID: UUID(),
                     value: RaceItem(n: 42),

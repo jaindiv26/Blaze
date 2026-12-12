@@ -21,6 +21,8 @@ public protocol BlazeBaseConfiguring: Sendable {
     var authenticationChallengeHandler: BlazeAuthenticationChallengeHandler? { get }
     var protocolClasses: [AnyClass]? { get }
     var sslPinningEnabled: Bool { get }
+    var acceptableStatusCodes: ClosedRange<Int> { get }
+    var acceptableContentTypes: Set<String>? { get }
 }
 
 public extension BlazeBaseConfiguring {
@@ -39,17 +41,21 @@ public extension BlazeBaseConfiguring {
     var authenticationChallengeHandler: BlazeAuthenticationChallengeHandler? { nil }
     var protocolClasses: [AnyClass]? { nil }
     var sslPinningEnabled: Bool { false }
+    var acceptableStatusCodes: ClosedRange<Int> { 200...299 }
+    var acceptableContentTypes: Set<String>? { nil }
 }
 
 /// Opt-in HTTP/3 protocol capability (`false` by default).
 public protocol BlazeTransportProtocolConfiguring: Sendable {
     var enableHTTP3: Bool { get }
     var disableHTTP3OnSimulator: Bool { get }
+    var http3FallbackCooldown: TimeInterval { get }
 }
 
 public extension BlazeTransportProtocolConfiguring {
     var enableHTTP3: Bool { false }
     var disableHTTP3OnSimulator: Bool { true }
+    var http3FallbackCooldown: TimeInterval { 300 }
 }
 
 /// Opt-in Brotli response decompression & request body compression (`false` by default).
@@ -99,6 +105,7 @@ public protocol BlazeCachingConfiguring: Sendable {
     var responseCacheDiskLimitBytes: Int { get }
     var responseCacheNamespace: String { get }
     var cacheEncryptionKey: SymmetricKey? { get }
+    var cacheIgnoredHeaders: Set<String> { get }
 }
 
 public extension BlazeCachingConfiguring {
@@ -107,6 +114,19 @@ public extension BlazeCachingConfiguring {
     var responseCacheDiskLimitBytes: Int { 0 }
     var responseCacheNamespace: String { "default" }
     var cacheEncryptionKey: SymmetricKey? { nil }
+    var cacheIgnoredHeaders: Set<String> {
+        [
+            "user-agent",
+            "accept-encoding",
+            "x-request-id",
+            "x-correlation-id",
+            "x-trace-id",
+            "traceparent",
+            "tracestate",
+            "if-none-match",
+            "if-modified-since"
+        ]
+    }
 }
 
 /// Opt-in resilience capabilities (`nil` / `false` by default).

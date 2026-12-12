@@ -24,6 +24,8 @@ public protocol BlazeRequestAdapter: Sendable {
 public protocol BlazeAuthRefreshHandler: Sendable {
     /// Returns `true` if `statusCode` / `headers` should trigger a credential refresh + replay.
     func shouldAttemptRefresh(statusCode: Int, headers: BlazeHeaders, attempt: Int) -> Bool
+    /// Optional body-aware check invoked before refreshing credentials. Defaults to forwarding to `shouldAttemptRefresh(statusCode:headers:attempt:)`.
+    func shouldAttemptRefresh(statusCode: Int, headers: BlazeHeaders, responseData: Data?, attempt: Int) -> Bool
     /// Performs the credential refresh once across concurrent callers.
     func refreshCredentials() async throws
 }
@@ -31,6 +33,10 @@ public protocol BlazeAuthRefreshHandler: Sendable {
 public extension BlazeAuthRefreshHandler {
     func shouldAttemptRefresh(statusCode: Int, headers: BlazeHeaders, attempt: Int) -> Bool {
         statusCode == 401 && attempt == 0
+    }
+
+    func shouldAttemptRefresh(statusCode: Int, headers: BlazeHeaders, responseData: Data?, attempt: Int) -> Bool {
+        shouldAttemptRefresh(statusCode: statusCode, headers: headers, attempt: attempt)
     }
 }
 
@@ -128,6 +134,7 @@ public struct BlazeNetworkLogEntry: Sendable, Equatable {
     public let httpStatusCode: Int?
     public let errorType: BlazeErrorType?
     public let metric: BlazeAPIMetric?
+    public let underlyingErrorInfo: BlazeUnderlyingErrorInfo?
     public let formattedMessage: String
 
     public init(
@@ -135,7 +142,8 @@ public struct BlazeNetworkLogEntry: Sendable, Equatable {
         status: Status,
         httpStatusCode: Int?,
         errorType: BlazeErrorType?,
-        metric: BlazeAPIMetric?
+        metric: BlazeAPIMetric?,
+        underlyingErrorInfo: BlazeUnderlyingErrorInfo? = nil
     ) {
         self.requestID = context.requestID
         self.method = context.method
@@ -145,6 +153,7 @@ public struct BlazeNetworkLogEntry: Sendable, Equatable {
         self.httpStatusCode = httpStatusCode
         self.errorType = errorType
         self.metric = metric
+        self.underlyingErrorInfo = underlyingErrorInfo
 
         var parts: [String] = [
             "[Blaze]",
@@ -157,6 +166,9 @@ public struct BlazeNetworkLogEntry: Sendable, Equatable {
         }
         if let errorType {
             parts.append("errorType=\(errorType.rawValue)")
+        }
+        if let underlyingErrorInfo, errorType == .unknown {
+            parts.append("domain=\(underlyingErrorInfo.domain)(\(underlyingErrorInfo.code))")
         }
         if let metric {
             var timingParts = [
@@ -181,12 +193,71 @@ public struct BlazeNetworkLogEntry: Sendable, Equatable {
 /// Protocol for observing sanitized API lifecycle events.
 public protocol BlazeInterceptor: Sendable {
     func willSend(context: BlazeInterceptorRequestContext) async
+    func didAdaptRequest(context: BlazeInterceptorRequestContext) async
     func didReceiveResponse(context: BlazeInterceptorResponseContext) async
+    func willRetry(
+        context: BlazeInterceptorRequestContext,
+        error: BlazeError,
+        nextAttempt: Int,
+        delaySeconds: TimeInterval
+    ) async
     func didComplete(entry: BlazeNetworkLogEntry) async
 }
 
 public extension BlazeInterceptor {
+    func didAdaptRequest(context: BlazeInterceptorRequestContext) async {}
     func didReceiveResponse(context: BlazeInterceptorResponseContext) async {}
+    func willRetry(
+        context: BlazeInterceptorRequestContext,
+        error: BlazeError,
+        nextAttempt: Int,
+        delaySeconds: TimeInterval
+    ) async {}
+}
+
+public extension URLRequest {
+    /// Generates a copy-pasteable `curl` command with sensitive headers and query parameters redacted by default.
+    func cURLDescription(
+        redactingHeaders: Set<String> = ["authorization", "proxy-authorization", "cookie", "set-cookie", "x-api-key"],
+        redactingQueryKeys: Set<String> = BlazeInterceptorRequestContext.defaultRedactedQueryKeys,
+        includeBody: Bool = false
+    ) -> String {
+        func shellEscape(_ value: String) -> String {
+            "'" + value.replacingOccurrences(of: "'", with: "'\"'\"'") + "'"
+        }
+
+        var components = ["curl -i"]
+        if let method = httpMethod, method.uppercased() != "GET" {
+            components.append("-X \(method.uppercased())")
+        }
+
+        let lowerHeaders = Set(redactingHeaders.map { $0.lowercased() })
+        if let headers = allHTTPHeaderFields {
+            for key in headers.keys.sorted() {
+                let value = headers[key] ?? ""
+                let safeValue = lowerHeaders.contains(key.lowercased()) ? "<REDACTED>" : value
+                components.append("-H \(shellEscape("\(key): \(safeValue)"))")
+            }
+        }
+
+        if includeBody, let body = httpBody, !body.isEmpty,
+           let text = String(data: body, encoding: .utf8) {
+            components.append("--data \(shellEscape(text))")
+        }
+
+        if let url {
+            let safeURL = BlazeInterceptorRequestContext(
+                requestID: UUID(),
+                method: .get,
+                url: url,
+                headers: BlazeHeaders(),
+                attempt: 0,
+                redactedQueryKeys: redactingQueryKeys
+            ).urlWithoutSensitiveQuery
+            components.append(shellEscape(safeURL))
+        }
+        return components.joined(separator: " ")
+    }
 }
 
 /// Destination closure or custom handler for captured `BlazeNetworkLogEntry` records.

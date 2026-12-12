@@ -300,11 +300,41 @@ public actor BlazeMediaPrefetchManager {
                     _ = try await client.imagePipeline.imageTask(with: req).response
                 }
             case .mp4(let mp4):
-                _ = try await client.loadMP4(mp4, downloadToDisk: true)
+                let prefetchMP4 = BlazeMP4AssetRequest(
+                    path: mp4.path,
+                    query: mp4.query,
+                    headers: mp4.headers,
+                    hostOverride: mp4.hostOverride,
+                    codec: mp4.codec,
+                    cachePolicy: mp4.cachePolicy,
+                    priority: mp4.priority,
+                    loadDataIntoMemory: false,
+                    inspectCodec: false
+                )
+                _ = try await client.loadMP4(prefetchMP4, downloadToDisk: true)
             case .mp3(let mp3):
-                _ = try await client.loadMP3(mp3)
+                let prefetchMP3 = BlazeMP3AssetRequest(
+                    path: mp3.path,
+                    query: mp3.query,
+                    headers: mp3.headers,
+                    hostOverride: mp3.hostOverride,
+                    cachePolicy: mp3.cachePolicy,
+                    priority: mp3.priority,
+                    loadDataIntoMemory: false
+                )
+                _ = try await client.loadMP3(prefetchMP3)
             case .document(let doc):
-                _ = try await client.loadDocument(doc)
+                let prefetchDoc = BlazeDocumentRequest(
+                    path: doc.path,
+                    documentType: doc.documentType,
+                    query: doc.query,
+                    headers: doc.headers,
+                    hostOverride: doc.hostOverride,
+                    cachePolicy: doc.cachePolicy,
+                    priority: doc.priority,
+                    loadDataIntoMemory: false
+                )
+                _ = try await client.loadDocument(prefetchDoc)
             }
             return true
         } catch {
