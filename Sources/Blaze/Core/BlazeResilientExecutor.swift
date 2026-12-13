@@ -9,6 +9,11 @@ internal enum BlazeRuntimeSupport {
         qos: .utility,
         attributes: .concurrent
     )
+    private static let cpuQueue = DispatchQueue(
+        label: "com.blaze.runtime.cpu",
+        qos: .userInitiated,
+        attributes: .concurrent
+    )
 
     static func targetEndpoint(for request: URLRequest?, fallbackBaseURL: URL) -> (url: URL, host: String, path: String) {
         let url = request?.url ?? fallbackBaseURL
@@ -38,10 +43,24 @@ internal enum BlazeRuntimeSupport {
         return String(decoding: utf8, as: UTF8.self)
     }
 
-    /// Offloads blocking file I/O or CPU-bound compression off Swift Concurrency's cooperative thread pool.
+    /// Offloads blocking file I/O off Swift Concurrency's cooperative thread pool.
     static func offloadIO<T: Sendable>(_ work: @escaping @Sendable () throws -> T) async throws -> T {
         try await withCheckedThrowingContinuation { continuation in
             ioQueue.async {
+                do {
+                    continuation.resume(returning: try work())
+                } catch {
+                    continuation.resume(throwing: error)
+                }
+            }
+        }
+    }
+
+    /// Offloads CPU-intensive JSON parsing, compression, or cryptographic work off Swift Concurrency's
+    /// cooperative thread pool without competing with slow disk/network I/O queues.
+    static func offloadCPU<T: Sendable>(_ work: @escaping @Sendable () throws -> T) async throws -> T {
+        try await withCheckedThrowingContinuation { continuation in
+            cpuQueue.async {
                 do {
                     continuation.resume(returning: try work())
                 } catch {
@@ -326,6 +345,23 @@ internal struct BlazeResilientExecutor: Sendable {
         }
     }
 
+    private final class DeadlineRaceGate<Output: Sendable>: @unchecked Sendable {
+        private let continuationLock: BlazeLock<CheckedContinuation<BlazeAttemptOutcome<Output>, Error>?>
+
+        init(_ continuation: CheckedContinuation<BlazeAttemptOutcome<Output>, Error>) {
+            self.continuationLock = BlazeLock(continuation)
+        }
+
+        func resolve(with result: Result<BlazeAttemptOutcome<Output>, Error>) {
+            let continuation = continuationLock.withLock { current -> CheckedContinuation<BlazeAttemptOutcome<Output>, Error>? in
+                let taken = current
+                current = nil
+                return taken
+            }
+            continuation?.resume(with: result)
+        }
+    }
+
     private func performWithDeadline<Output: Sendable>(
         _ adaptedRequest: URLRequest,
         deadline: ContinuousClock.Instant?,
@@ -342,33 +378,65 @@ internal struct BlazeResilientExecutor: Sendable {
             0.001,
             Double(remaining.components.seconds) + Double(remaining.components.attoseconds) / 1_000_000_000_000_000_000.0
         )
-        let didTimeout = BlazeLock(false)
-        let attemptTask = Task {
-            try await performAttempt(adaptedRequest)
-        }
+
+        let raceState = BlazeLock<(cancelled: Bool, task: Task<Void, Never>?, gate: DeadlineRaceGate<Output>?)>((false, nil, nil))
         let timerBox = DeadlineTimerBox {
-            didTimeout.setValue(true)
-            attemptTask.cancel()
+            let snapshot = raceState.withLock { state -> (Task<Void, Never>?, DeadlineRaceGate<Output>?) in
+                (state.task, state.gate)
+            }
+            snapshot.1?.resolve(with: .failure(BlazeError.networkFailure(URLError(.timedOut))))
+            snapshot.0?.cancel()
         }
-        timerBox.schedule(on: Self.deadlineQueue, after: remainingSeconds)
+
         return try await withTaskCancellationHandler {
-            do {
-                let outcome = try await attemptTask.value
-                timerBox.cancel()
-                if didTimeout.value {
-                    throw BlazeError.networkFailure(URLError(.timedOut))
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<BlazeAttemptOutcome<Output>, Error>) in
+                let gate = DeadlineRaceGate(continuation)
+                let alreadyCancelled = raceState.withLock { state -> Bool in
+                    if state.cancelled || Task.isCancelled {
+                        state.cancelled = true
+                        return true
+                    }
+                    state.gate = gate
+                    return false
                 }
-                return outcome
-            } catch {
-                timerBox.cancel()
-                if didTimeout.value {
-                    throw BlazeError.networkFailure(URLError(.timedOut))
+                if alreadyCancelled {
+                    timerBox.cancel()
+                    gate.resolve(with: .failure(BlazeError.cancelled))
+                    return
                 }
-                throw error
+                let attemptTask = Task {
+                    do {
+                        let outcome = try await performAttempt(adaptedRequest)
+                        timerBox.cancel()
+                        gate.resolve(with: .success(outcome))
+                    } catch {
+                        timerBox.cancel()
+                        gate.resolve(with: .failure(error))
+                    }
+                }
+                let cancelImmediately = raceState.withLock { state -> Bool in
+                    if state.cancelled {
+                        return true
+                    }
+                    state.task = attemptTask
+                    return false
+                }
+                if cancelImmediately {
+                    timerBox.cancel()
+                    gate.resolve(with: .failure(BlazeError.cancelled))
+                    attemptTask.cancel()
+                    return
+                }
+                timerBox.schedule(on: Self.deadlineQueue, after: remainingSeconds)
             }
         } onCancel: {
             timerBox.cancel()
-            attemptTask.cancel()
+            let snapshot = raceState.withLock { state -> (Task<Void, Never>?, DeadlineRaceGate<Output>?) in
+                state.cancelled = true
+                return (state.task, state.gate)
+            }
+            snapshot.1?.resolve(with: .failure(BlazeError.cancelled))
+            snapshot.0?.cancel()
         }
     }
 
@@ -727,7 +795,7 @@ internal struct BlazeResilientExecutor: Sendable {
             _ context: BlazeInterceptorRequestContext,
             _ effectiveInterceptors: [any BlazeInterceptor],
             _ markYielded: @escaping @Sendable () -> Void
-        ) async throws -> Int
+        ) async throws -> (statusCode: Int, transport: BlazeTransportMetrics?)
     ) async throws {
         let effectiveInterceptors = additionalInterceptors.isEmpty ? interceptors : (interceptors + additionalInterceptors)
         var host = baseURL.host ?? ""
@@ -742,6 +810,7 @@ internal struct BlazeResilientExecutor: Sendable {
         var attempt = 0
         var passedBreakerCheck = false
         var acquiredRateLimit = false
+        var lastTransport: BlazeTransportMetrics?
         let hasYieldedLock = BlazeLock(false)
         let markYielded: @Sendable () -> Void = { hasYieldedLock.setValue(true) }
 
@@ -777,6 +846,7 @@ internal struct BlazeResilientExecutor: Sendable {
 
                 passedBreakerCheck = false
                 acquiredRateLimit = false
+                var refreshRequested = false
 
                 do {
                     if let breaker = circuitBreaker, !host.isEmpty {
@@ -793,7 +863,8 @@ internal struct BlazeResilientExecutor: Sendable {
                         networkStart = ContinuousClock.now
                     }
 
-                    let statusCode = try await runStreamAttempt(adapted, ctx, effectiveInterceptors, markYielded)
+                    let streamResult = try await runStreamAttempt(adapted, ctx, effectiveInterceptors, markYielded)
+                    lastTransport = streamResult.transport ?? lastTransport
                     let networkMs = networkStart.duration(to: .now).milliseconds
                     if acquiredRateLimit, let limiter = rateLimiter, !host.isEmpty {
                         await limiter.release(host: host)
@@ -807,13 +878,13 @@ internal struct BlazeResilientExecutor: Sendable {
                         method: method,
                         host: host,
                         path: path,
-                        statusCode: statusCode,
+                        statusCode: streamResult.statusCode,
                         initMs: initMs,
                         networkMs: networkMs,
                         backoffWaitMs: backoffWaitTimeMs,
                         parsingMs: 0,
                         retryCount: totalRetries,
-                        transport: nil,
+                        transport: streamResult.transport,
                         context: ctx,
                         additionalInterceptors: additionalInterceptors
                     )
@@ -839,19 +910,12 @@ internal struct BlazeResilientExecutor: Sendable {
                                 if let breaker = circuitBreaker, !host.isEmpty, passedBreakerCheck {
                                     await breaker.releaseProbe(for: host)
                                 }
-                                authRefreshCount += 1
-                                attempt += 1
-                                try await authCoordinator.refreshIfNeeded(
-                                    using: authHandler,
-                                    seenGeneration: seenAuthGeneration
-                                )
-                                continue
-                            }
-
-                            if allowsRetry,
-                               let backoff = exponentialBackoffPolicy,
-                               backoff.shouldRetry(statusCode: statusCode, currentAttempt: backendRetryCount),
-                               maxTotalRetries.map({ totalRetries < $0 }) ?? true {
+                                passedBreakerCheck = false
+                                refreshRequested = true
+                            } else if allowsRetry,
+                                      let backoff = exponentialBackoffPolicy,
+                                      backoff.shouldRetry(statusCode: statusCode, currentAttempt: backendRetryCount),
+                                      maxTotalRetries.map({ totalRetries < $0 }) ?? true {
                                 let waitSeconds = backoff.delay(
                                     forRetryAttempt: backendRetryCount,
                                     retryAfterHeader: responseHeaders["Retry-After"]
@@ -859,6 +923,7 @@ internal struct BlazeResilientExecutor: Sendable {
                                 if let breaker = circuitBreaker, !host.isEmpty, passedBreakerCheck {
                                     await breaker.releaseProbe(for: host)
                                 }
+                                passedBreakerCheck = false
                                 for interceptor in effectiveInterceptors {
                                     await interceptor.willRetry(
                                         context: ctx,
@@ -888,6 +953,7 @@ internal struct BlazeResilientExecutor: Sendable {
                             if let breaker = circuitBreaker, !host.isEmpty, passedBreakerCheck {
                                 await breaker.releaseProbe(for: host)
                             }
+                            passedBreakerCheck = false
                             for interceptor in effectiveInterceptors {
                                 await interceptor.willRetry(
                                     context: ctx,
@@ -909,7 +975,21 @@ internal struct BlazeResilientExecutor: Sendable {
                             continue
                         }
                     }
-                    throw classified
+                    if !refreshRequested {
+                        throw classified
+                    }
+                }
+
+                // Isolate credential refresh outside host breaker / network-retry catch scope so
+                // auth server failures never trip the API host's circuit breaker.
+                if refreshRequested, let authHandler = authRefreshHandler {
+                    authRefreshCount += 1
+                    attempt += 1
+                    try await authCoordinator.refreshIfNeeded(
+                        using: authHandler,
+                        seenGeneration: seenAuthGeneration
+                    )
+                    continue
                 }
             }
             throw BlazeError.cancelled
@@ -954,7 +1034,7 @@ internal struct BlazeResilientExecutor: Sendable {
                 backoffWaitMs: backoffWaitTimeMs,
                 parsingMs: 0,
                 retryCount: totalRetries,
-                transport: nil,
+                transport: lastTransport,
                 host: host,
                 path: path,
                 method: method,

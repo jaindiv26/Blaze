@@ -15,6 +15,7 @@ public protocol BlazeCDNBaseConfiguring: Sendable {
     var allowsCellularAccess: Bool { get }
     var httpMaximumConnectionsPerHost: Int { get }
     var redirectPolicy: BlazeRedirectPolicy { get }
+    var redirectHandler: BlazeRedirectHandler? { get }
     var additionalSensitiveRedirectHeaders: Set<String> { get }
     var authenticationChallengeHandler: BlazeAuthenticationChallengeHandler? { get }
     var defaultExecutionPriority: BlazeExecutionPriority { get }
@@ -33,6 +34,7 @@ public extension BlazeCDNBaseConfiguring {
     var allowsCellularAccess: Bool { true }
     var httpMaximumConnectionsPerHost: Int { 6 }
     var redirectPolicy: BlazeRedirectPolicy { .followAll }
+    var redirectHandler: BlazeRedirectHandler? { nil }
     var additionalSensitiveRedirectHeaders: Set<String> { [] }
     var authenticationChallengeHandler: BlazeAuthenticationChallengeHandler? { nil }
     var defaultExecutionPriority: BlazeExecutionPriority { .utility }

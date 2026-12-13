@@ -167,6 +167,7 @@ extension BlazeClient {
             let initMs = initStart.duration(to: .now).milliseconds
             let endpoint = BlazeRuntimeSupport.targetEndpoint(for: urlRequest, fallbackBaseURL: self.configuration.baseURL)
             let attemptLock = BlazeLock(0)
+            let latestResumeDataLock = BlazeLock<Data?>(resumeData)
             let delegate = self.trustDelegate
             let emitProgress: @Sendable (BlazeTransferProgress) -> Void = { progress in
                 progressLock.value?.yield(progress)
@@ -184,26 +185,49 @@ extension BlazeClient {
                     additionalAdapters: request.requestAdapters,
                     additionalInterceptors: request.interceptors
                 ) { adapted in
-                    let attempt = attemptLock.withLock { count -> Int in
+                    _ = attemptLock.withLock { count -> Int in
                         let current = count
                         count += 1
                         return current
                     }
-                    let attemptResume = (attempt == 0) ? resumeData : nil
+                    let attemptResume = latestResumeDataLock.withLock { current -> Data? in
+                        let taken = current
+                        current = nil
+                        return taken
+                    }
                     do {
-                        let dlResult = try await Self.executeDownloadTaskAttempt(
-                            adapted,
-                            requestID: requestID,
-                            destinationURL: destinationURL,
-                            resumeData: attemptResume,
-                            isBackgroundSession: self.isBackgroundSession,
-                            priority: priority,
-                            redirectPolicy: requestRedirectPolicy,
-                            session: self.session,
-                            delegate: delegate,
-                            taskHolder: activeDownloadHolder,
-                            progressHandler: emitProgress
-                        )
+                        let dlResult: BlazeDownloadResult
+                        if attemptResume == nil {
+                            dlResult = try await self.performWithHTTP3Fallback(adapted) { req in
+                                try await Self.executeDownloadTaskAttempt(
+                                    req,
+                                    requestID: requestID,
+                                    destinationURL: destinationURL,
+                                    resumeData: nil,
+                                    isBackgroundSession: self.isBackgroundSession,
+                                    priority: priority,
+                                    redirectPolicy: requestRedirectPolicy,
+                                    session: self.session,
+                                    delegate: delegate,
+                                    taskHolder: activeDownloadHolder,
+                                    progressHandler: emitProgress
+                                )
+                            }
+                        } else {
+                            dlResult = try await Self.executeDownloadTaskAttempt(
+                                adapted,
+                                requestID: requestID,
+                                destinationURL: destinationURL,
+                                resumeData: attemptResume,
+                                isBackgroundSession: self.isBackgroundSession,
+                                priority: priority,
+                                redirectPolicy: requestRedirectPolicy,
+                                session: self.session,
+                                delegate: delegate,
+                                taskHolder: activeDownloadHolder,
+                                progressHandler: emitProgress
+                            )
+                        }
                         return .success(
                             dlResult,
                             statusCode: dlResult.statusCode,
@@ -217,6 +241,13 @@ extension BlazeClient {
                             bodyData: bodyData,
                             metrics: nil
                         )
+                    } catch {
+                        if let urlError = error as? URLError,
+                           let partialResumeData = urlError.downloadTaskResumeData,
+                           Self.isValidResumeData(partialResumeData) {
+                            latestResumeDataLock.setValue(partialResumeData)
+                        }
+                        throw error
                     }
                 }
 
@@ -323,8 +354,9 @@ extension BlazeClient {
             }
         } onCancel: {
             if let dlTask = taskHolder.cancel() {
+                _ = delegate.consumeMetrics(forTaskIdentifier: dlTask.taskIdentifier)
                 if let reg = delegate.removeDownload(forTaskIdentifier: dlTask.taskIdentifier) {
-                    reg.resume(with: .failure(BlazeError.cancelled))
+                    reg.cancelAndResume()
                 }
             }
         }
@@ -521,6 +553,7 @@ extension BlazeClient {
                         try Task.checkCancellation()
 
                         let responseLock = BlazeLock<HTTPURLResponse?>(nil)
+                        let streamTransportLock = BlazeLock<BlazeTransportMetrics?>(nil)
                         let responseHookTaskLock = BlazeLock<Task<Void, Never>?>(nil)
 
                         let rawStream = AsyncThrowingStream<Data, Error> { innerContinuation in
@@ -555,6 +588,9 @@ extension BlazeClient {
                                         }
                                         responseHookTaskLock.setValue(hookTask)
                                     }
+                                },
+                                onMetrics: { transportMetrics in
+                                    streamTransportLock.setValue(transportMetrics)
                                 },
                                 continuation: innerContinuation
                             )
@@ -647,15 +683,7 @@ extension BlazeClient {
                         }
 
                         if !pendingMagicBuffer.isEmpty {
-                            if let maxBytes = self.configuration.maxResponseBodyBytes {
-                                totalOutputBytes += pendingMagicBuffer.count
-                                if totalOutputBytes > maxBytes {
-                                    throw BlazeError.decodingFailed("Response body exceeded limit of \(maxBytes) bytes.")
-                                }
-                            }
-                            markYielded()
-                            continuation.yield(pendingMagicBuffer)
-                            pendingMagicBuffer.removeAll(keepingCapacity: false)
+                            throw BlazeError.compressionFailed("Truncated compressed stream (incomplete header).")
                         }
 
                         if let decompressor = streamDecompressor {
@@ -673,7 +701,7 @@ extension BlazeClient {
                         }
 
                         await responseHookTaskLock.value?.value
-                        return responseLock.value?.statusCode ?? 200
+                        return (responseLock.value?.statusCode ?? 200, streamTransportLock.value)
                     }
                     continuation.finish()
                 } catch {
@@ -883,13 +911,15 @@ extension BlazeClient {
             cacheKey: nil,
             cachePolicy: .networkOnly,
             transportCall: { adapted in
-                try await self.executeUploadTask(
-                    adapted,
-                    fileURL: uploadFileURL,
-                    priority: priority,
-                    redirectPolicy: requestRedirectPolicy,
-                    progressHandler: progressHandler
-                )
+                try await self.performWithHTTP3Fallback(adapted) { req in
+                    try await self.executeUploadTask(
+                        req,
+                        fileURL: uploadFileURL,
+                        priority: priority,
+                        redirectPolicy: requestRedirectPolicy,
+                        progressHandler: progressHandler
+                    )
+                }
             }
         )
     }

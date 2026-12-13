@@ -108,6 +108,7 @@ public struct BlazeCDNConfiguration: BlazeCDNClientConfiguring, Sendable {
     public var allowsCellularAccess: Bool
     public var httpMaximumConnectionsPerHost: Int
     public var redirectPolicy: BlazeRedirectPolicy
+    public var redirectHandler: BlazeRedirectHandler?
     public var additionalSensitiveRedirectHeaders: Set<String>
     public var authenticationChallengeHandler: BlazeAuthenticationChallengeHandler?
     public var memoryCacheSizeLimitBytes: Int
@@ -170,6 +171,7 @@ public struct BlazeCDNConfiguration: BlazeCDNClientConfiguring, Sendable {
         allowsCellularAccess: Bool = true,
         httpMaximumConnectionsPerHost: Int = 6,
         redirectPolicy: BlazeRedirectPolicy = .followAll,
+        redirectHandler: BlazeRedirectHandler? = nil,
         additionalSensitiveRedirectHeaders: Set<String> = [],
         authenticationChallengeHandler: BlazeAuthenticationChallengeHandler? = nil,
         memoryCacheSizeLimitBytes: Int = 0,
@@ -210,6 +212,7 @@ public struct BlazeCDNConfiguration: BlazeCDNClientConfiguring, Sendable {
         self.allowsCellularAccess = allowsCellularAccess
         self.httpMaximumConnectionsPerHost = max(1, httpMaximumConnectionsPerHost)
         self.redirectPolicy = redirectPolicy
+        self.redirectHandler = redirectHandler
         self.additionalSensitiveRedirectHeaders = additionalSensitiveRedirectHeaders
         self.authenticationChallengeHandler = authenticationChallengeHandler
         self.memoryCacheSizeLimitBytes = max(0, memoryCacheSizeLimitBytes)

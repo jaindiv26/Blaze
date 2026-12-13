@@ -15,6 +15,8 @@ public final class BlazeStreamingDecompressor {
     private let maxDecompressedSize: Int
     private var output = Data()
     private var exceededLimit = false
+    private var decompressedByteCount: UInt64 = 0
+    private var runningCRC32: UInt32 = 0
     private var filter: OutputFilter?
     private var gzipHeaderState = GzipHeaderParser()
 
@@ -26,6 +28,7 @@ public final class BlazeStreamingDecompressor {
         self.maxDecompressedSize = maxDecompressedSize
         let compressionAlgo: Algorithm = (algorithm == .brotli) ? .brotli : .zlib
         let limit = maxDecompressedSize
+        let trackCRC32 = (algorithm == .gzip)
         self.filter = try OutputFilter(.decompress, using: compressionAlgo, bufferCapacity: 64 * 1024) { [weak self] chunk in
             guard let self, let chunk, !self.exceededLimit else { return }
             if self.output.count + chunk.count > limit {
@@ -33,6 +36,10 @@ public final class BlazeStreamingDecompressor {
                 return
             }
             self.output.append(chunk)
+            self.decompressedByteCount &+= UInt64(chunk.count)
+            if trackCRC32 {
+                self.runningCRC32 = BlazeBrotliCodec.crc32(chunk, seed: self.runningCRC32)
+            }
         }
     }
 
@@ -59,22 +66,57 @@ public final class BlazeStreamingDecompressor {
 
     public func finalize() throws -> Data {
         guard let filter else { return Data() }
-        do {
-            if algorithm == .deflate && !gzipHeaderState.zlibHeaderBuffer.isEmpty {
-                let pending = gzipHeaderState.zlibHeaderBuffer
-                gzipHeaderState.zlibHeaderBuffer.removeAll(keepingCapacity: false)
-                try filter.write(pending)
+        if algorithm == .deflate && !gzipHeaderState.zlibHeaderBuffer.isEmpty {
+            let pending = gzipHeaderState.zlibHeaderBuffer
+            if pending.count >= 2 {
+                let b0 = pending[pending.startIndex]
+                let b1 = pending[pending.startIndex + 1]
+                let isZlib = (b0 & 0x0F) == 8 && (Int(b0) * 256 + Int(b1)) % 31 == 0
+                if isZlib && (b1 & 0x20) != 0 && pending.count < 6 {
+                    throw BlazeError.compressionFailed("Truncated zlib deflate header.")
+                }
             }
-            try filter.finalize()
-        } catch {
-            if (algorithm == .gzip || algorithm == .deflate) && !gzipHeaderState.footerTrimmed {
-                // Trailer bytes (CRC32/ISIZE or Adler-32) fed into zlib may cause end-of-stream notice; ignore only if header finished.
-            } else {
+            gzipHeaderState.zlibHeaderBuffer.removeAll(keepingCapacity: false)
+            do {
+                try filter.write(pending)
+            } catch {
                 throw BlazeError.compressionFailed("Streaming \(algorithm) finalize failed: \(error.localizedDescription)")
             }
         }
+        do {
+            try filter.finalize()
+        } catch {
+            throw BlazeError.compressionFailed("Streaming \(algorithm) finalize failed: \(error.localizedDescription)")
+        }
         if exceededLimit {
             throw BlazeError.compressionFailed("Decompressed payload exceeded limit of \(maxDecompressedSize) bytes.")
+        }
+        if algorithm == .gzip && gzipHeaderState.didConsumeAnyInput {
+            guard case .body = gzipHeaderState.phase,
+                  gzipHeaderState.trailingBuffer.count == 8 else {
+                throw BlazeError.compressionFailed("Truncated gzip stream (incomplete header or trailer).")
+            }
+            let trailer = gzipHeaderState.trailingBuffer
+            let base = trailer.startIndex
+            let expectedCRC32 = UInt32(trailer[base])
+                | (UInt32(trailer[base + 1]) << 8)
+                | (UInt32(trailer[base + 2]) << 16)
+                | (UInt32(trailer[base + 3]) << 24)
+            let expectedISize = UInt32(trailer[base + 4])
+                | (UInt32(trailer[base + 5]) << 8)
+                | (UInt32(trailer[base + 6]) << 16)
+                | (UInt32(trailer[base + 7]) << 24)
+            let actualISize = UInt32(decompressedByteCount & 0xFFFF_FFFF)
+            guard expectedISize == actualISize else {
+                throw BlazeError.compressionFailed("Gzip ISIZE mismatch (expected \(expectedISize), decoded \(actualISize)).")
+            }
+            if expectedCRC32 != 0 && expectedCRC32 != runningCRC32 {
+                throw BlazeError.compressionFailed("Gzip CRC32 checksum mismatch.")
+            }
+        } else if algorithm == .deflate && gzipHeaderState.hasZlibWrapper {
+            guard gzipHeaderState.trailingBuffer.count == 4 else {
+                throw BlazeError.compressionFailed("Truncated zlib deflate stream (incomplete trailer).")
+            }
         }
         defer { output.removeAll(keepingCapacity: false) }
         return output
@@ -85,6 +127,7 @@ public final class BlazeStreamingDecompressor {
         var phase: Phase = .magicAndFixed
         var headerBytes: [UInt8] = []
         var flags: UInt8 = 0
+        var didConsumeAnyInput = false
         var checkedZlibHeader = false
         var hasZlibWrapper = false
         var zlibHeaderBuffer = Data()
@@ -92,6 +135,7 @@ public final class BlazeStreamingDecompressor {
         var trailingBuffer = Data()
 
         mutating func stripZlibHeaderIfNeeded(_ chunk: Data) -> Data {
+            didConsumeAnyInput = true
             if checkedZlibHeader {
                 guard hasZlibWrapper else { return chunk }
                 return trimTrailingBytes(chunk, count: 4)
@@ -145,6 +189,7 @@ public final class BlazeStreamingDecompressor {
 
         mutating func consume(_ chunk: Data) throws -> Data {
             guard !chunk.isEmpty else { return Data() }
+            didConsumeAnyInput = true
             if case .body = phase {
                 return trimTrailingBytes(chunk, count: 8)
             }
@@ -337,9 +382,37 @@ public enum BlazeBrotliCodec: Sendable {
         maxDecompressedSize: Int = defaultMaxDecompressedSize
     ) throws -> Data {
         if data.isEmpty { return Data() }
-        let rawDeflate = try stripGzipEnvelope(data)
-        if rawDeflate.isEmpty { return Data() }
-        return try process(rawDeflate, algorithm: .zlib, operation: .decompress, maxOutputSize: maxDecompressedSize)
+        let (rawDeflate, expectedCRC32, expectedISize) = try stripGzipEnvelope(data)
+        let decompressed: Data
+        if rawDeflate.isEmpty {
+            decompressed = Data()
+        } else {
+            decompressed = try process(rawDeflate, algorithm: .zlib, operation: .decompress, maxOutputSize: maxDecompressedSize)
+        }
+        let actualISize = UInt32(decompressed.count & 0xFFFF_FFFF)
+        guard expectedISize == actualISize else {
+            throw BlazeError.compressionFailed("Gzip ISIZE mismatch (expected \(expectedISize), decoded \(actualISize)).")
+        }
+        if expectedCRC32 != 0 && expectedCRC32 != crc32(decompressed) {
+            throw BlazeError.compressionFailed("Gzip CRC32 checksum mismatch.")
+        }
+        return decompressed
+    }
+
+    private static let crc32Table: [UInt32] = (0..<256).map { entry in
+        var c = UInt32(entry)
+        for _ in 0..<8 {
+            c = (c & 1) != 0 ? (0xEDB8_8320 ^ (c >> 1)) : (c >> 1)
+        }
+        return c
+    }
+
+    internal static func crc32(_ data: Data, seed: UInt32 = 0) -> UInt32 {
+        var crc = ~seed
+        for byte in data {
+            crc = crc32Table[Int((crc ^ UInt32(byte)) & 0xFF)] ^ (crc >> 8)
+        }
+        return ~crc
     }
 
     /// Decompresses RFC 1950 zlib-wrapped or RFC 1951 raw `deflate` data using Apple's native `Algorithm.zlib`.
@@ -404,7 +477,9 @@ public enum BlazeBrotliCodec: Sendable {
         return current
     }
 
-    private static func stripGzipEnvelope(_ data: Data) throws -> Data {
+    private static func stripGzipEnvelope(
+        _ data: Data
+    ) throws -> (rawDeflate: Data, expectedCRC32: UInt32, expectedISize: UInt32) {
         let bytes = [UInt8](data)
         guard bytes.count >= 18, bytes[0] == 0x1F, bytes[1] == 0x8B, bytes[2] == 0x08 else {
             throw BlazeError.compressionFailed("Invalid gzip payload or header.")
@@ -434,7 +509,16 @@ public enum BlazeBrotliCodec: Sendable {
         guard idx <= bytes.count - 8 else {
             throw BlazeError.compressionFailed("Truncated gzip payload before trailer.")
         }
-        return Data(bytes[idx..<(bytes.count - 8)])
+        let trailerOffset = bytes.count - 8
+        let expectedCRC32 = UInt32(bytes[trailerOffset])
+            | (UInt32(bytes[trailerOffset + 1]) << 8)
+            | (UInt32(bytes[trailerOffset + 2]) << 16)
+            | (UInt32(bytes[trailerOffset + 3]) << 24)
+        let expectedISize = UInt32(bytes[trailerOffset + 4])
+            | (UInt32(bytes[trailerOffset + 5]) << 8)
+            | (UInt32(bytes[trailerOffset + 6]) << 16)
+            | (UInt32(bytes[trailerOffset + 7]) << 24)
+        return (Data(bytes[idx..<trailerOffset]), expectedCRC32, expectedISize)
     }
 
     private static func stripZlibWrapperIfValid(_ data: Data) -> Data? {

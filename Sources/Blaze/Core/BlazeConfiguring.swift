@@ -17,6 +17,7 @@ public protocol BlazeBaseConfiguring: Sendable {
     var httpMaximumConnectionsPerHost: Int { get }
     var defaultPriority: BlazeExecutionPriority { get }
     var redirectPolicy: BlazeRedirectPolicy { get }
+    var redirectHandler: BlazeRedirectHandler? { get }
     var additionalSensitiveRedirectHeaders: Set<String> { get }
     var authenticationChallengeHandler: BlazeAuthenticationChallengeHandler? { get }
     var protocolClasses: [AnyClass]? { get }
@@ -37,6 +38,7 @@ public extension BlazeBaseConfiguring {
     var httpMaximumConnectionsPerHost: Int { 6 }
     var defaultPriority: BlazeExecutionPriority { .utility }
     var redirectPolicy: BlazeRedirectPolicy { .followAll }
+    var redirectHandler: BlazeRedirectHandler? { nil }
     var additionalSensitiveRedirectHeaders: Set<String> { [] }
     var authenticationChallengeHandler: BlazeAuthenticationChallengeHandler? { nil }
     var protocolClasses: [AnyClass]? { nil }

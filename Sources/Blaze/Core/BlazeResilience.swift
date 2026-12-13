@@ -55,13 +55,39 @@ public actor BlazeCircuitBreaker: BlazeCircuitBreaking {
         var openedAt: ContinuousClock.Instant?
         var halfOpenProbeInFlight: Bool = false
         var halfOpenSuccesses: Int = 0
+        var lastUpdatedAt: ContinuousClock.Instant = .now
     }
 
     public let policy: BlazeCircuitBreakerPolicy
     private var buckets: [String: HostBucket] = [:]
 
+    internal var trackedHostCount: Int {
+        buckets.count
+    }
+
     public init(policy: BlazeCircuitBreakerPolicy) {
         self.policy = policy
+    }
+
+    private func pruneStaleClosedBuckets(now: ContinuousClock.Instant) {
+        guard buckets.count > 64 else { return }
+        let staleCutoff = now - .seconds(max(policy.cooldownDuration * 4, 300))
+        buckets = buckets.filter { _, bucket in
+            if bucket.state != .closed || bucket.consecutiveFailures > 0 {
+                return true
+            }
+            return bucket.lastUpdatedAt > staleCutoff
+        }
+        if buckets.count > 256 {
+            let closedKeys = buckets
+                .filter { $0.value.state == .closed && $0.value.consecutiveFailures == 0 }
+                .sorted { $0.value.lastUpdatedAt < $1.value.lastUpdatedAt }
+                .map(\.key)
+            let excess = buckets.count - 256
+            for key in closedKeys.prefix(excess) {
+                buckets.removeValue(forKey: key)
+            }
+        }
     }
 
     public func currentState(for host: String) -> State {
@@ -77,6 +103,8 @@ public actor BlazeCircuitBreaker: BlazeCircuitBreaking {
 
     public func checkAvailability(for host: String) throws {
         let key = host.lowercased()
+        let now = ContinuousClock.now
+        pruneStaleClosedBuckets(now: now)
         guard var bucket = buckets[key] else { return }
 
         switch bucket.state {
@@ -84,10 +112,11 @@ public actor BlazeCircuitBreaker: BlazeCircuitBreaking {
             return
         case .open:
             if let openedAt = bucket.openedAt,
-               ContinuousClock.now >= openedAt + .seconds(policy.cooldownDuration) {
+               now >= openedAt + .seconds(policy.cooldownDuration) {
                 bucket.state = .halfOpen
                 bucket.halfOpenProbeInFlight = true
                 bucket.halfOpenSuccesses = 0
+                bucket.lastUpdatedAt = now
                 buckets[key] = bucket
                 return
             }
@@ -97,20 +126,24 @@ public actor BlazeCircuitBreaker: BlazeCircuitBreaking {
                 throw BlazeError.circuitBreakerOpen(host: host)
             }
             bucket.halfOpenProbeInFlight = true
+            bucket.lastUpdatedAt = now
             buckets[key] = bucket
         }
     }
 
     public func recordSuccess(for host: String) {
         let key = host.lowercased()
+        let now = ContinuousClock.now
+        defer { pruneStaleClosedBuckets(now: now) }
         guard var bucket = buckets[key], bucket.state == .halfOpen else {
-            buckets[key] = HostBucket(state: .closed, consecutiveFailures: 0, openedAt: nil)
+            buckets[key] = HostBucket(state: .closed, consecutiveFailures: 0, openedAt: nil, lastUpdatedAt: now)
             return
         }
         bucket.halfOpenSuccesses += 1
         bucket.halfOpenProbeInFlight = false
+        bucket.lastUpdatedAt = now
         if bucket.halfOpenSuccesses >= policy.halfOpenSuccessThreshold {
-            buckets[key] = HostBucket(state: .closed, consecutiveFailures: 0, openedAt: nil)
+            buckets[key] = HostBucket(state: .closed, consecutiveFailures: 0, openedAt: nil, lastUpdatedAt: now)
         } else {
             buckets[key] = bucket
         }
@@ -118,6 +151,8 @@ public actor BlazeCircuitBreaker: BlazeCircuitBreaking {
 
     public func recordFailure(for host: String, statusCode: Int?) {
         let key = host.lowercased()
+        let now = ContinuousClock.now
+        defer { pruneStaleClosedBuckets(now: now) }
         if let statusCode, !policy.failureStatusCodes.contains(statusCode) {
             releaseProbe(for: host)
             return
@@ -126,9 +161,10 @@ public actor BlazeCircuitBreaker: BlazeCircuitBreaking {
         bucket.consecutiveFailures += 1
         bucket.halfOpenProbeInFlight = false
         bucket.halfOpenSuccesses = 0
+        bucket.lastUpdatedAt = now
         if bucket.state == .halfOpen || bucket.consecutiveFailures >= policy.failureThreshold {
             bucket.state = .open
-            bucket.openedAt = ContinuousClock.now
+            bucket.openedAt = now
         }
         buckets[key] = bucket
     }
@@ -137,6 +173,7 @@ public actor BlazeCircuitBreaker: BlazeCircuitBreaking {
         let key = host.lowercased()
         guard var bucket = buckets[key], bucket.state == .halfOpen else { return }
         bucket.halfOpenProbeInFlight = false
+        bucket.lastUpdatedAt = .now
         buckets[key] = bucket
     }
 
@@ -205,6 +242,7 @@ public actor BlazeRateLimiter: BlazeRateLimiting {
 
             var state = states[key] ?? HostState()
             state.recentSlots.removeAll { $0.instant < cutoff }
+            state.recentSlots.sort { $0.instant < $1.instant }
 
             let scheduledInstant: ContinuousClock.Instant
             if state.recentSlots.count < maxPerWindow {
@@ -212,7 +250,8 @@ public actor BlazeRateLimiter: BlazeRateLimiting {
             } else {
                 let referenceIndex = state.recentSlots.count - maxPerWindow
                 let candidate = state.recentSlots[referenceIndex].instant + .seconds(policy.windowDuration)
-                scheduledInstant = max(now, candidate)
+                let tailInstant = state.recentSlots.last?.instant ?? now
+                scheduledInstant = max(now, max(candidate, tailInstant))
             }
             state.recentSlots.append(WindowSlot(id: tokenID, instant: scheduledInstant))
             states[key] = state

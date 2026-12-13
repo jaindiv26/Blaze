@@ -79,24 +79,39 @@ public struct BlazeMultipartPart: Sendable, Equatable {
     public let filename: String?
     public let mimeType: String?
     public let source: Source
+    public let additionalHeaders: BlazeHeaders
 
     public var data: Data? {
         if case .data(let d) = source { return d }
         return nil
     }
 
-    public init(name: String, filename: String? = nil, mimeType: String? = nil, data: Data) {
+    public init(
+        name: String,
+        filename: String? = nil,
+        mimeType: String? = nil,
+        data: Data,
+        additionalHeaders: BlazeHeaders = BlazeHeaders()
+    ) {
         self.name = name
         self.filename = filename
         self.mimeType = mimeType
         self.source = .data(data)
+        self.additionalHeaders = additionalHeaders
     }
 
-    public init(name: String, filename: String? = nil, mimeType: String? = nil, fileURL: URL) {
+    public init(
+        name: String,
+        filename: String? = nil,
+        mimeType: String? = nil,
+        fileURL: URL,
+        additionalHeaders: BlazeHeaders = BlazeHeaders()
+    ) {
         self.name = name
         self.filename = filename ?? fileURL.lastPathComponent
         self.mimeType = mimeType
         self.source = .fileURL(fileURL)
+        self.additionalHeaders = additionalHeaders
     }
 }
 
@@ -380,16 +395,22 @@ public struct BlazeMultipartBodyEncoder: BlazeBodyEncoder {
                 }
                 let chunkSize = 64 * 1024
                 var buffer = [UInt8](repeating: 0, count: chunkSize)
-                while stream.hasBytesAvailable {
-                    try Task.checkCancellation()
-                    let readCount = stream.read(&buffer, maxLength: chunkSize)
-                    if readCount < 0 {
-                        throw BlazeError.encodingFailed("Error streaming multipart file '\(url.lastPathComponent)'.")
+                try buffer.withUnsafeMutableBytes { rawBuffer in
+                    guard let baseAddress = rawBuffer.baseAddress else { return }
+                    let bytePointer = baseAddress.assumingMemoryBound(to: UInt8.self)
+                    while stream.hasBytesAvailable {
+                        try Task.checkCancellation()
+                        let readCount = stream.read(bytePointer, maxLength: chunkSize)
+                        if readCount < 0 {
+                            let reason = stream.streamError?.localizedDescription ?? "stream read failure"
+                            throw BlazeError.encodingFailed("Error streaming multipart file '\(url.lastPathComponent)': \(reason)")
+                        }
+                        if readCount == 0 {
+                            break
+                        }
+                        let chunkSlice = Data(bytesNoCopy: baseAddress, count: readCount, deallocator: .none)
+                        try handle.write(contentsOf: chunkSlice)
                     }
-                    if readCount == 0 {
-                        break
-                    }
-                    try handle.write(contentsOf: Data(buffer[0..<readCount]))
                 }
             }
             try handle.write(contentsOf: lineBreakData)
@@ -426,6 +447,15 @@ public struct BlazeMultipartBodyEncoder: BlazeBodyEncoder {
                 .replacingOccurrences(of: "\r", with: "")
                 .replacingOccurrences(of: "\n", with: "")
             result.append(Data("Content-Type: \(safeMime)\(lineBreak)".utf8))
+        }
+        if !part.additionalHeaders.isEmpty {
+            for (headerName, headerValue) in part.additionalHeaders.sortedPairs {
+                let lower = headerName.lowercased()
+                if lower == "content-disposition" || (lower == "content-type" && part.mimeType != nil) {
+                    continue
+                }
+                result.append(Data("\(headerName): \(headerValue)\(lineBreak)".utf8))
+            }
         }
         result.append(Data(lineBreak.utf8))
         return result

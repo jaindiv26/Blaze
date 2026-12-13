@@ -66,6 +66,8 @@ public struct BlazeConfiguration: BlazeClientConfiguring, Sendable {
     public var enableAutomaticMemoryWarningPurge: Bool
     /// HTTP redirect policy (`followAll`, `followSameHostOnly`, `deny`).
     public var redirectPolicy: BlazeRedirectPolicy
+    /// Optional custom redirect handler invoked when evaluating `3xx` redirects.
+    public var redirectHandler: BlazeRedirectHandler?
     /// Additional header names (case-insensitive) stripped when crossing origins on redirect.
     public var additionalSensitiveRedirectHeaders: Set<String>
     /// Optional authentication / TLS challenge hook (`nil` enforces default OS TLS validation without pinning).
@@ -134,6 +136,13 @@ public struct BlazeConfiguration: BlazeClientConfiguring, Sendable {
         "if-modified-since"
     ]
 
+    /// Convenience cache-ignored header set excluding `Authorization` as well, suitable when
+    /// rotating short-lived bearer tokens for a single signed-in user without fragmenting caches.
+    /// Do not use in multi-user sessions unless per-user isolation is provided via `cacheScope`.
+    public static let tokenRotationCacheIgnoredHeaders: Set<String> = defaultCacheIgnoredHeaders.union([
+        "authorization"
+    ])
+
     /// Explicitly guarantees NO SSL pinning is enforced by Blaze by default (standard OS TLS validation only).
     public let sslPinningEnabled: Bool = false
 
@@ -185,6 +194,7 @@ public struct BlazeConfiguration: BlazeClientConfiguring, Sendable {
         cacheEncryptionKey: SymmetricKey? = nil,
         enableAutomaticMemoryWarningPurge: Bool = false,
         redirectPolicy: BlazeRedirectPolicy = .followAll,
+        redirectHandler: BlazeRedirectHandler? = nil,
         additionalSensitiveRedirectHeaders: Set<String> = [],
         authenticationChallengeHandler: BlazeAuthenticationChallengeHandler? = nil,
         circuitBreakerPolicy: BlazeCircuitBreakerPolicy? = nil,
@@ -243,6 +253,7 @@ public struct BlazeConfiguration: BlazeClientConfiguring, Sendable {
         self.cacheEncryptionKey = cacheEncryptionKey
         self.enableAutomaticMemoryWarningPurge = enableAutomaticMemoryWarningPurge
         self.redirectPolicy = redirectPolicy
+        self.redirectHandler = redirectHandler
         self.additionalSensitiveRedirectHeaders = additionalSensitiveRedirectHeaders
         self.authenticationChallengeHandler = authenticationChallengeHandler
         self.circuitBreakerPolicy = circuitBreakerPolicy

@@ -100,24 +100,42 @@ internal enum BlazeHTTPCacheEvaluator: Sendable {
         return max(0, seconds)
     }
 
+    static func isCacheableStatusCode(_ statusCode: Int, directives: [String], hasValidExpires: Bool) -> Bool {
+        if statusCode == 200 || statusCode == 203 {
+            return true
+        }
+        if statusCode == 204 || statusCode == 300 || statusCode == 301 || statusCode == 404 || statusCode == 410 {
+            return numericDirective("max-age", from: directives) != nil || hasValidExpires
+        }
+        return false
+    }
+
     static func shouldSkipStorage(
         headers: BlazeHeaders,
         statusCode: Int,
         allowConditionalRevalidation: Bool,
         now: Date = Date()
     ) -> Bool {
-        guard statusCode == 200 || statusCode == 203 else {
-            return true
-        }
         if hasVaryWildcard(in: headers) {
             return true
         }
         let directives = cacheDirectives(from: headers)
+        let expiresDate = parseHTTPDate(headers["Expires"])
+        guard isCacheableStatusCode(statusCode, directives: directives, hasValidExpires: expiresDate != nil) else {
+            return true
+        }
         if directives.contains("no-store") {
             return true
         }
-        if directives.contains("no-cache") || numericDirective("max-age", from: directives) == 0 {
+        if directives.contains("no-cache") {
             return !allowConditionalRevalidation
+        }
+        if numericDirective("max-age", from: directives) == 0 {
+            let swrWindow = numericDirective("stale-while-revalidate", from: directives) ?? 0
+            let allowsSWR = swrWindow > 0 && !directives.contains("must-revalidate")
+            if !allowsSWR {
+                return !allowConditionalRevalidation
+            }
         }
         if directives.isEmpty,
            let pragma = headers["Pragma"]?.lowercased(),
@@ -126,9 +144,37 @@ internal enum BlazeHTTPCacheEvaluator: Sendable {
         }
         if numericDirective("max-age", from: directives) == nil,
            let rawExpires = headers["Expires"] {
-            guard let expiresDate = parseHTTPDate(rawExpires), expiresDate > now else {
+            guard let expiresDate, expiresDate > now else {
                 return !allowConditionalRevalidation
             }
+        }
+        return false
+    }
+
+    static func isWithinStaleWhileRevalidateWindow(
+        headers: BlazeHeaders,
+        cachedAt: Date,
+        clientMaxAge: TimeInterval?,
+        now: Date = Date()
+    ) -> Bool {
+        let directives = cacheDirectives(from: headers)
+        if directives.contains("no-store") || directives.contains("no-cache") || directives.contains("must-revalidate") {
+            return false
+        }
+        guard let swrWindow = numericDirective("stale-while-revalidate", from: directives), swrWindow > 0 else {
+            return false
+        }
+        let initialAge = ageHeaderOffset(from: headers)
+        let elapsedSinceCache = max(0, now.timeIntervalSince(cachedAt))
+        let effectiveAge = initialAge + elapsedSinceCache
+        if let clientMaxAge, effectiveAge > clientMaxAge + swrWindow {
+            return false
+        }
+        if let headerMaxAge = numericDirective("max-age", from: directives) {
+            return effectiveAge <= headerMaxAge + swrWindow
+        }
+        if let expiresDate = parseHTTPDate(headers["Expires"]) {
+            return now < expiresDate.addingTimeInterval(swrWindow)
         }
         return false
     }
@@ -185,6 +231,8 @@ internal enum BlazeHTTPCacheEvaluator: Sendable {
         let mustRevalidate: Bool
         let freshUntil: Date?
         let initialAge: TimeInterval?
+        let staleWhileRevalidate: TimeInterval?
+        let staleIfError: TimeInterval?
     }
 
     static func evaluateStoragePolicy(
@@ -193,25 +241,30 @@ internal enum BlazeHTTPCacheEvaluator: Sendable {
         allowConditionalRevalidation: Bool,
         now: Date = Date()
     ) -> StoragePolicy {
-        guard statusCode == 200 || statusCode == 203 else {
-            return StoragePolicy(isCacheable: false, mustRevalidate: false, freshUntil: nil, initialAge: nil)
-        }
         if hasVaryWildcard(in: headers) {
-            return StoragePolicy(isCacheable: false, mustRevalidate: false, freshUntil: nil, initialAge: nil)
+            return StoragePolicy(isCacheable: false, mustRevalidate: false, freshUntil: nil, initialAge: nil, staleWhileRevalidate: nil, staleIfError: nil)
         }
         let directives = cacheDirectives(from: headers)
+        let parsedExpires = parseHTTPDate(headers["Expires"])
+        guard isCacheableStatusCode(statusCode, directives: directives, hasValidExpires: parsedExpires != nil) else {
+            return StoragePolicy(isCacheable: false, mustRevalidate: false, freshUntil: nil, initialAge: nil, staleWhileRevalidate: nil, staleIfError: nil)
+        }
         if directives.contains("no-store") {
-            return StoragePolicy(isCacheable: false, mustRevalidate: false, freshUntil: nil, initialAge: nil)
+            return StoragePolicy(isCacheable: false, mustRevalidate: false, freshUntil: nil, initialAge: nil, staleWhileRevalidate: nil, staleIfError: nil)
         }
         let ageOffset = ageHeaderOffset(from: headers)
         let initialAge: TimeInterval? = ageOffset > 0 ? ageOffset : nil
+        let swr = numericDirective("stale-while-revalidate", from: directives)
+        let sie = numericDirective("stale-if-error", from: directives)
 
         if directives.contains("no-cache") || numericDirective("max-age", from: directives) == 0 {
             return StoragePolicy(
                 isCacheable: allowConditionalRevalidation,
                 mustRevalidate: true,
                 freshUntil: Date.distantPast,
-                initialAge: initialAge
+                initialAge: initialAge,
+                staleWhileRevalidate: swr,
+                staleIfError: sie
             )
         }
         if directives.isEmpty,
@@ -221,7 +274,9 @@ internal enum BlazeHTTPCacheEvaluator: Sendable {
                 isCacheable: allowConditionalRevalidation,
                 mustRevalidate: true,
                 freshUntil: Date.distantPast,
-                initialAge: initialAge
+                initialAge: initialAge,
+                staleWhileRevalidate: swr,
+                staleIfError: sie
             )
         }
         let hasMustRevalidate = directives.contains("must-revalidate")
@@ -231,7 +286,9 @@ internal enum BlazeHTTPCacheEvaluator: Sendable {
                 isCacheable: true,
                 mustRevalidate: hasMustRevalidate,
                 freshUntil: now.addingTimeInterval(remaining),
-                initialAge: initialAge
+                initialAge: initialAge,
+                staleWhileRevalidate: swr,
+                staleIfError: sie
             )
         }
         if let rawExpires = headers["Expires"] {
@@ -240,14 +297,18 @@ internal enum BlazeHTTPCacheEvaluator: Sendable {
                 isCacheable: true,
                 mustRevalidate: hasMustRevalidate,
                 freshUntil: parsed,
-                initialAge: initialAge
+                initialAge: initialAge,
+                staleWhileRevalidate: swr,
+                staleIfError: sie
             )
         }
         return StoragePolicy(
             isCacheable: true,
             mustRevalidate: hasMustRevalidate,
             freshUntil: nil,
-            initialAge: initialAge
+            initialAge: initialAge,
+            staleWhileRevalidate: swr,
+            staleIfError: sie
         )
     }
 }
@@ -683,10 +744,10 @@ internal final class BlazeAPIDiskCache: @unchecked Sendable {
         let metaURL = metaFileURL(forStem: stem)
         guard fileManager.fileExists(atPath: dataURL.path),
               let rawMetaData = try? Data(contentsOf: metaURL),
-              let rawBodyData = try? Data(contentsOf: dataURL),
               let metaData = decryptIfNeeded(rawMetaData),
-              let bodyData = decryptIfNeeded(rawBodyData),
-              let meta = try? jsonDecoder.decode(Metadata.self, from: metaData) else {
+              let meta = try? jsonDecoder.decode(Metadata.self, from: metaData),
+              let rawBodyData = try? Data(contentsOf: dataURL),
+              let bodyData = decryptIfNeeded(rawBodyData) else {
             indexLock.withLock { state in
                 if let removed = state.entries.removeValue(forKey: stem) {
                     state.totalBytes = max(0, state.totalBytes - removed.totalSize)
@@ -696,6 +757,11 @@ internal final class BlazeAPIDiskCache: @unchecked Sendable {
         }
 
         let accessTime = Date()
+        var mutableDataURL = dataURL
+        var resourceValues = URLResourceValues()
+        resourceValues.contentModificationDate = accessTime
+        try? mutableDataURL.setResourceValues(resourceValues)
+
         indexLock.withLock { state in
             if var existing = state.entries[stem] {
                 existing.lastAccess = accessTime
@@ -792,7 +858,7 @@ internal final class BlazeAPIDiskCache: @unchecked Sendable {
         return try? AES.GCM.open(sealedBox, using: encryptionKey)
     }
 
-    private static func keyDigest(for key: String) -> String {
+    internal static func keyDigest(for key: String) -> String {
         let digest = SHA256.hash(data: Data(key.utf8))
         return BlazeRuntimeSupport.sha256Hex(digest)
     }

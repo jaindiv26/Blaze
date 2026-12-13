@@ -42,6 +42,14 @@ public struct BlazeQueryBuilder: Sendable, Equatable {
         self.sortKeys = sortKeys
     }
 
+    /// Creates a `BlazeQueryBuilder` that preserves insertion order (`sortKeys: false`) for backends expecting ordered query keys.
+    public static func ordered(
+        pathSegments: [String] = [],
+        dropEmptyValues: Bool = true
+    ) -> BlazeQueryBuilder {
+        BlazeQueryBuilder(pathSegments: pathSegments, dropEmptyValues: dropEmptyValues, sortKeys: false)
+    }
+
     /// Appends a path segment using the builder pattern. Empty segments are ignored.
     @discardableResult
     public func addingPathComponent(_ segment: String) -> BlazeQueryBuilder {

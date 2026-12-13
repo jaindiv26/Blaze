@@ -425,7 +425,13 @@ public struct BlazeWebSocketConfiguration: BlazeWebSocketConfiguring, Sendable {
 private final class BlazeWebSocketSessionDelegate: NSObject, URLSessionWebSocketDelegate, @unchecked Sendable {
     var onOpen: (@Sendable (Int, String?) -> Void)?
     var onClose: (@Sendable (Int, URLSessionWebSocketTask.CloseCode, Data?) -> Void)?
+    var onComplete: (@Sendable (Int, (any Error)?) -> Void)?
     var authenticationChallengeHandler: BlazeAuthenticationChallengeHandler?
+    private let challengeQueue = DispatchQueue(
+        label: "com.blaze.websocket.challenge",
+        qos: .userInitiated,
+        attributes: .concurrent
+    )
 
     func urlSession(
         _ session: URLSession,
@@ -446,15 +452,18 @@ private final class BlazeWebSocketSessionDelegate: NSObject, URLSessionWebSocket
 
     func urlSession(
         _ session: URLSession,
+        task: URLSessionTask,
+        didCompleteWithError error: (any Error)?
+    ) {
+        onComplete?(task.taskIdentifier, error)
+    }
+
+    func urlSession(
+        _ session: URLSession,
         didReceive challenge: URLAuthenticationChallenge,
         completionHandler: @escaping @Sendable (URLSession.AuthChallengeDisposition, URLCredential?) -> Void
     ) {
-        if let authenticationChallengeHandler {
-            let (disposition, credential) = authenticationChallengeHandler(challenge)
-            completionHandler(disposition, credential)
-        } else {
-            completionHandler(.performDefaultHandling, nil)
-        }
+        handleChallenge(challenge, completionHandler: completionHandler)
     }
 
     func urlSession(
@@ -463,11 +472,20 @@ private final class BlazeWebSocketSessionDelegate: NSObject, URLSessionWebSocket
         didReceive challenge: URLAuthenticationChallenge,
         completionHandler: @escaping @Sendable (URLSession.AuthChallengeDisposition, URLCredential?) -> Void
     ) {
-        if let authenticationChallengeHandler {
+        handleChallenge(challenge, completionHandler: completionHandler)
+    }
+
+    private func handleChallenge(
+        _ challenge: URLAuthenticationChallenge,
+        completionHandler: @escaping @Sendable (URLSession.AuthChallengeDisposition, URLCredential?) -> Void
+    ) {
+        guard let authenticationChallengeHandler else {
+            completionHandler(.performDefaultHandling, nil)
+            return
+        }
+        challengeQueue.async {
             let (disposition, credential) = authenticationChallengeHandler(challenge)
             completionHandler(disposition, credential)
-        } else {
-            completionHandler(.performDefaultHandling, nil)
         }
     }
 }
@@ -511,6 +529,7 @@ public actor BlazeWebSocketClient {
     private var lastObservedSatisfied: Bool?
     private var webSocketTask: URLSessionWebSocketTask?
     private var openTaskIdentifier: Int?
+    private var hasOpenedCurrentTask = false
     private var connectTask: Task<Void, Never>?
     private var receiveLoopTask: Task<Void, Never>?
     private var pingLoopTask: Task<Void, Never>?
@@ -652,6 +671,7 @@ public actor BlazeWebSocketClient {
         webSocketTask?.cancel(with: code, reason: reason)
         webSocketTask = nil
         openTaskIdentifier = nil
+        hasOpenedCurrentTask = false
         outboundBuffer.removeAll()
 
         let pendingWaiters = outboundWaiters
@@ -719,7 +739,8 @@ public actor BlazeWebSocketClient {
         }
         defer { releaseSendTurn() }
 
-        let isReadyForDirectSend = (openTaskIdentifier == webSocketTask?.taskIdentifier)
+        let isSocketOpen = (openTaskIdentifier == webSocketTask?.taskIdentifier)
+        let isReadyForDirectSend = (isSocketOpen && outboundBuffer.isEmpty)
             || (configuration.maxBufferedOutboundMessages == 0 && outboundBuffer.isEmpty)
         guard let task = webSocketTask, isReadyForDirectSend else {
             if configuration.maxBufferedOutboundMessages > 0,
@@ -774,10 +795,17 @@ public actor BlazeWebSocketClient {
     }
 
     internal func handleDelegateOpen(taskID: Int, negotiatedProtocol: String?) async {
-        guard webSocketTask?.taskIdentifier == taskID else { return }
+        do {
+            try await acquireSendTurn()
+        } catch {
+            return
+        }
+        defer { releaseSendTurn() }
+        guard webSocketTask?.taskIdentifier == taskID, !isManuallyDisconnected else { return }
         openTaskIdentifier = taskID
+        hasOpenedCurrentTask = true
         updateState(.connected(negotiatedProtocol: negotiatedProtocol))
-        await flushOutboundBuffer(forTaskIdentifier: taskID)
+        await flushOutboundBufferLocked(forTaskIdentifier: taskID)
     }
 
     internal func handleDelegateClose(taskID: Int, closeCode: URLSessionWebSocketTask.CloseCode) {
@@ -787,6 +815,22 @@ public actor BlazeWebSocketClient {
             }
             lastCloseCode = closeCode
         }
+    }
+
+    internal func handleDelegateComplete(taskID: Int, error: (any Error)?) {
+        guard webSocketTask?.taskIdentifier == taskID else { return }
+        if openTaskIdentifier == taskID {
+            openTaskIdentifier = nil
+        }
+        if let error, !isManuallyDisconnected, !configuration.autoReconnect {
+            handleTerminalFailure(BlazeError.classify(error))
+        }
+    }
+
+    private func consumeOpenedFlag() -> Bool {
+        let wasOpened = hasOpenedCurrentTask
+        hasOpenedCurrentTask = false
+        return wasOpened
     }
 
     private func handleNetworkTransition(isSatisfied: Bool) {
@@ -810,6 +854,10 @@ public actor BlazeWebSocketClient {
             return
         }
         defer { releaseSendTurn() }
+        await flushOutboundBufferLocked(forTaskIdentifier: taskID)
+    }
+
+    private func flushOutboundBufferLocked(forTaskIdentifier taskID: Int) async {
         guard !outboundBuffer.isEmpty,
               let task = webSocketTask,
               task.taskIdentifier == taskID else {
@@ -875,6 +923,7 @@ public actor BlazeWebSocketClient {
             let task = session.webSocketTask(with: request)
             task.maximumMessageSize = configuration.maximumMessageSize
             task.priority = configuration.executionPriority.urlSessionTaskPriority
+            hasOpenedCurrentTask = false
             webSocketTask = task
             task.resume()
 
@@ -944,6 +993,9 @@ public actor BlazeWebSocketClient {
                 let seenAuthGeneration: UInt64
                 if let client = self {
                     seenAuthGeneration = await client.authCoordinator.currentGeneration
+                    if await client.consumeOpenedFlag() {
+                        reconnectAttempt = 0
+                    }
                 } else {
                     break
                 }
@@ -961,6 +1013,9 @@ public actor BlazeWebSocketClient {
                     }
                 } catch {
                     guard let client = self else { break }
+                    if await client.consumeOpenedFlag() {
+                        reconnectAttempt = 0
+                    }
                     if await client.isManuallyDisconnected || Task.isCancelled {
                         break
                     }
@@ -1008,6 +1063,9 @@ public actor BlazeWebSocketClient {
     }
 
     private func handleTerminalFailure(_ error: BlazeError) {
+        if case .failed = currentState {
+            return
+        }
         reconnectSleepTask?.cancel()
         reconnectSleepTask = nil
         pingLoopTask?.cancel()
@@ -1016,6 +1074,7 @@ public actor BlazeWebSocketClient {
         webSocketTask?.cancel(with: .goingAway, reason: nil)
         webSocketTask = nil
         openTaskIdentifier = nil
+        hasOpenedCurrentTask = false
         updateState(.failed(error))
         failSubscribers(with: error)
     }
@@ -1064,6 +1123,7 @@ public actor BlazeWebSocketClient {
     private func rebuildTask(attempt: Int) async throws -> URLSessionWebSocketTask {
         webSocketTask?.cancel(with: .goingAway, reason: nil)
         openTaskIdentifier = nil
+        hasOpenedCurrentTask = false
         pingLoopTask?.cancel()
 
         let request = try await buildAdaptedRequest(attempt: attempt)

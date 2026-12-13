@@ -2,6 +2,8 @@ import AVFoundation
 import CryptoKit
 import Foundation
 import Nuke
+import ObjectiveC
+import UniformTypeIdentifiers
 
 private enum BlazeCDNRequestPropertyKey {
     static let executionPriority = "com.blaze.cdn.executionPriority"
@@ -174,7 +176,7 @@ public final class BlazeCDNClient: @unchecked Sendable {
     public let metrics: any BlazeMetricsTracking
 
     internal let session: URLSession
-    private let trustDelegate: BlazeDefaultTrustDelegate
+    internal let trustDelegate: BlazeDefaultTrustDelegate
     private let executor: BlazeResilientExecutor
     internal let diskCacheDirectory: URL
     private let fileManager = FileManager.default
@@ -183,6 +185,7 @@ public final class BlazeCDNClient: @unchecked Sendable {
     private let jsonDecoder = JSONDecoder()
     private let binaryCoalescer = BlazeInFlightCoalescer()
     private let purgeCountLock = BlazeLock(0)
+    private let http3CooldownUntilByHost = BlazeLock<[String: ContinuousClock.Instant]>([:])
     private var memoryPressureMonitor: BlazeMemoryPressureMonitor?
 
     private struct BinaryIndexEntry: Sendable {
@@ -299,6 +302,7 @@ public final class BlazeCDNClient: @unchecked Sendable {
 
         let delegate = BlazeDefaultTrustDelegate(
             redirectPolicy: configuration.redirectPolicy,
+            redirectHandler: configuration.redirectHandler,
             additionalSensitiveRedirectHeaders: configuration.additionalSensitiveRedirectHeaders,
             authenticationChallengeHandler: configuration.authenticationChallengeHandler,
             captureBackendErrorBody: false
@@ -358,6 +362,8 @@ public final class BlazeCDNClient: @unchecked Sendable {
             Self.cleanupOrphanedEntries(in: dir, parentDirectory: cdnCacheRoot, fileManager: fm)
         }
 
+        let cooldownLock = self.http3CooldownUntilByHost
+        let http3CooldownDuration = configuration.http3FallbackCooldown
         let nukeExecutor: @Sendable (URLRequest, BlazeExecutionPriority) async throws -> (Data, HTTPURLResponse) = { req, reqPriority in
             let requestID = UUID()
             let endpoint = BlazeRuntimeSupport.targetEndpoint(for: req, fallbackBaseURL: configuration.baseURL)
@@ -370,12 +376,18 @@ public final class BlazeCDNClient: @unchecked Sendable {
                     allow304: false,
                     captureBackendErrorBody: false
                 ) { adapted in
-                    let (data, response, rawMetrics) = try await Self.executeSingleDataTask(
+                    let (data, response, rawMetrics) = try await Self.performWithHTTP3Fallback(
                         adapted,
-                        priority: reqPriority,
-                        session: cdnSession,
-                        delegate: delegate
-                    )
+                        cooldownLock: cooldownLock,
+                        cooldownDuration: http3CooldownDuration
+                    ) { wireRequest in
+                        try await Self.executeSingleDataTask(
+                            wireRequest,
+                            priority: reqPriority,
+                            session: cdnSession,
+                            delegate: delegate
+                        )
+                    }
                     let headers = BlazeHeaderExtractor.extract(from: response)
                     if (200..<300).contains(response.statusCode) {
                         return .success(
@@ -558,10 +570,14 @@ public final class BlazeCDNClient: @unchecked Sendable {
             timeoutInterval: configuration.requestTimeout
         )
         urlRequest.httpMethod = BlazeHTTPMethod.get.rawValue
-        urlRequest.assumesHTTP3Capable = BlazeRuntimeSupport.resolvesHTTP3Capable(
+        let wantsHTTP3 = BlazeRuntimeSupport.resolvesHTTP3Capable(
             enableHTTP3: configuration.enableHTTP3,
             disableHTTP3OnSimulator: configuration.disableHTTP3OnSimulator,
             protocolClasses: configuration.protocolClasses
+        )
+        urlRequest.assumesHTTP3Capable = wantsHTTP3 && Self.isHTTP3Allowed(
+            forHost: url.host,
+            cooldownLock: http3CooldownUntilByHost
         )
 
         var isolated = configuration.headers
@@ -708,6 +724,60 @@ public final class BlazeCDNClient: @unchecked Sendable {
         return (url, avAsset)
     }
 
+    /// Creates a streaming `AVURLAsset` whose network/byte-range fetches flow through `BlazeCDNClient`'s
+    /// `URLSession` (`BlazeDefaultTrustDelegate`), `requestAdapters`, `401` single-flight refresh, and HTTP/3 fallback.
+    public func makePinningAwareMP4Asset(for request: BlazeMP4AssetRequest) throws -> BlazePinningAwareMP4Asset {
+        let baseURL = try hostManager.resolveBaseURL(baseURLOverride: nil, hostOverride: request.hostOverride)
+        let query = request.query.setting(configuration.mp4CodecQueryKey, request.codec.queryValue)
+        let url = try query.buildURL(baseURL: baseURL, relativePath: request.path)
+        let priority = request.priority ?? configuration.defaultExecutionPriority
+        guard let rewrittenURL = Self.rewrittenStreamingSchemeURL(for: url) else {
+            let fallback = try makeMP4AVURLAsset(for: request)
+            let noop = BlazeAVAssetResourceLoaderDelegate(
+                executor: executor,
+                session: session,
+                trustDelegate: trustDelegate,
+                cooldownLock: http3CooldownUntilByHost,
+                http3CooldownDuration: configuration.http3FallbackCooldown,
+                defaultPriority: priority,
+                enableHTTP3: configuration.enableHTTP3,
+                disableHTTP3OnSimulator: configuration.disableHTTP3OnSimulator,
+                protocolClasses: configuration.protocolClasses,
+                baseHeaders: configuration.headers,
+                extraHeaders: request.headers,
+                userAgentProvider: userAgentProvider
+            )
+            return BlazePinningAwareMP4Asset(resolvedURL: fallback.url, asset: fallback.asset, resourceLoaderDelegate: noop)
+        }
+        let resourceDelegate = BlazeAVAssetResourceLoaderDelegate(
+            executor: executor,
+            session: session,
+            trustDelegate: trustDelegate,
+            cooldownLock: http3CooldownUntilByHost,
+            http3CooldownDuration: configuration.http3FallbackCooldown,
+            defaultPriority: priority,
+            enableHTTP3: configuration.enableHTTP3,
+            disableHTTP3OnSimulator: configuration.disableHTTP3OnSimulator,
+            protocolClasses: configuration.protocolClasses,
+            baseHeaders: configuration.headers,
+            extraHeaders: request.headers,
+            userAgentProvider: userAgentProvider
+        )
+        let avAsset = AVURLAsset(url: rewrittenURL)
+        avAsset.resourceLoader.setDelegate(resourceDelegate, queue: resourceDelegate.loaderQueue)
+        objc_setAssociatedObject(
+            avAsset,
+            &BlazeAVAssetResourceLoaderAssociationKey.key,
+            resourceDelegate,
+            .OBJC_ASSOCIATION_RETAIN_NONATOMIC
+        )
+        return BlazePinningAwareMP4Asset(
+            resolvedURL: url,
+            asset: avAsset,
+            resourceLoaderDelegate: resourceDelegate
+        )
+    }
+
     /// Downloads/caches an `.mp4` asset directly to disk via `URLSessionDownloadTask` (zero heap buffering),
     /// enforcing H.264 (`avc1`) codec selection and optionally reading cached bytes into memory (`nil` when `loadDataIntoMemory == false`).
     public func loadMP4(
@@ -760,7 +830,7 @@ public final class BlazeCDNClient: @unchecked Sendable {
                 ? await BlazeMP4AssetResult.inspectH264Codec(in: localAsset)
                 : false
             let loadedData = request.loadDataIntoMemory
-                ? Self.readOptionalDiskData(at: localURL, loadIntoMemory: true)
+                ? await Self.readOptionalDiskDataAsync(at: localURL, loadIntoMemory: true)
                 : nil
             return BlazeMP4AssetResult(
                 resolvedURL: prepared.url,
@@ -793,7 +863,7 @@ public final class BlazeCDNClient: @unchecked Sendable {
                 cachePolicy: request.cachePolicy ?? self.configuration.defaultCachePolicy,
                 priority: priority
             )
-            let loadedData = Self.readOptionalDiskData(at: localURL, loadIntoMemory: request.loadDataIntoMemory)
+            let loadedData = await Self.readOptionalDiskDataAsync(at: localURL, loadIntoMemory: request.loadDataIntoMemory)
             return BlazeMP3AssetResult(
                 resolvedURL: url,
                 localURL: localURL,
@@ -824,7 +894,7 @@ public final class BlazeCDNClient: @unchecked Sendable {
                 cachePolicy: request.cachePolicy ?? self.configuration.defaultCachePolicy,
                 priority: priority
             )
-            let loadedData = Self.readOptionalDiskData(at: localURL, loadIntoMemory: request.loadDataIntoMemory)
+            let loadedData = await Self.readOptionalDiskDataAsync(at: localURL, loadIntoMemory: request.loadDataIntoMemory)
             return BlazeDocumentResult(
                 resolvedURL: url,
                 localURL: localURL,
@@ -1257,10 +1327,7 @@ public final class BlazeCDNClient: @unchecked Sendable {
                 }
                 try self.fileManager.createDirectory(at: self.diskCacheDirectory, withIntermediateDirectories: true)
                 Self.excludeDirectoryFromBackup(self.diskCacheDirectory)
-                if self.fileManager.fileExists(atPath: targetFile.path) {
-                    try self.fileManager.removeItem(at: targetFile)
-                }
-                try self.fileManager.moveItem(at: stagingURL, to: targetFile)
+                try BlazeDefaultTrustDelegate.moveDownloadedFile(from: stagingURL, to: targetFile)
                 if cachingEnabled {
                     if !storagePolicy.isCacheable {
                         self.writeMetadata(
@@ -1314,6 +1381,8 @@ public final class BlazeCDNClient: @unchecked Sendable {
         let endpoint = BlazeRuntimeSupport.targetEndpoint(for: baseRequest, fallbackBaseURL: configuration.baseURL)
         let cdnSession = self.session
         let delegate = self.trustDelegate
+        let cooldownLock = self.http3CooldownUntilByHost
+        let http3CooldownDuration = configuration.http3FallbackCooldown
 
         do {
             let result = try await executor.execute(
@@ -1325,14 +1394,20 @@ public final class BlazeCDNClient: @unchecked Sendable {
                 captureBackendErrorBody: false
             ) { adapted in
                 do {
-                    let dlResult = try await Self.executeSingleDownloadTask(
+                    let dlResult = try await Self.performWithHTTP3Fallback(
                         adapted,
-                        requestID: requestID,
-                        destinationURL: destinationURL,
-                        priority: priority,
-                        session: cdnSession,
-                        delegate: delegate
-                    )
+                        cooldownLock: cooldownLock,
+                        cooldownDuration: http3CooldownDuration
+                    ) { wireRequest in
+                        try await Self.executeSingleDownloadTask(
+                            wireRequest,
+                            requestID: requestID,
+                            destinationURL: destinationURL,
+                            priority: priority,
+                            session: cdnSession,
+                            delegate: delegate
+                        )
+                    }
                     return .success(
                         dlResult.headers,
                         statusCode: dlResult.statusCode,
@@ -1415,11 +1490,16 @@ public final class BlazeCDNClient: @unchecked Sendable {
                 dlTask.resume()
             }
         } onCancel: {
-            taskHolder.cancel()
+            if let dlTask = taskHolder.cancel() {
+                _ = delegate.consumeMetrics(forTaskIdentifier: dlTask.taskIdentifier)
+                if let reg = delegate.removeDownload(forTaskIdentifier: dlTask.taskIdentifier) {
+                    reg.cancelAndResume()
+                }
+            }
         }
     }
 
-    private static func executeSingleDataTask(
+    fileprivate static func executeSingleDataTask(
         _ urlRequest: URLRequest,
         priority: BlazeExecutionPriority,
         session: URLSession,
@@ -1444,6 +1524,94 @@ public final class BlazeCDNClient: @unchecked Sendable {
         }
     }
 
+    private static func isHTTP3Allowed(
+        forHost host: String?,
+        cooldownLock: BlazeLock<[String: ContinuousClock.Instant]>
+    ) -> Bool {
+        guard let host = host?.lowercased(), !host.isEmpty else { return true }
+        let now = ContinuousClock.now
+        return cooldownLock.withLock { map in
+            guard let expiry = map[host] else { return true }
+            if now >= expiry {
+                map.removeValue(forKey: host)
+                return true
+            }
+            return false
+        }
+    }
+
+    private static func recordHTTP3FallbackCooldown(
+        forHost host: String?,
+        cooldownLock: BlazeLock<[String: ContinuousClock.Instant]>,
+        cooldownDuration: TimeInterval
+    ) {
+        guard cooldownDuration > 0, let host = host?.lowercased(), !host.isEmpty else { return }
+        let now = ContinuousClock.now
+        let expiry = now + .seconds(cooldownDuration)
+        cooldownLock.withLock { map in
+            if map.count >= 64 {
+                map = map.filter { now < $0.value }
+            }
+            map[host] = expiry
+        }
+    }
+
+    private static func shouldTriggerHTTP3Fallback(_ error: Error) -> Bool {
+        guard let urlError = error as? URLError else { return false }
+        switch urlError.code {
+        case .timedOut,
+             .cannotFindHost,
+             .cannotConnectToHost,
+             .networkConnectionLost,
+             .dnsLookupFailed,
+             .secureConnectionFailed,
+             .cannotLoadFromNetwork:
+            return true
+        default:
+            return false
+        }
+    }
+
+    fileprivate static func performWithHTTP3Fallback<T: Sendable>(
+        _ adapted: URLRequest,
+        cooldownLock: BlazeLock<[String: ContinuousClock.Instant]>,
+        cooldownDuration: TimeInterval,
+        operation: @escaping @Sendable (URLRequest) async throws -> T
+    ) async throws -> T {
+        do {
+            return try await operation(adapted)
+        } catch {
+            guard adapted.assumesHTTP3Capable,
+                  shouldTriggerHTTP3Fallback(error) else {
+                throw error
+            }
+            recordHTTP3FallbackCooldown(
+                forHost: adapted.url?.host,
+                cooldownLock: cooldownLock,
+                cooldownDuration: cooldownDuration
+            )
+            var fallbackRequest = adapted
+            fallbackRequest.assumesHTTP3Capable = false
+            return try await operation(fallbackRequest)
+        }
+    }
+
+    private static func rewrittenStreamingSchemeURL(for url: URL) -> URL? {
+        guard var components = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              let scheme = components.scheme?.lowercased() else {
+            return nil
+        }
+        switch scheme {
+        case "https":
+            components.scheme = "blaze-https"
+        case "http":
+            components.scheme = "blaze-http"
+        default:
+            return nil
+        }
+        return components.url
+    }
+
     private static func runDetached<T: Sendable>(
         priority: BlazeExecutionPriority,
         operation: @escaping @Sendable () async throws -> T
@@ -1451,10 +1619,14 @@ public final class BlazeCDNClient: @unchecked Sendable {
         let task = Task(priority: priority.taskPriority) {
             try await operation()
         }
-        return try await withTaskCancellationHandler {
-            try await task.value
-        } onCancel: {
-            task.cancel()
+        do {
+            return try await withTaskCancellationHandler {
+                try await task.value
+            } onCancel: {
+                task.cancel()
+            }
+        } catch {
+            throw BlazeError.classify(error)
         }
     }
 
@@ -1466,11 +1638,221 @@ public final class BlazeCDNClient: @unchecked Sendable {
         loadIntoMemory ? ((try? Data(contentsOf: url)) ?? Data()) : Data()
     }
 
+    internal static func readOptionalDiskDataAsync(at url: URL, loadIntoMemory: Bool) async -> Data {
+        guard loadIntoMemory else { return Data() }
+        return (try? await BlazeRuntimeSupport.offloadIO {
+            (try? Data(contentsOf: url)) ?? Data()
+        }) ?? Data()
+    }
+
     private static func sanitizedNamespace(_ raw: String) -> String {
         let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "._-"))
         let cleaned = raw.unicodeScalars
             .map { allowed.contains($0) ? Character($0) : "_" }
         let result = String(cleaned)
         return result.isEmpty ? "default" : result
+    }
+}
+
+private enum BlazeAVAssetResourceLoaderAssociationKey {
+    nonisolated(unsafe) static var key: UInt8 = 0
+}
+
+private final class BlazeAVAssetResourceLoaderDelegate: NSObject, AVAssetResourceLoaderDelegate, @unchecked Sendable {
+    private struct LoadingRequestBox: @unchecked Sendable {
+        let value: AVAssetResourceLoadingRequest
+    }
+
+    let loaderQueue = DispatchQueue(label: "com.blaze.cdn.avresourceloader", qos: .userInitiated)
+    private let executor: BlazeResilientExecutor
+    private let session: URLSession
+    private let trustDelegate: BlazeDefaultTrustDelegate
+    private let cooldownLock: BlazeLock<[String: ContinuousClock.Instant]>
+    private let http3CooldownDuration: TimeInterval
+    private let defaultPriority: BlazeExecutionPriority
+    private let enableHTTP3: Bool
+    private let disableHTTP3OnSimulator: Bool
+    private let protocolClasses: [AnyClass]?
+    private let baseHeaders: BlazeHeaders
+    private let extraHeaders: BlazeHeaders
+    private let userAgentProvider: BlazeUserAgentProvider?
+    private let activeTasksLock = BlazeLock<[ObjectIdentifier: Task<Void, Never>]>([:])
+
+    init(
+        executor: BlazeResilientExecutor,
+        session: URLSession,
+        trustDelegate: BlazeDefaultTrustDelegate,
+        cooldownLock: BlazeLock<[String: ContinuousClock.Instant]>,
+        http3CooldownDuration: TimeInterval,
+        defaultPriority: BlazeExecutionPriority,
+        enableHTTP3: Bool,
+        disableHTTP3OnSimulator: Bool,
+        protocolClasses: [AnyClass]?,
+        baseHeaders: BlazeHeaders,
+        extraHeaders: BlazeHeaders,
+        userAgentProvider: BlazeUserAgentProvider?
+    ) {
+        self.executor = executor
+        self.session = session
+        self.trustDelegate = trustDelegate
+        self.cooldownLock = cooldownLock
+        self.http3CooldownDuration = http3CooldownDuration
+        self.defaultPriority = defaultPriority
+        self.enableHTTP3 = enableHTTP3
+        self.disableHTTP3OnSimulator = disableHTTP3OnSimulator
+        self.protocolClasses = protocolClasses
+        self.baseHeaders = baseHeaders
+        self.extraHeaders = extraHeaders
+        self.userAgentProvider = userAgentProvider
+    }
+
+    func resourceLoader(
+        _ resourceLoader: AVAssetResourceLoader,
+        shouldWaitForLoadingOfRequestedResource loadingRequest: AVAssetResourceLoadingRequest
+    ) -> Bool {
+        guard let customURL = loadingRequest.request.url,
+              let originalURL = Self.restoreOriginalURL(from: customURL) else {
+            return false
+        }
+
+        var urlRequest = URLRequest(url: originalURL)
+        urlRequest.httpMethod = BlazeHTTPMethod.get.rawValue
+        let wantsHTTP3 = BlazeRuntimeSupport.resolvesHTTP3Capable(
+            enableHTTP3: enableHTTP3,
+            disableHTTP3OnSimulator: disableHTTP3OnSimulator,
+            protocolClasses: protocolClasses
+        )
+        urlRequest.assumesHTTP3Capable = wantsHTTP3
+
+        var mergedHeaders = baseHeaders
+        if let userAgentProvider, mergedHeaders["User-Agent"] == nil {
+            mergedHeaders.set("User-Agent", value: userAgentProvider.userAgentString())
+        }
+        if mergedHeaders["Accept"] == nil, extraHeaders["Accept"] == nil {
+            mergedHeaders.set("Accept", value: "video/mp4")
+        }
+        mergedHeaders = mergedHeaders.merging(extraHeaders)
+        mergedHeaders.apply(to: &urlRequest)
+
+        if let avHeaders = loadingRequest.request.allHTTPHeaderFields {
+            for (name, value) in avHeaders where name.lowercased() == "range" {
+                urlRequest.setValue(value, forHTTPHeaderField: name)
+            }
+        }
+        if urlRequest.value(forHTTPHeaderField: "Range") == nil {
+            if let dataRequest = loadingRequest.dataRequest {
+                let start = dataRequest.currentOffset > 0 ? dataRequest.currentOffset : dataRequest.requestedOffset
+                if dataRequest.requestsAllDataToEndOfResource {
+                    if start > 0 {
+                        urlRequest.setValue("bytes=\(start)-", forHTTPHeaderField: "Range")
+                    }
+                } else if dataRequest.requestedLength > 0 {
+                    let end = start + Int64(dataRequest.requestedLength) - 1
+                    urlRequest.setValue("bytes=\(start)-\(end)", forHTTPHeaderField: "Range")
+                }
+            } else if loadingRequest.contentInformationRequest != nil {
+                urlRequest.setValue("bytes=0-1", forHTTPHeaderField: "Range")
+            }
+        }
+
+        let box = LoadingRequestBox(value: loadingRequest)
+        let key = ObjectIdentifier(loadingRequest)
+        let requestSnapshot = urlRequest
+        let priority = defaultPriority
+
+        let task = Task(priority: priority.taskPriority) { [weak self] in
+            guard let self else {
+                box.value.finishLoading(with: BlazeError.cancelled)
+                return
+            }
+            defer {
+                self.activeTasksLock.withLock { _ = $0.removeValue(forKey: key) }
+            }
+            do {
+                let result = try await self.executor.execute(
+                    requestID: UUID(),
+                    method: .get,
+                    baseRequest: requestSnapshot,
+                    allowsRetry: true,
+                    allow304: false,
+                    captureBackendErrorBody: false
+                ) { adapted in
+                    let (data, response, rawMetrics) = try await BlazeCDNClient.performWithHTTP3Fallback(
+                        adapted,
+                        cooldownLock: self.cooldownLock,
+                        cooldownDuration: self.http3CooldownDuration
+                    ) { wireRequest in
+                        try await BlazeCDNClient.executeSingleDataTask(
+                            wireRequest,
+                            priority: priority,
+                            session: self.session,
+                            delegate: self.trustDelegate
+                        )
+                    }
+                    let headers = BlazeHeaderExtractor.extract(from: response)
+                    if (200..<300).contains(response.statusCode) {
+                        return .success((data, response), statusCode: response.statusCode, headers: headers, metrics: rawMetrics)
+                    }
+                    return .httpStatus(statusCode: response.statusCode, headers: headers, bodyData: data, metrics: rawMetrics)
+                }
+
+                let (data, response) = try result.unwrappedSuccess()
+                if let infoRequest = box.value.contentInformationRequest {
+                    let acceptRanges = response.value(forHTTPHeaderField: "Accept-Ranges")?.lowercased()
+                    infoRequest.isByteRangeAccessSupported = (response.statusCode == 206) || (acceptRanges?.contains("bytes") == true)
+                    infoRequest.contentLength = Self.parseContentLength(response: response, fallbackByteCount: Int64(data.count))
+                    let mimeType = response.mimeType ?? "video/mp4"
+                    infoRequest.contentType = UTType(mimeType: mimeType)?.identifier ?? "public.mpeg-4"
+                }
+                if let dataRequest = box.value.dataRequest, !data.isEmpty {
+                    dataRequest.respond(with: data)
+                }
+                box.value.finishLoading()
+            } catch {
+                box.value.finishLoading(with: error)
+            }
+        }
+        activeTasksLock.withLock { $0[key] = task }
+        return true
+    }
+
+    func resourceLoader(
+        _ resourceLoader: AVAssetResourceLoader,
+        didCancel loadingRequest: AVAssetResourceLoadingRequest
+    ) {
+        let key = ObjectIdentifier(loadingRequest)
+        let task = activeTasksLock.withLock { $0.removeValue(forKey: key) }
+        task?.cancel()
+    }
+
+    private static func restoreOriginalURL(from url: URL) -> URL? {
+        guard var components = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              let scheme = components.scheme?.lowercased() else {
+            return nil
+        }
+        switch scheme {
+        case "blaze-https":
+            components.scheme = "https"
+        case "blaze-http":
+            components.scheme = "http"
+        default:
+            return nil
+        }
+        return components.url
+    }
+
+    private static func parseContentLength(response: HTTPURLResponse, fallbackByteCount: Int64) -> Int64 {
+        if let contentRange = response.value(forHTTPHeaderField: "Content-Range"),
+           let slashIndex = contentRange.lastIndex(of: "/") {
+            let totalString = contentRange[contentRange.index(after: slashIndex)...]
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if let total = Int64(totalString), total > 0 {
+                return total
+            }
+        }
+        if response.expectedContentLength > 0 {
+            return response.expectedContentLength
+        }
+        return fallbackByteCount
     }
 }

@@ -150,6 +150,25 @@ public struct BlazeMP4AssetResult: @unchecked Sendable {
     }
 }
 
+/// Streaming MP4 `AVURLAsset` routed through `BlazeCDNClient`'s isolated `URLSession` and
+/// `BlazeResilientExecutor` via `AVAssetResourceLoaderDelegate`, preserving TLS pinning,
+/// custom request adapters, `401` single-flight token refresh, and HTTP/3 fallback.
+public struct BlazePinningAwareMP4Asset: @unchecked Sendable {
+    public let resolvedURL: URL
+    public let asset: AVURLAsset
+    public let resourceLoaderDelegate: any AVAssetResourceLoaderDelegate & Sendable
+
+    public init(
+        resolvedURL: URL,
+        asset: AVURLAsset,
+        resourceLoaderDelegate: any AVAssetResourceLoaderDelegate & Sendable
+    ) {
+        self.resolvedURL = resolvedURL
+        self.asset = asset
+        self.resourceLoaderDelegate = resourceLoaderDelegate
+    }
+}
+
 /// MP3 audio asset request.
 public struct BlazeMP3AssetRequest: Sendable, Equatable {
     public let path: String

@@ -146,18 +146,12 @@ public struct BlazeImage<Placeholder: View>: View {
                 placeholder()
             }
         }
-        .background {
-            GeometryReader { proxy in
-                Color.clear
-                    .onAppear {
-                        updateMeasuredSize(proxy.size)
-                    }
-                    .onChange(of: proxy.size) { _, newSize in
-                        updateMeasuredSize(newSize)
-                    }
-            }
-        }
         .clipped()
+        .onGeometryChange(for: CGSize.self) { proxy in
+            proxy.size
+        } action: { newSize in
+            updateMeasuredSize(newSize)
+        }
         .onAppear {
             isVisible = true
             purgeObserver.configure(client: client) {

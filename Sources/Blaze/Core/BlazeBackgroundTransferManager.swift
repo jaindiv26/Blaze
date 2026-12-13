@@ -235,17 +235,67 @@ public final class BlazeBackgroundTransferManager: @unchecked Sendable {
     private let ioQueue = DispatchQueue(label: "com.blaze.background.manifest", qos: .utility)
     private let jsonEncoder: JSONEncoder
 
+    private static let maxUploadResponseBufferBytes = 16 * 1024 * 1024
+    private static let maxReplayedTerminalEvents = 64
+
     private let recordsLock: BlazeLock<[Int: BlazeBackgroundTransferRecord]>
     private let downloadOutcomesByTaskID = BlazeLock<[Int: Result<BlazeBackgroundTransferCompletion, BlazeError>]>([:])
     private let uploadBuffersByTaskID = BlazeLock<[Int: Data]>([:])
+    private let uploadOverflowTaskIDs = BlazeLock<Set<Int>>([])
     private let backgroundHandlersLock = BlazeLock<[(@Sendable () -> Void)]>([])
     private let eventContinuations = BlazeLock<[UUID: AsyncStream<BlazeBackgroundTransferEvent>.Continuation]>([:])
+    private let pendingTerminalEvents = BlazeLock<[BlazeBackgroundTransferEvent]>([])
     private let onEventLock = BlazeLock<(@Sendable (BlazeBackgroundTransferEvent) -> Void)?>(nil)
     private let sessionDelegate: DelegateBridge
 
-    public init(
+    public convenience init(
         configuration: BlazeBackgroundTransferConfiguration,
         onEvent: (@Sendable (BlazeBackgroundTransferEvent) -> Void)? = nil
+    ) {
+        let resolvedDir = Self.resolveStorageDirectory(configuration: configuration, fileManager: .default)
+        let loadedRecords = Self.prepareStorageAndLoadManifest(at: resolvedDir, fileManager: .default)
+        self.init(
+            configuration: configuration,
+            resolvedDirectory: resolvedDir,
+            initialRecords: loadedRecords,
+            onEvent: onEvent
+        )
+    }
+
+    /// Creates a `BlazeBackgroundTransferManager` while loading the persisted manifest off MainActor and
+    /// Swift Concurrency's cooperative thread pool.
+    public static func makeAsync(
+        configuration: BlazeBackgroundTransferConfiguration,
+        onEvent: (@Sendable (BlazeBackgroundTransferEvent) -> Void)? = nil
+    ) async -> BlazeBackgroundTransferManager {
+        let resolvedDir = Self.resolveStorageDirectory(configuration: configuration, fileManager: .default)
+        let loadedRecords = (try? await BlazeRuntimeSupport.offloadIO {
+            Self.prepareStorageAndLoadManifest(at: resolvedDir, fileManager: .default)
+        }) ?? []
+        return BlazeBackgroundTransferManager(
+            configuration: configuration,
+            resolvedDirectory: resolvedDir,
+            initialRecords: loadedRecords,
+            onEvent: onEvent
+        )
+    }
+
+    private static func prepareStorageAndLoadManifest(
+        at resolvedDir: URL,
+        fileManager: FileManager
+    ) -> [BlazeBackgroundTransferRecord] {
+        let stagingDir = resolvedDir.appendingPathComponent("Staging", isDirectory: true)
+        try? fileManager.createDirectory(at: resolvedDir, withIntermediateDirectories: true)
+        try? fileManager.createDirectory(at: stagingDir, withIntermediateDirectories: true)
+        Self.excludeDirectoryFromBackup(resolvedDir)
+        return Self.loadManifestFromDisk(at: resolvedDir.appendingPathComponent("manifest.json"), decoder: JSONDecoder())
+    }
+
+    private init(
+        configuration: BlazeBackgroundTransferConfiguration,
+        resolvedDirectory resolvedDir: URL,
+        initialRecords loadedRecords: [BlazeBackgroundTransferRecord],
+        onEvent: (@Sendable (BlazeBackgroundTransferEvent) -> Void)?
     ) {
         self.configuration = configuration
         self.onEventLock.setValue(onEvent)
@@ -254,16 +304,10 @@ public final class BlazeBackgroundTransferManager: @unchecked Sendable {
         encoder.outputFormatting = [.sortedKeys]
         self.jsonEncoder = encoder
 
-        let resolvedDir = Self.resolveStorageDirectory(configuration: configuration, fileManager: fileManager)
         self.storageDirectory = resolvedDir
         self.manifestURL = resolvedDir.appendingPathComponent("manifest.json")
         self.stagingDirectory = resolvedDir.appendingPathComponent("Staging", isDirectory: true)
 
-        try? fileManager.createDirectory(at: resolvedDir, withIntermediateDirectories: true)
-        try? fileManager.createDirectory(at: stagingDirectory, withIntermediateDirectories: true)
-        Self.excludeDirectoryFromBackup(resolvedDir)
-
-        let loadedRecords = Self.loadManifestFromDisk(at: resolvedDir.appendingPathComponent("manifest.json"), decoder: JSONDecoder())
         var initialMap: [Int: BlazeBackgroundTransferRecord] = [:]
         for record in loadedRecords {
             initialMap[record.taskIdentifier] = record
@@ -320,14 +364,46 @@ public final class BlazeBackgroundTransferManager: @unchecked Sendable {
     }
 
     /// Returns a multicast stream emitting progress, completion, and failure events.
+    /// Any terminal events captured prior to subscription (e.g., immediately on app relaunch) are replayed once.
     public func events() -> AsyncStream<BlazeBackgroundTransferEvent> {
         let streamID = UUID()
         return AsyncStream<BlazeBackgroundTransferEvent>(bufferingPolicy: .bufferingNewest(128)) { continuation in
+            let replayed = pendingTerminalEvents.withLock { pending -> [BlazeBackgroundTransferEvent] in
+                let copy = pending
+                pending.removeAll(keepingCapacity: false)
+                return copy
+            }
+            for event in replayed {
+                continuation.yield(event)
+            }
             eventContinuations.withLock { $0[streamID] = continuation }
             continuation.onTermination = { [weak self] _ in
                 self?.eventContinuations.withLock { _ = $0.removeValue(forKey: streamID) }
             }
         }
+    }
+
+    /// Schedules a persistent background download saved directly to `destinationURL` without blocking the caller's thread.
+    @discardableResult
+    public func enqueueDownloadAsync(
+        _ request: URLRequest,
+        to destinationURL: URL,
+        requestID: UUID = UUID()
+    ) async throws -> BlazeBackgroundTransferRecord {
+        guard let sourceURL = request.url else {
+            throw BlazeError.invalidURL("Missing request URL for background download.")
+        }
+        let task = session.downloadTask(with: request)
+        task.taskDescription = destinationURL.absoluteString
+        let record = makeDownloadRecord(
+            requestID: requestID,
+            taskIdentifier: task.taskIdentifier,
+            sourceURL: sourceURL,
+            destinationURL: destinationURL
+        )
+        await persistInsertAsync(record)
+        task.resume()
+        return record
     }
 
     /// Schedules a persistent background download saved directly to `destinationURL`.
@@ -343,14 +419,31 @@ public final class BlazeBackgroundTransferManager: @unchecked Sendable {
 
         let task = session.downloadTask(with: request)
         task.taskDescription = destinationURL.absoluteString
+        let record = makeDownloadRecord(
+            requestID: requestID,
+            taskIdentifier: task.taskIdentifier,
+            sourceURL: sourceURL,
+            destinationURL: destinationURL
+        )
+        persistInsert(record)
+        task.resume()
+        return record
+    }
+
+    private func makeDownloadRecord(
+        requestID: UUID,
+        taskIdentifier: Int,
+        sourceURL: URL,
+        destinationURL: URL
+    ) -> BlazeBackgroundTransferRecord {
         let decomposed = BlazeBackgroundTransferRecord.decompose(
             url: destinationURL,
             sharedContainerIdentifier: configuration.sharedContainerIdentifier,
             fileManager: fileManager
         )
-        let record = BlazeBackgroundTransferRecord(
+        return BlazeBackgroundTransferRecord(
             id: requestID,
-            taskIdentifier: task.taskIdentifier,
+            taskIdentifier: taskIdentifier,
             kind: .download,
             sourceURL: sourceURL,
             destinationURL: destinationURL,
@@ -359,7 +452,41 @@ public final class BlazeBackgroundTransferManager: @unchecked Sendable {
             destinationRelativePath: decomposed.relativePath,
             destinationAppGroupID: decomposed.appGroupID
         )
-        persistInsert(record)
+    }
+
+    /// Schedules a persistent background upload from a file URL without blocking the caller's thread on staging copy or disk I/O.
+    @discardableResult
+    public func enqueueUploadAsync(
+        _ request: URLRequest,
+        fromFile sourceFileURL: URL,
+        copyToStaging: Bool = true,
+        requestID: UUID = UUID()
+    ) async throws -> BlazeBackgroundTransferRecord {
+        guard let sourceURL = request.url else {
+            throw BlazeError.invalidURL("Missing request URL for background upload.")
+        }
+        let stagingDir = stagingDirectory
+        let prepared = try await BlazeRuntimeSupport.offloadIO {
+            try Self.stageUploadFileIfNeeded(
+                sourceFileURL: sourceFileURL,
+                copyToStaging: copyToStaging,
+                requestID: requestID,
+                stagingDirectory: stagingDir,
+                fileManager: .default
+            )
+        }
+        let task = session.uploadTask(with: request, fromFile: prepared.uploadURL)
+        task.taskDescription = requestID.uuidString
+        let record = BlazeBackgroundTransferRecord(
+            id: requestID,
+            taskIdentifier: task.taskIdentifier,
+            kind: .upload,
+            sourceURL: sourceURL,
+            destinationURL: nil,
+            stagingFileURL: prepared.ownedStagingURL,
+            stagingFileName: prepared.ownedStagingName
+        )
+        await persistInsertAsync(record)
         task.resume()
         return record
     }
@@ -378,32 +505,15 @@ public final class BlazeBackgroundTransferManager: @unchecked Sendable {
         guard let sourceURL = request.url else {
             throw BlazeError.invalidURL("Missing request URL for background upload.")
         }
-        guard fileManager.fileExists(atPath: sourceFileURL.path) else {
-            throw BlazeError.encodingFailed("Upload source file does not exist: \(sourceFileURL.lastPathComponent)")
-        }
+        let prepared = try Self.stageUploadFileIfNeeded(
+            sourceFileURL: sourceFileURL,
+            copyToStaging: copyToStaging,
+            requestID: requestID,
+            stagingDirectory: stagingDirectory,
+            fileManager: fileManager
+        )
 
-        let uploadURL: URL
-        let ownedStagingURL: URL?
-        let ownedStagingName: String?
-        if copyToStaging {
-            try fileManager.createDirectory(at: stagingDirectory, withIntermediateDirectories: true)
-            let ext = sourceFileURL.pathExtension
-            let name = ext.isEmpty ? requestID.uuidString : "\(requestID.uuidString).\(ext)"
-            let staged = stagingDirectory.appendingPathComponent(name)
-            if fileManager.fileExists(atPath: staged.path) {
-                try? fileManager.removeItem(at: staged)
-            }
-            try fileManager.copyItem(at: sourceFileURL, to: staged)
-            uploadURL = staged
-            ownedStagingURL = staged
-            ownedStagingName = name
-        } else {
-            uploadURL = sourceFileURL
-            ownedStagingURL = nil
-            ownedStagingName = nil
-        }
-
-        let task = session.uploadTask(with: request, fromFile: uploadURL)
+        let task = session.uploadTask(with: request, fromFile: prepared.uploadURL)
         task.taskDescription = requestID.uuidString
         let record = BlazeBackgroundTransferRecord(
             id: requestID,
@@ -411,12 +521,36 @@ public final class BlazeBackgroundTransferManager: @unchecked Sendable {
             kind: .upload,
             sourceURL: sourceURL,
             destinationURL: nil,
-            stagingFileURL: ownedStagingURL,
-            stagingFileName: ownedStagingName
+            stagingFileURL: prepared.ownedStagingURL,
+            stagingFileName: prepared.ownedStagingName
         )
         persistInsert(record)
         task.resume()
         return record
+    }
+
+    private static func stageUploadFileIfNeeded(
+        sourceFileURL: URL,
+        copyToStaging: Bool,
+        requestID: UUID,
+        stagingDirectory: URL,
+        fileManager: FileManager
+    ) throws -> (uploadURL: URL, ownedStagingURL: URL?, ownedStagingName: String?) {
+        guard fileManager.fileExists(atPath: sourceFileURL.path) else {
+            throw BlazeError.encodingFailed("Upload source file does not exist: \(sourceFileURL.lastPathComponent)")
+        }
+        guard copyToStaging else {
+            return (sourceFileURL, nil, nil)
+        }
+        try fileManager.createDirectory(at: stagingDirectory, withIntermediateDirectories: true)
+        let ext = sourceFileURL.pathExtension
+        let name = ext.isEmpty ? requestID.uuidString : "\(requestID.uuidString).\(ext)"
+        let staged = stagingDirectory.appendingPathComponent(name)
+        if fileManager.fileExists(atPath: staged.path) {
+            try? fileManager.removeItem(at: staged)
+        }
+        try fileManager.copyItem(at: sourceFileURL, to: staged)
+        return (staged, staged, name)
     }
 
     /// Registers the OS completion handler provided to `UIApplicationDelegate` / SwiftUI
@@ -503,6 +637,13 @@ public final class BlazeBackgroundTransferManager: @unchecked Sendable {
         persistCurrentManifest()
     }
 
+    private func persistInsertAsync(_ record: BlazeBackgroundTransferRecord) async {
+        recordsLock.withLock { map in
+            map[record.taskIdentifier] = record
+        }
+        await persistCurrentManifestAsync()
+    }
+
     private func removeRecord(forTaskIdentifier taskIdentifier: Int) -> BlazeBackgroundTransferRecord? {
         let removed = recordsLock.withLock { map in
             map.removeValue(forKey: taskIdentifier)
@@ -519,18 +660,54 @@ public final class BlazeBackgroundTransferManager: @unchecked Sendable {
         let encoder = jsonEncoder
         let dir = storageDirectory
         ioQueue.sync {
-            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-            if let data = try? encoder.encode(snapshot) {
-                try? data.write(to: targetURL, options: [.atomic])
+            Self.writeManifestSnapshot(snapshot, encoder: encoder, directory: dir, targetURL: targetURL)
+        }
+    }
+
+    private func persistCurrentManifestAsync() async {
+        let snapshot = Array(recordsLock.value.values).sorted { $0.createdAt < $1.createdAt }
+        let targetURL = manifestURL
+        let encoder = jsonEncoder
+        let dir = storageDirectory
+        await withCheckedContinuation { continuation in
+            ioQueue.async {
+                Self.writeManifestSnapshot(snapshot, encoder: encoder, directory: dir, targetURL: targetURL)
+                continuation.resume()
             }
         }
     }
 
+    private static func writeManifestSnapshot(
+        _ snapshot: [BlazeBackgroundTransferRecord],
+        encoder: JSONEncoder,
+        directory: URL,
+        targetURL: URL
+    ) {
+        try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        if let data = try? encoder.encode(snapshot) {
+            try? data.write(to: targetURL, options: [.atomic])
+        }
+    }
+
     private func emit(_ event: BlazeBackgroundTransferEvent) {
-        onEventLock.value?(event)
+        let handler = onEventLock.value
+        handler?(event)
         let targets = Array(eventContinuations.value.values)
         for continuation in targets {
             continuation.yield(event)
+        }
+        if targets.isEmpty && handler == nil {
+            switch event {
+            case .downloadCompleted, .uploadCompleted, .failed:
+                pendingTerminalEvents.withLock { queue in
+                    queue.append(event)
+                    if queue.count > Self.maxReplayedTerminalEvents {
+                        queue.removeFirst(queue.count - Self.maxReplayedTerminalEvents)
+                    }
+                }
+            case .progress:
+                break
+            }
         }
     }
 
@@ -577,9 +754,21 @@ public final class BlazeBackgroundTransferManager: @unchecked Sendable {
         )
     }
 
-    fileprivate func handleUploadResponseData(taskIdentifier: Int, data: Data) {
-        uploadBuffersByTaskID.withLock { buffers in
-            buffers[taskIdentifier, default: Data()].append(data)
+    fileprivate func handleUploadResponseData(task: URLSessionDataTask, data: Data) {
+        let taskIdentifier = task.taskIdentifier
+        let overflowed = uploadBuffersByTaskID.withLock { buffers -> Bool in
+            var current = buffers[taskIdentifier] ?? Data()
+            if current.count + data.count > Self.maxUploadResponseBufferBytes {
+                buffers.removeValue(forKey: taskIdentifier)
+                return true
+            }
+            current.append(data)
+            buffers[taskIdentifier] = current
+            return false
+        }
+        if overflowed {
+            uploadOverflowTaskIDs.withLock { _ = $0.insert(taskIdentifier) }
+            task.cancel()
         }
     }
 
@@ -620,12 +809,7 @@ public final class BlazeBackgroundTransferManager: @unchecked Sendable {
         }
 
         do {
-            let parent = destinationURL.deletingLastPathComponent()
-            try fileManager.createDirectory(at: parent, withIntermediateDirectories: true)
-            if fileManager.fileExists(atPath: destinationURL.path) {
-                try fileManager.removeItem(at: destinationURL)
-            }
-            try fileManager.moveItem(at: location, to: destinationURL)
+            try Self.moveDownloadedFile(from: location, to: destinationURL, fileManager: fileManager)
             let completion = BlazeBackgroundTransferCompletion(
                 requestID: requestID,
                 taskIdentifier: taskID,
@@ -642,11 +826,26 @@ public final class BlazeBackgroundTransferManager: @unchecked Sendable {
         }
     }
 
+    private static func moveDownloadedFile(from location: URL, to destinationURL: URL, fileManager: FileManager) throws {
+        let parent = destinationURL.deletingLastPathComponent()
+        try fileManager.createDirectory(at: parent, withIntermediateDirectories: true)
+        if fileManager.fileExists(atPath: destinationURL.path) {
+            _ = try fileManager.replaceItemAt(destinationURL, withItemAt: location)
+        } else {
+            do {
+                try fileManager.moveItem(at: location, to: destinationURL)
+            } catch CocoaError.fileWriteFileExists {
+                _ = try fileManager.replaceItemAt(destinationURL, withItemAt: location)
+            }
+        }
+    }
+
     fileprivate func handleTaskCompleted(task: URLSessionTask, error: (any Error)?) {
         let taskID = task.taskIdentifier
         let record = removeRecord(forTaskIdentifier: taskID)
         let pendingDownload = downloadOutcomesByTaskID.withLock { $0.removeValue(forKey: taskID) }
         let uploadData = uploadBuffersByTaskID.withLock { $0.removeValue(forKey: taskID) }
+        let uploadOverflowed = uploadOverflowTaskIDs.withLock { $0.remove(taskID) != nil }
 
         if let stagingURL = record?.resolvedStagingFileURL(stagingDirectory: stagingDirectory) {
             try? fileManager.removeItem(at: stagingURL)
@@ -655,6 +854,18 @@ public final class BlazeBackgroundTransferManager: @unchecked Sendable {
         let inferredKind: BlazeBackgroundTransferKind = record?.kind
             ?? (task is URLSessionDownloadTask ? .download : .upload)
         let requestID = record?.id ?? UUID()
+
+        if uploadOverflowed {
+            emit(
+                .failed(
+                    requestID: requestID,
+                    taskIdentifier: taskID,
+                    kind: inferredKind,
+                    error: .decodingFailed("Background upload response exceeded limit of \(Self.maxUploadResponseBufferBytes) bytes.")
+                )
+            )
+            return
+        }
 
         if let error {
             emit(
@@ -794,6 +1005,11 @@ public final class BlazeBackgroundTransferManager: @unchecked Sendable {
         private let sensitiveRedirectHeaders: Set<String>
         private let authenticationChallengeHandler: BlazeAuthenticationChallengeHandler?
         private let taintedCrossOriginTaskIDs = BlazeLock<Set<Int>>([])
+        private let challengeQueue = DispatchQueue(
+            label: "com.blaze.background.challenge",
+            qos: .userInitiated,
+            attributes: .concurrent
+        )
 
         private static let defaultSensitiveHeaders: Set<String> = [
             "authorization", "proxy-authorization", "cookie", "x-api-key"
@@ -820,12 +1036,7 @@ public final class BlazeBackgroundTransferManager: @unchecked Sendable {
             didReceive challenge: URLAuthenticationChallenge,
             completionHandler: @escaping @Sendable (URLSession.AuthChallengeDisposition, URLCredential?) -> Void
         ) {
-            if let authenticationChallengeHandler {
-                let (disposition, credential) = authenticationChallengeHandler(challenge)
-                completionHandler(disposition, credential)
-            } else {
-                completionHandler(.performDefaultHandling, nil)
-            }
+            handleChallenge(challenge, completionHandler: completionHandler)
         }
 
         func urlSession(
@@ -834,11 +1045,20 @@ public final class BlazeBackgroundTransferManager: @unchecked Sendable {
             didReceive challenge: URLAuthenticationChallenge,
             completionHandler: @escaping @Sendable (URLSession.AuthChallengeDisposition, URLCredential?) -> Void
         ) {
-            if let authenticationChallengeHandler {
+            handleChallenge(challenge, completionHandler: completionHandler)
+        }
+
+        private func handleChallenge(
+            _ challenge: URLAuthenticationChallenge,
+            completionHandler: @escaping @Sendable (URLSession.AuthChallengeDisposition, URLCredential?) -> Void
+        ) {
+            guard let authenticationChallengeHandler else {
+                completionHandler(.performDefaultHandling, nil)
+                return
+            }
+            challengeQueue.async {
                 let (disposition, credential) = authenticationChallengeHandler(challenge)
                 completionHandler(disposition, credential)
-            } else {
-                completionHandler(.performDefaultHandling, nil)
             }
         }
 
@@ -910,7 +1130,7 @@ public final class BlazeBackgroundTransferManager: @unchecked Sendable {
         }
 
         func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
-            manager?.handleUploadResponseData(taskIdentifier: dataTask.taskIdentifier, data: data)
+            manager?.handleUploadResponseData(task: dataTask, data: data)
         }
 
         func urlSession(

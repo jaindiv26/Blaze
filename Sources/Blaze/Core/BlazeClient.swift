@@ -21,6 +21,7 @@ public final class BlazeClient: @unchecked Sendable {
     internal let requestRegistry: BlazeRequestRegistry
     private let coalescer: BlazeInFlightCoalescer
     private let responseCache: any BlazeAPIResponseCaching
+    private let staleRefreshKeys = BlazeLock<Set<String>>([])
     private var memoryPressureMonitor: BlazeMemoryPressureMonitor?
     private let purgeCountLock = BlazeLock(0)
     internal let jsonDecoder: any BlazeJSONDecoding
@@ -138,6 +139,7 @@ public final class BlazeClient: @unchecked Sendable {
 
         let delegate = BlazeDefaultTrustDelegate(
             redirectPolicy: configuration.redirectPolicy,
+            redirectHandler: configuration.redirectHandler,
             additionalSensitiveRedirectHeaders: configuration.additionalSensitiveRedirectHeaders,
             authenticationChallengeHandler: configuration.authenticationChallengeHandler,
             onBackgroundDownloadCompleted: configuration.onBackgroundDownloadCompleted,
@@ -284,6 +286,21 @@ public final class BlazeClient: @unchecked Sendable {
         )
     }
 
+    /// Async variant of `cURLDescription(for:includeBody:)` that offloads body serialization onto `BlazeRuntimeSupport.offloadCPU`.
+    public func cURLDescriptionAsync<R: BlazeRequest>(
+        for request: R,
+        includeBody: Bool = false
+    ) async throws -> String {
+        let redactedKeys = configuration.redactedQueryParameters
+        let urlRequest = try await BlazeRuntimeSupport.offloadCPU {
+            try self.buildURLRequest(request)
+        }
+        return urlRequest.cURLDescription(
+            redactingQueryKeys: redactedKeys,
+            includeBody: includeBody
+        )
+    }
+
     /// Enqueues a `BlazeRequest` and returns a cancellable `BlazeRequestHandle` with progress stream.
     public func enqueue<R: BlazeRequest>(_ request: R) -> BlazeRequestHandle<R.Response> {
         let options = request.jsonDecodingOptions
@@ -362,13 +379,37 @@ public final class BlazeClient: @unchecked Sendable {
                     if sharedResponse.requestID == requestID {
                         return sharedResponse
                     }
+                    let followerMetric: BlazeAPIMetric?
+                    if await self.metrics.isEnabled, let leaderMetric = sharedResponse.metric {
+                        let cloned = BlazeAPIMetric(
+                            requestID: requestID,
+                            method: leaderMetric.method,
+                            host: leaderMetric.host,
+                            path: leaderMetric.path,
+                            statusCode: leaderMetric.statusCode,
+                            outcome: leaderMetric.outcome,
+                            initTimeMs: leaderMetric.initTimeMs,
+                            networkTimeMs: 0,
+                            backoffWaitTimeMs: 0,
+                            parsingTimeMs: 0,
+                            renderingTimeMs: nil,
+                            isCacheHit: leaderMetric.isCacheHit,
+                            retryCount: 0,
+                            transport: nil,
+                            timestamp: Date()
+                        )
+                        await self.metrics.record(cloned)
+                        followerMetric = cloned
+                    } else {
+                        followerMetric = sharedResponse.metric
+                    }
                     return BlazeResponse(
                         requestID: requestID,
                         value: sharedResponse.value,
                         statusCode: sharedResponse.statusCode,
                         headers: sharedResponse.headers,
                         url: sharedResponse.url,
-                        metric: sharedResponse.metric
+                        metric: followerMetric
                     )
                 }
 
@@ -569,8 +610,14 @@ public final class BlazeClient: @unchecked Sendable {
     private func recordHTTP3FallbackCooldown(forHost host: String?) {
         let cooldown = configuration.http3FallbackCooldown
         guard cooldown > 0, let host = host?.lowercased(), !host.isEmpty else { return }
-        let expiry = ContinuousClock.now + .seconds(cooldown)
-        http3CooldownUntilByHost.withLock { $0[host] = expiry }
+        let now = ContinuousClock.now
+        let expiry = now + .seconds(cooldown)
+        http3CooldownUntilByHost.withLock { map in
+            if map.count >= 64 {
+                map = map.filter { now < $0.value }
+            }
+            map[host] = expiry
+        }
     }
 
     private static func shouldTriggerHTTP3Fallback(_ error: Error) -> Bool {
@@ -603,13 +650,32 @@ public final class BlazeClient: @unchecked Sendable {
         return false
     }
 
+    internal func performWithHTTP3Fallback<T: Sendable>(
+        _ adapted: URLRequest,
+        operation: @escaping @Sendable (URLRequest) async throws -> T
+    ) async throws -> T {
+        do {
+            return try await operation(adapted)
+        } catch {
+            guard adapted.assumesHTTP3Capable,
+                  Self.isRequestIdempotentForHTTP3Fallback(adapted),
+                  Self.shouldTriggerHTTP3Fallback(error) else {
+                throw error
+            }
+            recordHTTP3FallbackCooldown(forHost: adapted.url?.host)
+            var fallbackRequest = adapted
+            fallbackRequest.assumesHTTP3Capable = false
+            return try await operation(fallbackRequest)
+        }
+    }
+
     private func executeDataTaskWithHTTP3Fallback(
         _ adapted: URLRequest,
         priority: BlazeExecutionPriority,
         redirectPolicy: BlazeRedirectPolicy?,
         progressHandler: @escaping @Sendable (BlazeTransferProgress) -> Void
     ) async throws -> (data: Data, response: HTTPURLResponse, metrics: URLSessionTaskMetrics?) {
-        let runAttempt: @Sendable (URLRequest) async throws -> (data: Data, response: HTTPURLResponse, metrics: URLSessionTaskMetrics?) = { request in
+        try await performWithHTTP3Fallback(adapted) { request in
             if let customTransport = self.customTransport {
                 return try await customTransport.executeDataTask(
                     request,
@@ -623,20 +689,6 @@ public final class BlazeClient: @unchecked Sendable {
                 redirectPolicy: redirectPolicy,
                 progressHandler: progressHandler
             )
-        }
-
-        do {
-            return try await runAttempt(adapted)
-        } catch {
-            guard adapted.assumesHTTP3Capable,
-                  Self.isRequestIdempotentForHTTP3Fallback(adapted),
-                  Self.shouldTriggerHTTP3Fallback(error) else {
-                throw error
-            }
-            recordHTTP3FallbackCooldown(forHost: adapted.url?.host)
-            var fallbackRequest = adapted
-            fallbackRequest.assumesHTTP3Capable = false
-            return try await runAttempt(fallbackRequest)
         }
     }
 
@@ -753,7 +805,7 @@ public final class BlazeClient: @unchecked Sendable {
                 case .fileURL, .multipartParts:
                     baseURLRequest = try await BlazeRuntimeSupport.offloadIO { try self.buildURLRequest(request) }
                 default:
-                    baseURLRequest = try buildURLRequest(request)
+                    baseURLRequest = try await BlazeRuntimeSupport.offloadCPU { try self.buildURLRequest(request) }
                 }
             } else {
                 baseURLRequest = try buildURLRequest(request)
@@ -827,44 +879,71 @@ public final class BlazeClient: @unchecked Sendable {
         if let resolvedCacheKey,
            case .returnCacheDataElseLoad(let maxAge) = effectiveCachePolicy,
            let cached = await responseCache.entryAsync(for: resolvedCacheKey),
-           cached.matchesVaryHeaders(incomingHeaders),
-           Self.isCacheEntryFresh(cached, clientMaxAge: maxAge) {
-            do {
-                let decoded = try decodeBody(cached.data, cached.statusCode)
-                let recordedMetric: BlazeAPIMetric?
-                if await metrics.isEnabled {
-                    let endpoint = BlazeRuntimeSupport.targetEndpoint(for: baseURLRequest, fallbackBaseURL: configuration.baseURL)
-                    let cacheMetric = BlazeAPIMetric(
+           cached.matchesVaryHeaders(incomingHeaders) {
+            let isFresh = Self.isCacheEntryFresh(cached, clientMaxAge: maxAge)
+            let isWithinSWR = !isFresh && BlazeHTTPCacheEvaluator.isWithinStaleWhileRevalidateWindow(
+                headers: cached.headers,
+                cachedAt: cached.cachedAt,
+                clientMaxAge: maxAge
+            )
+            if isFresh || isWithinSWR {
+                do {
+                    let decoded: (value: Value, parsingMs: Double)
+                    if cached.data.count >= 4096 {
+                        decoded = try await BlazeRuntimeSupport.offloadCPU {
+                            try decodeBody(cached.data, cached.statusCode)
+                        }
+                    } else {
+                        decoded = try decodeBody(cached.data, cached.statusCode)
+                    }
+                    let recordedMetric: BlazeAPIMetric?
+                    if await metrics.isEnabled {
+                        let endpoint = BlazeRuntimeSupport.targetEndpoint(for: baseURLRequest, fallbackBaseURL: configuration.baseURL)
+                        let cacheMetric = BlazeAPIMetric(
+                            requestID: requestID,
+                            method: request.method,
+                            host: endpoint.host,
+                            path: endpoint.path,
+                            statusCode: cached.statusCode,
+                            outcome: .success,
+                            initTimeMs: initMs,
+                            networkTimeMs: 0,
+                            backoffWaitTimeMs: 0,
+                            parsingTimeMs: decoded.parsingMs,
+                            isCacheHit: true,
+                            retryCount: 0,
+                            transport: nil
+                        )
+                        await metrics.record(cacheMetric)
+                        recordedMetric = cacheMetric
+                    } else {
+                        recordedMetric = nil
+                    }
+                    if isWithinSWR {
+                        scheduleStaleWhileRevalidateRefresh(
+                            request: request,
+                            baseURLRequest: baseURLRequest,
+                            preAdaptedInitialRequest: preAdaptedInitialRequest,
+                            incomingHeaders: incomingHeaders,
+                            cacheKey: resolvedCacheKey,
+                            cachePolicy: effectiveCachePolicy,
+                            priority: priority,
+                            redirectPolicy: requestRedirectPolicy,
+                            decodeBody: decodeBody
+                        )
+                    }
+                    return BlazeResponse(
                         requestID: requestID,
-                        method: request.method,
-                        host: endpoint.host,
-                        path: endpoint.path,
+                        value: decoded.value,
                         statusCode: cached.statusCode,
-                        outcome: .success,
-                        initTimeMs: initMs,
-                        networkTimeMs: 0,
-                        backoffWaitTimeMs: 0,
-                        parsingTimeMs: decoded.parsingMs,
-                        isCacheHit: true,
-                        retryCount: 0,
-                        transport: nil
+                        headers: cached.headers,
+                        url: cached.url,
+                        metric: recordedMetric
                     )
-                    await metrics.record(cacheMetric)
-                    recordedMetric = cacheMetric
-                } else {
-                    recordedMetric = nil
+                } catch {
+                    // Corrupt or schema-mismatched cached payload: evict and fall through to live network fetch.
+                    await responseCache.removeAsync(for: resolvedCacheKey)
                 }
-                return BlazeResponse(
-                    requestID: requestID,
-                    value: decoded.value,
-                    statusCode: cached.statusCode,
-                    headers: cached.headers,
-                    url: cached.url,
-                    metric: recordedMetric
-                )
-            } catch {
-                // Corrupt or schema-mismatched cached payload: evict and fall through to live network fetch.
-                await responseCache.removeAsync(for: resolvedCacheKey)
             }
         }
 
@@ -887,6 +966,46 @@ public final class BlazeClient: @unchecked Sendable {
             },
             decodeBody: decodeBody
         )
+    }
+
+    private func scheduleStaleWhileRevalidateRefresh<R: BlazeRequest, Value: Sendable>(
+        request: R,
+        baseURLRequest: URLRequest,
+        preAdaptedInitialRequest: URLRequest?,
+        incomingHeaders: BlazeHeaders,
+        cacheKey: String,
+        cachePolicy: BlazeAPICachePolicy,
+        priority: BlazeExecutionPriority,
+        redirectPolicy: BlazeRedirectPolicy?,
+        decodeBody: @escaping @Sendable (Data, Int) throws -> (value: Value, parsingMs: Double)
+    ) {
+        let inserted = staleRefreshKeys.withLock { $0.insert(cacheKey).inserted }
+        guard inserted else { return }
+        Task(priority: .utility) { [weak self] in
+            guard let self else { return }
+            defer {
+                self.staleRefreshKeys.withLock { _ = $0.remove(cacheKey) }
+            }
+            _ = try? await self.executePipelineTyped(
+                request: request,
+                baseURLRequest: baseURLRequest,
+                preAdaptedInitialRequest: preAdaptedInitialRequest,
+                incomingHeaders: incomingHeaders,
+                requestID: UUID(),
+                initMs: 0,
+                cacheKey: cacheKey,
+                cachePolicy: cachePolicy,
+                transportCall: { adapted in
+                    try await self.executeDataTaskWithHTTP3Fallback(
+                        adapted,
+                        priority: priority,
+                        redirectPolicy: redirectPolicy,
+                        progressHandler: { _ in }
+                    )
+                },
+                decodeBody: decodeBody
+            )
+        }
     }
 
     internal func executePipeline<R: BlazeRequest>(
@@ -1026,7 +1145,13 @@ public final class BlazeClient: @unchecked Sendable {
                 }
                 let decoded: (value: Value, parsingMs: Double)
                 do {
-                    decoded = try decodeBody(cached.data, cached.statusCode)
+                    if cached.data.count >= 4096 {
+                        decoded = try await BlazeRuntimeSupport.offloadCPU {
+                            try decodeBody(cached.data, cached.statusCode)
+                        }
+                    } else {
+                        decoded = try decodeBody(cached.data, cached.statusCode)
+                    }
                 } catch {
                     if let cacheKey {
                         await responseCache.removeAsync(for: cacheKey)
@@ -1125,13 +1250,27 @@ public final class BlazeClient: @unchecked Sendable {
                     deliveredByteCount: rawData.count
                 )
                 let decompressedData: Data
+                let contentEncoding = result.headers["Content-Encoding"]
                 if configuration.enableBrotliResponseDecompression {
-                    decompressedData = try compressor.decompressIfNeeded(
-                        rawData,
-                        contentEncoding: result.headers["Content-Encoding"],
-                        wasDecodedByTransport: wasDecodedByTransport,
-                        maxDecompressedSize: configuration.maxResponseBodyBytes ?? BlazeBrotliCodec.defaultMaxDecompressedSize
-                    )
+                    let activeCompressor = compressor
+                    let maxDecompressedBytes = configuration.maxResponseBodyBytes ?? BlazeBrotliCodec.defaultMaxDecompressedSize
+                    if !wasDecodedByTransport, contentEncoding != nil, !rawData.isEmpty, rawData.count >= 1024 {
+                        decompressedData = try await BlazeRuntimeSupport.offloadCPU {
+                            try activeCompressor.decompressIfNeeded(
+                                rawData,
+                                contentEncoding: contentEncoding,
+                                wasDecodedByTransport: wasDecodedByTransport,
+                                maxDecompressedSize: maxDecompressedBytes
+                            )
+                        }
+                    } else {
+                        decompressedData = try activeCompressor.decompressIfNeeded(
+                            rawData,
+                            contentEncoding: contentEncoding,
+                            wasDecodedByTransport: wasDecodedByTransport,
+                            maxDecompressedSize: maxDecompressedBytes
+                        )
+                    }
                     if let maxBytes = configuration.maxResponseBodyBytes, decompressedData.count > maxBytes {
                         throw BlazeError.decodingFailed("Decompressed response body exceeded limit of \(maxBytes) bytes.")
                     }
@@ -1166,7 +1305,15 @@ public final class BlazeClient: @unchecked Sendable {
                     )
                 }
 
-                let decoded = try decodeBody(decompressedData, result.statusCode)
+                let decoded: (value: Value, parsingMs: Double)
+                if decompressedData.count >= 4096 {
+                    let statusCode = result.statusCode
+                    decoded = try await BlazeRuntimeSupport.offloadCPU {
+                        try decodeBody(decompressedData, statusCode)
+                    }
+                } else {
+                    decoded = try decodeBody(decompressedData, result.statusCode)
+                }
 
                 let metric = await executor.recordSuccess(
                     requestID: requestID,
@@ -1304,9 +1451,14 @@ public final class BlazeClient: @unchecked Sendable {
         let lastTx = metrics.transactionMetrics.last { $0.resourceFetchType == .networkLoad }
             ?? metrics.transactionMetrics.last
         guard let tx = lastTx else { return false }
-        return tx.networkProtocolName != nil &&
-            tx.countOfResponseBodyBytesReceived > 0 &&
-            tx.countOfResponseBodyBytesAfterDecoding > 0 &&
+        guard tx.networkProtocolName != nil,
+              tx.countOfResponseBodyBytesReceived > 0 else {
+            return false
+        }
+        if tx.countOfResponseBodyBytesAfterDecoding == 0 && deliveredByteCount == 0 {
+            return true
+        }
+        return tx.countOfResponseBodyBytesAfterDecoding > 0 &&
             tx.countOfResponseBodyBytesAfterDecoding != tx.countOfResponseBodyBytesReceived &&
             tx.countOfResponseBodyBytesAfterDecoding == Int64(deliveredByteCount)
     }

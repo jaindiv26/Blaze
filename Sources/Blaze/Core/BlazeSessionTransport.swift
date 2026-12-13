@@ -5,13 +5,17 @@ import Security
 /// Challenge handler hook invoked on `URLSession` authentication / TLS trust challenges.
 public typealias BlazeAuthenticationChallengeHandler = @Sendable (URLAuthenticationChallenge) -> (URLSession.AuthChallengeDisposition, URLCredential?)
 
+/// Custom HTTP redirect decision hook invoked after Blaze's cross-origin header sanitization.
+/// Return the `URLRequest` to follow (possibly modified), or `nil` to refuse the redirect.
+public typealias BlazeRedirectHandler = @Sendable (_ response: HTTPURLResponse, _ proposedRequest: URLRequest) -> URLRequest?
+
 /// Opt-in SHA-256 certificate & SPKI pinning helper for `URLSession` server-trust challenges.
 ///
 /// Enforces OS trust chain validation (`SecTrustEvaluateWithError`) first (with optional OCSP/CRL revocation),
 /// then verifies that the server leaf or intermediate chain matches a pinned Base64-encoded SHA-256 hash.
 /// Supports RSA, ECDSA (P-256/P-384/P-521), Ed25519 (and arbitrary X.509 SPKI via DER extraction),
 /// wildcard hosts (`*.example.com`), leaf/chain certificate pinning modes, monotonic uptime expiration,
-/// fail-closed host enforcement, and emergency kill switch.
+/// fail-closed host & expiration enforcement, and emergency kill switch.
 public struct BlazeCertificatePinning: Sendable, Equatable {
     public enum PinningMode: Sendable, Equatable {
         /// Validates the Base64-encoded SHA-256 hash of `SubjectPublicKeyInfo` (recommended for key rotation).
@@ -22,6 +26,20 @@ public struct BlazeCertificatePinning: Sendable, Equatable {
         case both
     }
 
+    public enum PinningScope: Sendable, Equatable {
+        /// Matches pinned hashes against any certificate in the verified trust chain (leaf, intermediate, or root).
+        case anyCertificateInChain
+        /// Matches pinned hashes strictly against the server leaf certificate (`chain.first`).
+        case leafOnly
+    }
+
+    public enum PinExpirationBehavior: Sendable, Equatable {
+        /// Falls back to OS trust evaluation once the pin's `expirationDate` passes (avoids bricking old app builds).
+        case performDefaultHandling
+        /// Cancels TLS handshakes fail-closed once the pin's `expirationDate` passes.
+        case failClosed
+    }
+
     public let spkiSHA256Pins: Set<String>
     public let pinnedHosts: Set<String>
     public let expirationDate: Date?
@@ -30,6 +48,8 @@ public struct BlazeCertificatePinning: Sendable, Equatable {
     public let allHostsMustBeEvaluated: Bool
     public let enforceMonotonicExpiration: Bool
     public let enforceRevocationCheck: Bool
+    public let pinningScope: PinningScope
+    public let expirationBehavior: PinExpirationBehavior
     private let monotonicDeadlineUptime: TimeInterval?
 
     public init(
@@ -46,7 +66,9 @@ public struct BlazeCertificatePinning: Sendable, Equatable {
             pinningMode: .spki,
             allHostsMustBeEvaluated: false,
             enforceMonotonicExpiration: false,
-            enforceRevocationCheck: false
+            enforceRevocationCheck: false,
+            pinningScope: .anyCertificateInChain,
+            expirationBehavior: .performDefaultHandling
         )
     }
 
@@ -58,7 +80,9 @@ public struct BlazeCertificatePinning: Sendable, Equatable {
         pinningMode: PinningMode = .spki,
         allHostsMustBeEvaluated: Bool = false,
         enforceMonotonicExpiration: Bool = false,
-        enforceRevocationCheck: Bool = false
+        enforceRevocationCheck: Bool = false,
+        pinningScope: PinningScope = .anyCertificateInChain,
+        expirationBehavior: PinExpirationBehavior = .performDefaultHandling
     ) {
         self.spkiSHA256Pins = spkiSHA256Pins
         self.pinnedHosts = Set(pinnedHosts.map { $0.lowercased() }.filter { !$0.isEmpty })
@@ -68,6 +92,8 @@ public struct BlazeCertificatePinning: Sendable, Equatable {
         self.allHostsMustBeEvaluated = allHostsMustBeEvaluated
         self.enforceMonotonicExpiration = enforceMonotonicExpiration
         self.enforceRevocationCheck = enforceRevocationCheck
+        self.pinningScope = pinningScope
+        self.expirationBehavior = expirationBehavior
         if enforceMonotonicExpiration, let expirationDate {
             let delta = expirationDate.timeIntervalSinceNow
             self.monotonicDeadlineUptime = ProcessInfo.processInfo.systemUptime + delta
@@ -116,10 +142,14 @@ public struct BlazeCertificatePinning: Sendable, Equatable {
             return allHostsMustBeEvaluated ? (.cancelAuthenticationChallenge, nil) : (.performDefaultHandling, nil)
         }
         if let monotonicDeadlineUptime, currentUptime >= monotonicDeadlineUptime {
-            return (.performDefaultHandling, nil)
+            return expirationBehavior == .failClosed
+                ? (.cancelAuthenticationChallenge, nil)
+                : (.performDefaultHandling, nil)
         }
         if let expirationDate, now >= expirationDate {
-            return (.performDefaultHandling, nil)
+            return expirationBehavior == .failClosed
+                ? (.cancelAuthenticationChallenge, nil)
+                : (.performDefaultHandling, nil)
         }
         if !pinnedHosts.isEmpty && !matchesPinnedHost(host) {
             return allHostsMustBeEvaluated ? (.cancelAuthenticationChallenge, nil) : (.performDefaultHandling, nil)
@@ -140,7 +170,15 @@ public struct BlazeCertificatePinning: Sendable, Equatable {
             return (.cancelAuthenticationChallenge, nil)
         }
 
-        for certificate in chain {
+        let certificatesToEvaluate: ArraySlice<SecCertificate>
+        switch pinningScope {
+        case .anyCertificateInChain:
+            certificatesToEvaluate = chain[...]
+        case .leafOnly:
+            certificatesToEvaluate = chain.prefix(1)
+        }
+
+        for certificate in certificatesToEvaluate {
             switch pinningMode {
             case .spki:
                 if let pin = Self.spkiSHA256Base64(for: certificate),
@@ -422,6 +460,12 @@ internal final class BlazeDefaultTrustDelegate: NSObject, URLSessionDelegate, UR
         "x-api-key"
     ]
 
+    private static let challengeQueue = DispatchQueue(
+        label: "com.blaze.session.challenge",
+        qos: .userInitiated,
+        attributes: .concurrent
+    )
+
     final class StreamRegistration: @unchecked Sendable {
         let continuation: AsyncThrowingStream<Data, Error>.Continuation
         let requiredContentTypePrefix: String?
@@ -431,6 +475,7 @@ internal final class BlazeDefaultTrustDelegate: NSObject, URLSessionDelegate, UR
         let maxBodyBytes: Int?
         var receivedBytes: Int = 0
         let onResponse: (@Sendable (HTTPURLResponse) -> Void)?
+        let onMetrics: (@Sendable (BlazeTransportMetrics?) -> Void)?
         var errorResponse: HTTPURLResponse?
         var errorBuffer: Data?
 
@@ -441,7 +486,8 @@ internal final class BlazeDefaultTrustDelegate: NSObject, URLSessionDelegate, UR
             acceptableContentTypes: Set<String>? = nil,
             captureBackendErrorBody: Bool = false,
             maxBodyBytes: Int? = nil,
-            onResponse: (@Sendable (HTTPURLResponse) -> Void)?
+            onResponse: (@Sendable (HTTPURLResponse) -> Void)?,
+            onMetrics: (@Sendable (BlazeTransportMetrics?) -> Void)? = nil
         ) {
             self.continuation = continuation
             self.requiredContentTypePrefix = requiredContentTypePrefix
@@ -450,6 +496,7 @@ internal final class BlazeDefaultTrustDelegate: NSObject, URLSessionDelegate, UR
             self.captureBackendErrorBody = captureBackendErrorBody
             self.maxBodyBytes = maxBodyBytes
             self.onResponse = onResponse
+            self.onMetrics = onMetrics
         }
     }
 
@@ -486,6 +533,7 @@ internal final class BlazeDefaultTrustDelegate: NSObject, URLSessionDelegate, UR
         let destinationURL: URL
         let progress: @Sendable (BlazeTransferProgress) -> Void
         var pendingResult: Result<BlazeDownloadResult, Error>?
+        private let moveLock = BlazeLock<Bool>(false) // stores `isCancelled`
         private let continuationLock: BlazeLock<CheckedContinuation<BlazeDownloadResult, Error>?>
 
         init(
@@ -498,6 +546,23 @@ internal final class BlazeDefaultTrustDelegate: NSObject, URLSessionDelegate, UR
             self.destinationURL = destinationURL
             self.progress = progress
             self.continuationLock = BlazeLock(continuation)
+        }
+
+        /// Executes `work` only if the download has not already been cancelled, synchronizing file
+        /// placement atomically against cancellation so `destinationURL` is never overwritten post-cancel.
+        func performMoveIfNotCancelled(_ work: () -> Result<BlazeDownloadResult, Error>) {
+            moveLock.withLock { isCancelled in
+                guard !isCancelled else { return }
+                pendingResult = work()
+            }
+        }
+
+        @discardableResult
+        func cancelAndResume() -> Bool {
+            moveLock.withLock { isCancelled in
+                isCancelled = true
+            }
+            return resume(with: .failure(BlazeError.cancelled))
         }
 
         @discardableResult
@@ -526,6 +591,7 @@ internal final class BlazeDefaultTrustDelegate: NSObject, URLSessionDelegate, UR
     }
 
     private let redirectPolicy: BlazeRedirectPolicy
+    private let redirectHandler: BlazeRedirectHandler?
     private let sensitiveRedirectHeaders: Set<String>
     private let authenticationChallengeHandler: BlazeAuthenticationChallengeHandler?
     private let onBackgroundDownloadCompleted: (@Sendable (BlazeDownloadResult) -> Void)?
@@ -535,12 +601,14 @@ internal final class BlazeDefaultTrustDelegate: NSObject, URLSessionDelegate, UR
 
     init(
         redirectPolicy: BlazeRedirectPolicy = .followAll,
+        redirectHandler: BlazeRedirectHandler? = nil,
         additionalSensitiveRedirectHeaders: Set<String> = [],
         authenticationChallengeHandler: BlazeAuthenticationChallengeHandler? = nil,
         onBackgroundDownloadCompleted: (@Sendable (BlazeDownloadResult) -> Void)? = nil,
         captureBackendErrorBody: Bool = false
     ) {
         self.redirectPolicy = redirectPolicy
+        self.redirectHandler = redirectHandler
         self.sensitiveRedirectHeaders = Self.defaultSensitiveRedirectHeaders.union(
             additionalSensitiveRedirectHeaders.map { $0.lowercased() }
         )
@@ -620,6 +688,7 @@ internal final class BlazeDefaultTrustDelegate: NSObject, URLSessionDelegate, UR
         captureBackendErrorBody: Bool = false,
         maxBodyBytes: Int? = nil,
         onResponse: (@Sendable (HTTPURLResponse) -> Void)? = nil,
+        onMetrics: (@Sendable (BlazeTransportMetrics?) -> Void)? = nil,
         continuation: AsyncThrowingStream<Data, Error>.Continuation
     ) {
         tasksLock.withLock { map in
@@ -632,7 +701,8 @@ internal final class BlazeDefaultTrustDelegate: NSObject, URLSessionDelegate, UR
                 acceptableContentTypes: acceptableContentTypes.map { Set($0.map { $0.lowercased() }) },
                 captureBackendErrorBody: captureBackendErrorBody,
                 maxBodyBytes: maxBodyBytes,
-                onResponse: onResponse
+                onResponse: onResponse,
+                onMetrics: onMetrics
             )
             map[identifier] = entry
         }
@@ -685,8 +755,10 @@ internal final class BlazeDefaultTrustDelegate: NSObject, URLSessionDelegate, UR
         completionHandler: @escaping @Sendable (URLSession.AuthChallengeDisposition, URLCredential?) -> Void
     ) {
         if let authenticationChallengeHandler {
-            let (disposition, credential) = authenticationChallengeHandler(challenge)
-            completionHandler(disposition, credential)
+            Self.challengeQueue.async {
+                let (disposition, credential) = authenticationChallengeHandler(challenge)
+                completionHandler(disposition, credential)
+            }
         } else {
             completionHandler(.performDefaultHandling, nil)
         }
@@ -764,10 +836,11 @@ internal final class BlazeDefaultTrustDelegate: NSObject, URLSessionDelegate, UR
             return (policy, tainted)
         }
 
+        let resolvedRequest: URLRequest?
         switch effectivePolicy {
         case .followAll:
             if sameOrigin && !isTainted {
-                completionHandler(request)
+                resolvedRequest = request
             } else {
                 var sanitized = request
                 if let fields = sanitized.allHTTPHeaderFields {
@@ -781,12 +854,22 @@ internal final class BlazeDefaultTrustDelegate: NSObject, URLSessionDelegate, UR
                     sanitized.setValue(nil, forHTTPHeaderField: "Content-Length")
                     sanitized.setValue(nil, forHTTPHeaderField: "Content-Type")
                 }
-                completionHandler(sanitized)
+                resolvedRequest = sanitized
             }
         case .deny:
-            completionHandler(nil)
+            resolvedRequest = nil
         case .followSameHostOnly:
-            completionHandler((sameOrigin && !isTainted) ? request : nil)
+            resolvedRequest = (sameOrigin && !isTainted) ? request : nil
+        }
+
+        if let redirectHandler {
+            guard let candidate = resolvedRequest else {
+                completionHandler(nil)
+                return
+            }
+            completionHandler(redirectHandler(response, candidate))
+        } else {
+            completionHandler(resolvedRequest)
         }
     }
 
@@ -1038,47 +1121,51 @@ internal final class BlazeDefaultTrustDelegate: NSObject, URLSessionDelegate, UR
         }
 
         guard let httpResponse = downloadTask.response as? HTTPURLResponse else {
-            registration.pendingResult = .failure(BlazeError.invalidResponse)
+            registration.performMoveIfNotCancelled { .failure(BlazeError.invalidResponse) }
             return
         }
 
         let responseHeaders = BlazeHeaderExtractor.extract(from: httpResponse)
         guard (200..<300).contains(httpResponse.statusCode) else {
-            let bodyData: Data?
-            if captureBackendErrorBody,
-               let handle = try? FileHandle(forReadingFrom: location) {
-                defer { try? handle.close() }
-                bodyData = try? handle.read(upToCount: Self.maxDownloadErrorBodyBytes)
-            } else {
-                bodyData = nil
-            }
-            registration.pendingResult = .failure(
-                BlazeError.backendFailure(
-                    statusCode: httpResponse.statusCode,
-                    headers: responseHeaders,
-                    bodyData: bodyData
+            registration.performMoveIfNotCancelled {
+                let bodyData: Data?
+                if captureBackendErrorBody,
+                   let handle = try? FileHandle(forReadingFrom: location) {
+                    defer { try? handle.close() }
+                    bodyData = try? handle.read(upToCount: Self.maxDownloadErrorBodyBytes)
+                } else {
+                    bodyData = nil
+                }
+                return .failure(
+                    BlazeError.backendFailure(
+                        statusCode: httpResponse.statusCode,
+                        headers: responseHeaders,
+                        bodyData: bodyData
+                    )
                 )
-            )
+            }
             return
         }
 
-        do {
-            try Self.moveDownloadedFile(from: location, to: registration.destinationURL)
-            registration.pendingResult = .success(
-                BlazeDownloadResult(
-                    requestID: registration.requestID,
-                    fileURL: registration.destinationURL,
-                    statusCode: httpResponse.statusCode,
-                    headers: responseHeaders,
-                    sourceURL: httpResponse.url
+        registration.performMoveIfNotCancelled {
+            do {
+                try Self.moveDownloadedFile(from: location, to: registration.destinationURL)
+                return .success(
+                    BlazeDownloadResult(
+                        requestID: registration.requestID,
+                        fileURL: registration.destinationURL,
+                        statusCode: httpResponse.statusCode,
+                        headers: responseHeaders,
+                        sourceURL: httpResponse.url
+                    )
                 )
-            )
-        } catch {
-            registration.pendingResult = .failure(BlazeError.classify(error))
+            } catch {
+                return .failure(BlazeError.classify(error))
+            }
         }
     }
 
-    private static func moveDownloadedFile(from location: URL, to destinationURL: URL) throws {
+    internal static func moveDownloadedFile(from location: URL, to destinationURL: URL) throws {
         let fm = FileManager.default
         let parent = destinationURL.deletingLastPathComponent()
         try fm.createDirectory(at: parent, withIntermediateDirectories: true)
@@ -1129,6 +1216,7 @@ internal final class BlazeDefaultTrustDelegate: NSObject, URLSessionDelegate, UR
         }
 
         if let streamReg = entry.streamReg {
+            streamReg.onMetrics?(metrics.map { BlazeTransportMetrics.from($0) })
             if let errorResponse = streamReg.errorResponse {
                 let headers = BlazeHeaderExtractor.extract(from: errorResponse)
                 streamReg.continuation.finish(
