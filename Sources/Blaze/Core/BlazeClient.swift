@@ -136,6 +136,7 @@ public final class BlazeClient: @unchecked Sendable {
         if let protocolClasses = configuration.protocolClasses {
             sessionConfig.protocolClasses = protocolClasses
         }
+        configuration.urlSessionConfigurationModifier?(sessionConfig)
 
         let delegate = BlazeDefaultTrustDelegate(
             redirectPolicy: configuration.redirectPolicy,
@@ -372,6 +373,7 @@ public final class BlazeClient: @unchecked Sendable {
                             priority: priority,
                             preparedBaseRequest: prepared.baseURLRequest,
                             preparedAdaptedRequest: prepared.adaptedRequest,
+                            shouldRecordMetric: { !cancelToken.isCancelled },
                             progressHandler: coalescedProgress,
                             decodeBody: decodeBody
                         )
@@ -389,13 +391,13 @@ public final class BlazeClient: @unchecked Sendable {
                             statusCode: leaderMetric.statusCode,
                             outcome: leaderMetric.outcome,
                             initTimeMs: leaderMetric.initTimeMs,
-                            networkTimeMs: 0,
-                            backoffWaitTimeMs: 0,
-                            parsingTimeMs: 0,
+                            networkTimeMs: leaderMetric.networkTimeMs,
+                            backoffWaitTimeMs: leaderMetric.backoffWaitTimeMs,
+                            parsingTimeMs: leaderMetric.parsingTimeMs,
                             renderingTimeMs: nil,
                             isCacheHit: leaderMetric.isCacheHit,
-                            retryCount: 0,
-                            transport: nil,
+                            retryCount: leaderMetric.retryCount,
+                            transport: leaderMetric.transport,
                             timestamp: Date()
                         )
                         await self.metrics.record(cloned)
@@ -747,10 +749,23 @@ public final class BlazeClient: @unchecked Sendable {
     ) -> String {
         let mergedHeaders = effectiveHeaders ?? configuration.commonHeaders.merging(request.headers)
         let ignored = configuration.cacheIgnoredHeaders
-        let headerPart = mergedHeaders.sortedPairs
-            .filter { !ignored.contains($0.name.lowercased()) }
-            .map { "\($0.name.lowercased())=\($0.value)" }
-            .joined(separator: ";")
+        let pairs = mergedHeaders.sortedPairs
+        var headerPart = ""
+        if !pairs.isEmpty {
+            headerPart.reserveCapacity(pairs.count * 24)
+            var isFirst = true
+            for pair in pairs {
+                let lowerName = pair.name.lowercased()
+                guard !ignored.contains(lowerName) else { continue }
+                if !isFirst {
+                    headerPart.append(";")
+                }
+                isFirst = false
+                headerPart.append(lowerName)
+                headerPart.append("=")
+                headerPart.append(pair.value)
+            }
+        }
         let responseTypeName = String(reflecting: R.Response.self)
         let scope = request.cacheScope ?? ""
         return "\(request.method.rawValue)|\(resolvedURL.absoluteString)|\(responseTypeName)|\(scope)|\(headerPart)"
@@ -784,6 +799,7 @@ public final class BlazeClient: @unchecked Sendable {
         priority: BlazeExecutionPriority,
         preparedBaseRequest: URLRequest? = nil,
         preparedAdaptedRequest: URLRequest? = nil,
+        shouldRecordMetric: @escaping @Sendable () -> Bool = { true },
         progressHandler: @escaping @Sendable (BlazeTransferProgress) -> Void,
         decodeBody: @escaping @Sendable (Data, Int) throws -> (value: Value, parsingMs: Double)
     ) async throws -> BlazeResponse<Value> {
@@ -868,7 +884,8 @@ public final class BlazeClient: @unchecked Sendable {
                 host: fallbackEndpoint.host,
                 path: request.path,
                 method: request.method,
-                additionalInterceptors: request.interceptors
+                additionalInterceptors: request.interceptors,
+                shouldRecordMetric: shouldRecordMetric()
             )
             throw classified
         }
@@ -914,7 +931,9 @@ public final class BlazeClient: @unchecked Sendable {
                             retryCount: 0,
                             transport: nil
                         )
-                        await metrics.record(cacheMetric)
+                        if shouldRecordMetric() {
+                            await metrics.record(cacheMetric)
+                        }
                         recordedMetric = cacheMetric
                     } else {
                         recordedMetric = nil
@@ -956,6 +975,7 @@ public final class BlazeClient: @unchecked Sendable {
             initMs: initMs,
             cacheKey: resolvedCacheKey,
             cachePolicy: effectiveCachePolicy,
+            shouldRecordMetric: shouldRecordMetric,
             transportCall: { adapted in
                 try await self.executeDataTaskWithHTTP3Fallback(
                     adapted,
@@ -1052,6 +1072,7 @@ public final class BlazeClient: @unchecked Sendable {
         cacheKey: String?,
         cachePolicy: BlazeAPICachePolicy,
         allow304Override: Bool? = nil,
+        shouldRecordMetric: @escaping @Sendable () -> Bool = { true },
         transportCall: @escaping @Sendable (URLRequest) async throws -> (data: Data, response: HTTPURLResponse, metrics: URLSessionTaskMetrics?),
         decodeBody: @escaping @Sendable (Data, Int) throws -> (value: Value, parsingMs: Double)
     ) async throws -> BlazeResponse<Value> {
@@ -1126,7 +1147,8 @@ public final class BlazeClient: @unchecked Sendable {
                 host: failure.host,
                 path: failure.path,
                 method: request.method,
-                additionalInterceptors: request.interceptors
+                additionalInterceptors: request.interceptors,
+                shouldRecordMetric: shouldRecordMetric()
             )
             throw failure.error
         } catch {
@@ -1173,6 +1195,7 @@ public final class BlazeClient: @unchecked Sendable {
                         cacheKey: cacheKey,
                         cachePolicy: cachePolicy,
                         allow304Override: false,
+                        shouldRecordMetric: shouldRecordMetric,
                         transportCall: transportCall,
                         decodeBody: decodeBody
                     )
@@ -1219,7 +1242,8 @@ public final class BlazeClient: @unchecked Sendable {
                     retryCount: result.retryCount,
                     transport: result.transport,
                     context: result.lastContext,
-                    additionalInterceptors: request.interceptors
+                    additionalInterceptors: request.interceptors,
+                    shouldRecordMetric: shouldRecordMetric()
                 )
                 return BlazeResponse(
                     requestID: requestID,
@@ -1328,7 +1352,8 @@ public final class BlazeClient: @unchecked Sendable {
                     retryCount: result.retryCount,
                     transport: result.transport,
                     context: result.lastContext,
-                    additionalInterceptors: request.interceptors
+                    additionalInterceptors: request.interceptors,
+                    shouldRecordMetric: shouldRecordMetric()
                 )
 
                 return BlazeResponse(
@@ -1356,7 +1381,8 @@ public final class BlazeClient: @unchecked Sendable {
                 host: host,
                 path: path,
                 method: request.method,
-                additionalInterceptors: request.interceptors
+                additionalInterceptors: request.interceptors,
+                shouldRecordMetric: shouldRecordMetric()
             )
             throw classified
         }

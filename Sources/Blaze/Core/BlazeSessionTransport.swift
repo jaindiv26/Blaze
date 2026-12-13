@@ -138,7 +138,10 @@ public struct BlazeCertificatePinning: Sendable, Equatable {
         now: Date = Date(),
         currentUptime: TimeInterval = ProcessInfo.processInfo.systemUptime
     ) -> (URLSession.AuthChallengeDisposition, URLCredential?) {
-        guard isEnabled, !spkiSHA256Pins.isEmpty else {
+        guard isEnabled else {
+            return (.performDefaultHandling, nil)
+        }
+        guard !spkiSHA256Pins.isEmpty else {
             return allHostsMustBeEvaluated ? (.cancelAuthenticationChallenge, nil) : (.performDefaultHandling, nil)
         }
         if let monotonicDeadlineUptime, currentUptime >= monotonicDeadlineUptime {
@@ -529,12 +532,27 @@ internal final class BlazeDefaultTrustDelegate: NSObject, URLSessionDelegate, UR
     }
 
     final class DownloadRegistration: @unchecked Sendable {
+        private enum MoveState {
+            case idle
+            case moving
+            case completed(Result<BlazeDownloadResult, Error>)
+            case cancelled
+        }
+
         let requestID: UUID
         let destinationURL: URL
         let progress: @Sendable (BlazeTransferProgress) -> Void
-        var pendingResult: Result<BlazeDownloadResult, Error>?
-        private let moveLock = BlazeLock<Bool>(false) // stores `isCancelled`
+        private let moveLock = BlazeLock<MoveState>(.idle)
         private let continuationLock: BlazeLock<CheckedContinuation<BlazeDownloadResult, Error>?>
+
+        var pendingResult: Result<BlazeDownloadResult, Error>? {
+            moveLock.withLock { state in
+                if case .completed(let result) = state {
+                    return result
+                }
+                return nil
+            }
+        }
 
         init(
             requestID: UUID,
@@ -548,19 +566,36 @@ internal final class BlazeDefaultTrustDelegate: NSObject, URLSessionDelegate, UR
             self.continuationLock = BlazeLock(continuation)
         }
 
-        /// Executes `work` only if the download has not already been cancelled, synchronizing file
-        /// placement atomically against cancellation so `destinationURL` is never overwritten post-cancel.
+        /// Executes `work` only if the download has not already been cancelled, without holding
+        /// the spinlock across blocking filesystem I/O, and discards the output if cancelled mid-move.
         func performMoveIfNotCancelled(_ work: () -> Result<BlazeDownloadResult, Error>) {
-            moveLock.withLock { isCancelled in
-                guard !isCancelled else { return }
-                pendingResult = work()
+            let shouldProceed = moveLock.withLock { state -> Bool in
+                guard case .idle = state else { return false }
+                state = .moving
+                return true
+            }
+            guard shouldProceed else { return }
+
+            let outcome = work()
+
+            let cancelledDuringWork = moveLock.withLock { state -> Bool in
+                if case .cancelled = state {
+                    return true
+                }
+                state = .completed(outcome)
+                return false
+            }
+            if cancelledDuringWork {
+                if case .success(let res) = outcome {
+                    try? FileManager.default.removeItem(at: res.fileURL)
+                }
             }
         }
 
         @discardableResult
         func cancelAndResume() -> Bool {
-            moveLock.withLock { isCancelled in
-                isCancelled = true
+            moveLock.withLock { state in
+                state = .cancelled
             }
             return resume(with: .failure(BlazeError.cancelled))
         }
@@ -708,8 +743,9 @@ internal final class BlazeDefaultTrustDelegate: NSObject, URLSessionDelegate, UR
         }
     }
 
-    func removeStream(forTaskIdentifier identifier: Int) {
-        tasksLock.withLock { _ = $0.removeValue(forKey: identifier) }
+    @discardableResult
+    func removeStream(forTaskIdentifier identifier: Int) -> StreamRegistration? {
+        tasksLock.withLock { $0.removeValue(forKey: identifier)?.streamReg }
     }
 
     func registerUpload(
@@ -1261,6 +1297,40 @@ internal final class BlazeDefaultTrustDelegate: NSObject, URLSessionDelegate, UR
     }
 
     func urlSessionDidFinishEvents(forBackgroundURLSession session: URLSession) {
+        let handler = backgroundHandlerLock.withLock { current -> (@Sendable () -> Void)? in
+            let copy = current
+            current = nil
+            return copy
+        }
+        if let handler {
+            DispatchQueue.main.async {
+                handler()
+            }
+        }
+    }
+
+    func urlSession(_ session: URLSession, didBecomeInvalidWithError error: (any Error)?) {
+        let entries = tasksLock.withLock { map -> [TaskEntry] in
+            let copy = Array(map.values)
+            map.removeAll()
+            return copy
+        }
+        let terminalError = error.map { BlazeError.classify($0) } ?? BlazeError.cancelled
+        for entry in entries {
+            if let dataReg = entry.dataReg {
+                dataReg.resume(with: .failure(terminalError))
+            } else if let uploadReg = entry.uploadReg {
+                uploadReg.resume(with: .failure(terminalError))
+            } else if let streamReg = entry.streamReg {
+                streamReg.continuation.finish(throwing: terminalError)
+            } else if let downloadReg = entry.downloadReg {
+                if error != nil {
+                    downloadReg.resume(with: .failure(terminalError))
+                } else {
+                    downloadReg.cancelAndResume()
+                }
+            }
+        }
         let handler = backgroundHandlerLock.withLock { current -> (@Sendable () -> Void)? in
             let copy = current
             current = nil

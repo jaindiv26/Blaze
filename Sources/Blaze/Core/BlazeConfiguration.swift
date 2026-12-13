@@ -103,6 +103,8 @@ public struct BlazeConfiguration: BlazeClientConfiguring, Sendable {
     public var httpMaximumConnectionsPerHost: Int
     /// Custom `URLProtocol` classes (e.g., for offline mocking & tests).
     public var protocolClasses: [AnyClass]?
+    /// Optional escape hatch invoked on the configured `URLSessionConfiguration` immediately before `URLSession` creation.
+    public var urlSessionConfigurationModifier: (@Sendable (URLSessionConfiguration) -> Void)?
     /// Asynchronous request adapters invoked before every attempt (e.g., Bearer injection).
     public var requestAdapters: [any BlazeRequestAdapter]
     /// Optional single-flight auth/credential refresh handler on `401` responses.
@@ -213,6 +215,7 @@ public struct BlazeConfiguration: BlazeClientConfiguring, Sendable {
         allowsCellularAccess: Bool = true,
         httpMaximumConnectionsPerHost: Int = 6,
         protocolClasses: [AnyClass]? = nil,
+        urlSessionConfigurationModifier: (@Sendable (URLSessionConfiguration) -> Void)? = nil,
         requestAdapters: [any BlazeRequestAdapter] = [],
         authRefreshHandler: (any BlazeAuthRefreshHandler)? = nil,
         sharedAuthCoordinator: BlazeAuthRefreshCoordinator? = nil,
@@ -272,6 +275,7 @@ public struct BlazeConfiguration: BlazeClientConfiguring, Sendable {
         self.allowsCellularAccess = allowsCellularAccess
         self.httpMaximumConnectionsPerHost = max(1, httpMaximumConnectionsPerHost)
         self.protocolClasses = protocolClasses
+        self.urlSessionConfigurationModifier = urlSessionConfigurationModifier
         self.requestAdapters = requestAdapters
         self.authRefreshHandler = authRefreshHandler
         self.sharedAuthCoordinator = sharedAuthCoordinator

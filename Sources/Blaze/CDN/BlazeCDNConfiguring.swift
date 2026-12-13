@@ -20,6 +20,7 @@ public protocol BlazeCDNBaseConfiguring: Sendable {
     var authenticationChallengeHandler: BlazeAuthenticationChallengeHandler? { get }
     var defaultExecutionPriority: BlazeExecutionPriority { get }
     var protocolClasses: [AnyClass]? { get }
+    var urlSessionConfigurationModifier: (@Sendable (URLSessionConfiguration) -> Void)? { get }
     var sslPinningEnabled: Bool { get }
 }
 
@@ -39,6 +40,7 @@ public extension BlazeCDNBaseConfiguring {
     var authenticationChallengeHandler: BlazeAuthenticationChallengeHandler? { nil }
     var defaultExecutionPriority: BlazeExecutionPriority { .utility }
     var protocolClasses: [AnyClass]? { nil }
+    var urlSessionConfigurationModifier: (@Sendable (URLSessionConfiguration) -> Void)? { nil }
     var sslPinningEnabled: Bool { false }
 }
 

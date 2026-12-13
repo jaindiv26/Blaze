@@ -329,36 +329,119 @@ internal struct BlazeResilientExecutor: Sendable {
         }
     }
 
-    private final class DeadlineTimerBox: @unchecked Sendable {
-        private let workItem: DispatchWorkItem
-
-        init(_ block: @escaping @Sendable () -> Void) {
-            self.workItem = DispatchWorkItem(block: block)
+    private final class DeadlineCoordinator<Output: Sendable>: @unchecked Sendable {
+        private enum Lock2Decision {
+            case schedule
+            case alreadyResolved
+            case cancelImmediately(CheckedContinuation<BlazeAttemptOutcome<Output>, Error>?)
         }
 
-        func schedule(on queue: DispatchQueue, after seconds: TimeInterval) {
-            queue.asyncAfter(deadline: .now() + seconds, execute: workItem)
+        private struct State {
+            var cancelled = false
+            var resolved = false
+            var continuation: CheckedContinuation<BlazeAttemptOutcome<Output>, Error>?
+            var task: Task<Void, Never>?
+            var workItem: DispatchWorkItem?
         }
 
-        func cancel() {
-            workItem.cancel()
-        }
-    }
+        private let stateLock = OSAllocatedUnfairLock<State>(uncheckedState: State())
 
-    private final class DeadlineRaceGate<Output: Sendable>: @unchecked Sendable {
-        private let continuationLock: BlazeLock<CheckedContinuation<BlazeAttemptOutcome<Output>, Error>?>
+        func attach(
+            _ continuation: CheckedContinuation<BlazeAttemptOutcome<Output>, Error>,
+            timeoutSeconds: TimeInterval,
+            onTimeout: DispatchQueue,
+            startAttempt: () -> Task<Void, Never>
+        ) {
+            let abortEarly = stateLock.withLockUnchecked { state -> Bool in
+                if state.cancelled || Task.isCancelled {
+                    state.cancelled = true
+                    state.resolved = true
+                    return true
+                }
+                state.continuation = continuation
+                return false
+            }
+            if abortEarly {
+                continuation.resume(with: .failure(BlazeError.cancelled))
+                return
+            }
 
-        init(_ continuation: CheckedContinuation<BlazeAttemptOutcome<Output>, Error>) {
-            self.continuationLock = BlazeLock(continuation)
+            let attemptTask = startAttempt()
+            let timerItem = DispatchWorkItem { [weak self] in
+                self?.timeout()
+            }
+
+            let decision = stateLock.withLockUnchecked { state -> Lock2Decision in
+                if state.cancelled {
+                    let cont = state.continuation
+                    state.continuation = nil
+                    state.resolved = true
+                    return .cancelImmediately(cont)
+                }
+                if state.resolved || state.continuation == nil {
+                    return .alreadyResolved
+                }
+                state.task = attemptTask
+                state.workItem = timerItem
+                return .schedule
+            }
+
+            switch decision {
+            case .schedule:
+                onTimeout.asyncAfter(deadline: .now() + timeoutSeconds, execute: timerItem)
+            case .alreadyResolved:
+                timerItem.cancel()
+            case .cancelImmediately(let pendingContinuation):
+                timerItem.cancel()
+                pendingContinuation?.resume(with: .failure(BlazeError.cancelled))
+                attemptTask.cancel()
+            }
         }
 
         func resolve(with result: Result<BlazeAttemptOutcome<Output>, Error>) {
-            let continuation = continuationLock.withLock { current -> CheckedContinuation<BlazeAttemptOutcome<Output>, Error>? in
-                let taken = current
-                current = nil
-                return taken
+            let (continuation, workItem) = stateLock.withLockUnchecked { state -> (CheckedContinuation<BlazeAttemptOutcome<Output>, Error>?, DispatchWorkItem?) in
+                state.resolved = true
+                let cont = state.continuation
+                let item = state.workItem
+                state.continuation = nil
+                state.workItem = nil
+                state.task = nil
+                return (cont, item)
             }
+            workItem?.cancel()
             continuation?.resume(with: result)
+        }
+
+        private func timeout() {
+            let (continuation, task) = stateLock.withLockUnchecked { state -> (CheckedContinuation<BlazeAttemptOutcome<Output>, Error>?, Task<Void, Never>?) in
+                state.cancelled = true
+                state.resolved = true
+                let cont = state.continuation
+                let activeTask = state.task
+                state.continuation = nil
+                state.task = nil
+                state.workItem = nil
+                return (cont, activeTask)
+            }
+            continuation?.resume(with: .failure(BlazeError.networkFailure(URLError(.timedOut))))
+            task?.cancel()
+        }
+
+        func cancel() {
+            let (continuation, task, workItem) = stateLock.withLockUnchecked { state -> (CheckedContinuation<BlazeAttemptOutcome<Output>, Error>?, Task<Void, Never>?, DispatchWorkItem?) in
+                state.cancelled = true
+                state.resolved = true
+                let cont = state.continuation
+                let activeTask = state.task
+                let item = state.workItem
+                state.continuation = nil
+                state.task = nil
+                state.workItem = nil
+                return (cont, activeTask, item)
+            }
+            workItem?.cancel()
+            continuation?.resume(with: .failure(BlazeError.cancelled))
+            task?.cancel()
         }
     }
 
@@ -379,64 +462,26 @@ internal struct BlazeResilientExecutor: Sendable {
             Double(remaining.components.seconds) + Double(remaining.components.attoseconds) / 1_000_000_000_000_000_000.0
         )
 
-        let raceState = BlazeLock<(cancelled: Bool, task: Task<Void, Never>?, gate: DeadlineRaceGate<Output>?)>((false, nil, nil))
-        let timerBox = DeadlineTimerBox {
-            let snapshot = raceState.withLock { state -> (Task<Void, Never>?, DeadlineRaceGate<Output>?) in
-                (state.task, state.gate)
-            }
-            snapshot.1?.resolve(with: .failure(BlazeError.networkFailure(URLError(.timedOut))))
-            snapshot.0?.cancel()
-        }
-
+        let coordinator = DeadlineCoordinator<Output>()
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<BlazeAttemptOutcome<Output>, Error>) in
-                let gate = DeadlineRaceGate(continuation)
-                let alreadyCancelled = raceState.withLock { state -> Bool in
-                    if state.cancelled || Task.isCancelled {
-                        state.cancelled = true
-                        return true
-                    }
-                    state.gate = gate
-                    return false
-                }
-                if alreadyCancelled {
-                    timerBox.cancel()
-                    gate.resolve(with: .failure(BlazeError.cancelled))
-                    return
-                }
-                let attemptTask = Task {
-                    do {
-                        let outcome = try await performAttempt(adaptedRequest)
-                        timerBox.cancel()
-                        gate.resolve(with: .success(outcome))
-                    } catch {
-                        timerBox.cancel()
-                        gate.resolve(with: .failure(error))
+                coordinator.attach(
+                    continuation,
+                    timeoutSeconds: remainingSeconds,
+                    onTimeout: Self.deadlineQueue
+                ) {
+                    Task {
+                        do {
+                            let outcome = try await performAttempt(adaptedRequest)
+                            coordinator.resolve(with: .success(outcome))
+                        } catch {
+                            coordinator.resolve(with: .failure(error))
+                        }
                     }
                 }
-                let cancelImmediately = raceState.withLock { state -> Bool in
-                    if state.cancelled {
-                        return true
-                    }
-                    state.task = attemptTask
-                    return false
-                }
-                if cancelImmediately {
-                    timerBox.cancel()
-                    gate.resolve(with: .failure(BlazeError.cancelled))
-                    attemptTask.cancel()
-                    return
-                }
-                timerBox.schedule(on: Self.deadlineQueue, after: remainingSeconds)
             }
         } onCancel: {
-            timerBox.cancel()
-            let snapshot = raceState.withLock { state -> (Task<Void, Never>?, DeadlineRaceGate<Output>?) in
-                state.cancelled = true
-                return (state.task, state.gate)
-            }
-            snapshot.1?.resolve(with: .failure(BlazeError.cancelled))
-            snapshot.0?.cancel()
+            coordinator.cancel()
         }
     }
 
@@ -1058,7 +1103,8 @@ internal struct BlazeResilientExecutor: Sendable {
         retryCount: Int,
         transport: BlazeTransportMetrics?,
         context: BlazeInterceptorRequestContext,
-        additionalInterceptors: [any BlazeInterceptor] = []
+        additionalInterceptors: [any BlazeInterceptor] = [],
+        shouldRecordMetric: Bool = true
     ) async -> BlazeAPIMetric? {
         let metric: BlazeAPIMetric?
         let isMetricsEnabled = await metricsTracker.isEnabled
@@ -1078,7 +1124,9 @@ internal struct BlazeResilientExecutor: Sendable {
                 retryCount: retryCount,
                 transport: transport
             )
-            await metricsTracker.record(recorded)
+            if shouldRecordMetric {
+                await metricsTracker.record(recorded)
+            }
             metric = recorded
         } else {
             metric = nil
@@ -1111,7 +1159,8 @@ internal struct BlazeResilientExecutor: Sendable {
         host: String,
         path: String,
         method: BlazeHTTPMethod,
-        additionalInterceptors: [any BlazeInterceptor] = []
+        additionalInterceptors: [any BlazeInterceptor] = [],
+        shouldRecordMetric: Bool = true
     ) async {
         let metric: BlazeAPIMetric?
         let isMetricsEnabled = await metricsTracker.isEnabled
@@ -1130,7 +1179,9 @@ internal struct BlazeResilientExecutor: Sendable {
                 retryCount: retryCount,
                 transport: transport
             )
-            await metricsTracker.record(failedMetric)
+            if shouldRecordMetric {
+                await metricsTracker.record(failedMetric)
+            }
             metric = failedMetric
         } else {
             metric = nil

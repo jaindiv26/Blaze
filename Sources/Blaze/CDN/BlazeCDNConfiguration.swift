@@ -135,6 +135,8 @@ public struct BlazeCDNConfiguration: BlazeCDNClientConfiguring, Sendable {
     public var mp4CodecQueryValue: String
     /// Custom `URLProtocol` classes for CDN tests/mocking.
     public var protocolClasses: [AnyClass]?
+    /// Optional escape hatch invoked on the configured `URLSessionConfiguration` immediately before `URLSession` creation.
+    public var urlSessionConfigurationModifier: (@Sendable (URLSessionConfiguration) -> Void)?
 
     /// Guarantees no SSL pinning is enforced by Blaze CDN layer by default.
     public let sslPinningEnabled: Bool = false
@@ -191,7 +193,8 @@ public struct BlazeCDNConfiguration: BlazeCDNClientConfiguring, Sendable {
         metricSinks: [any BlazeMetricSink] = [],
         mp4CodecQueryKey: String = "codec",
         mp4CodecQueryValue: String = "h264",
-        protocolClasses: [AnyClass]? = nil
+        protocolClasses: [AnyClass]? = nil,
+        urlSessionConfigurationModifier: (@Sendable (URLSessionConfiguration) -> Void)? = nil
     ) {
         self.baseURL = baseURL
         self.headers = headers
@@ -233,5 +236,6 @@ public struct BlazeCDNConfiguration: BlazeCDNClientConfiguring, Sendable {
         self.mp4CodecQueryKey = mp4CodecQueryKey
         self.mp4CodecQueryValue = mp4CodecQueryValue
         self.protocolClasses = protocolClasses
+        self.urlSessionConfigurationModifier = urlSessionConfigurationModifier
     }
 }

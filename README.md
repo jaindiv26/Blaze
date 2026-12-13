@@ -19,6 +19,15 @@ Blaze separates your **REST / Streaming / WebSocket traffic** ([`BlazeClient`](S
 
 ---
 
+## Design Scope & Intentional Non-Goals
+
+Blaze makes two intentional architectural choices by design:
+
+- **Strictly iOS-Only (`iOS 17+`):** Blaze is purpose-built exclusively for iOS (`UIKit`, `CoreTelephony`, iOS `UIApplication` background `URLSession` lifecycle, and iOS `SwiftUI`). Supporting macOS, tvOS, watchOS, visionOS, or Linux is an **explicit non-goal**, keeping the SDK lean, free of cross-platform `#if canImport` shims, and tightly tuned for iOS memory and network characteristics.
+- **No Built-In SSL Pinning:** Blaze **intentionally does not include or enable built-in SSL/certificate pinning** (`sslPinningEnabled == false`). TLS validation is delegated to the iOS operating system trust store (ATS + system root CAs) to avoid production outages from certificate rotation and pin expiry. Callers needing custom per-session `URLSession` authentication challenges can supply an explicit `authenticationChallengeHandler` closure on `BlazeConfiguration` or `BlazeCDNConfiguration`.
+
+---
+
 ## Feature Matrix
 
 | Pillar | What Blaze Gives You | Jump To |

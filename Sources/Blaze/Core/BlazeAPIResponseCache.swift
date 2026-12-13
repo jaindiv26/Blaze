@@ -143,7 +143,7 @@ internal enum BlazeHTTPCacheEvaluator: Sendable {
             return !allowConditionalRevalidation
         }
         if numericDirective("max-age", from: directives) == nil,
-           let rawExpires = headers["Expires"] {
+           headers["Expires"] != nil {
             guard let expiresDate, expiresDate > now else {
                 return !allowConditionalRevalidation
             }
@@ -462,8 +462,6 @@ internal final class BlazeAPIDiskCache: @unchecked Sendable {
     private let fileManager = FileManager.default
     private let ioQueue = DispatchQueue(label: "com.blaze.api.diskcache", qos: .utility)
     private let encryptionKey: SymmetricKey?
-    private let jsonEncoder = JSONEncoder()
-    private let jsonDecoder = JSONDecoder()
     private let indexLock = BlazeLock<IndexState>(IndexState())
 
     init(namespace: String, maxBytes: Int, encryptionKey: SymmetricKey? = nil) {
@@ -483,9 +481,9 @@ internal final class BlazeAPIDiskCache: @unchecked Sendable {
             .appendingPathComponent(finalNS, isDirectory: true)
         self.directory = dir
         if self.maxBytes > 0 {
-            let fm = self.fileManager
             let expectedGeneration = indexLock.value.generation
             ioQueue.async {
+                let fm = FileManager.default
                 try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
                 Self.excludeFromBackup(dir)
                 Self.cleanupOrphanedTrashDirectories(in: dir.deletingLastPathComponent(), fileManager: fm)
@@ -664,9 +662,8 @@ internal final class BlazeAPIDiskCache: @unchecked Sendable {
             try fileManager.moveItem(at: directory, to: trashURL)
             try? fileManager.createDirectory(at: directory, withIntermediateDirectories: true)
             Self.excludeFromBackup(directory)
-            let fm = self.fileManager
             DispatchQueue.global(qos: .utility).async {
-                try? fm.removeItem(at: trashURL)
+                try? FileManager.default.removeItem(at: trashURL)
             }
         } catch {
             guard let items = try? fileManager.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil) else {
@@ -742,10 +739,11 @@ internal final class BlazeAPIDiskCache: @unchecked Sendable {
 
         let dataURL = dataFileURL(forStem: stem)
         let metaURL = metaFileURL(forStem: stem)
+        let decoder = JSONDecoder()
         guard fileManager.fileExists(atPath: dataURL.path),
               let rawMetaData = try? Data(contentsOf: metaURL),
               let metaData = decryptIfNeeded(rawMetaData),
-              let meta = try? jsonDecoder.decode(Metadata.self, from: metaData),
+              let meta = try? decoder.decode(Metadata.self, from: metaData),
               let rawBodyData = try? Data(contentsOf: dataURL),
               let bodyData = decryptIfNeeded(rawBodyData) else {
             indexLock.withLock { state in
@@ -757,10 +755,13 @@ internal final class BlazeAPIDiskCache: @unchecked Sendable {
         }
 
         let accessTime = Date()
-        var mutableDataURL = dataURL
-        var resourceValues = URLResourceValues()
-        resourceValues.contentModificationDate = accessTime
-        try? mutableDataURL.setResourceValues(resourceValues)
+        let diskMtime = (try? dataURL.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate
+        if diskMtime.map({ accessTime.timeIntervalSince($0) >= 60 }) ?? true {
+            var mutableDataURL = dataURL
+            var resourceValues = URLResourceValues()
+            resourceValues.contentModificationDate = accessTime
+            try? mutableDataURL.setResourceValues(resourceValues)
+        }
 
         indexLock.withLock { state in
             if var existing = state.entries[stem] {
@@ -805,7 +806,7 @@ internal final class BlazeAPIDiskCache: @unchecked Sendable {
             lastModified: response.lastModified,
             varyHeaders: response.varyHeaders
         )
-        guard let encodedMeta = try? jsonEncoder.encode(meta),
+        guard let encodedMeta = try? JSONEncoder().encode(meta),
               let dataToWrite = encryptIfNeeded(response.data),
               let metaToWrite = encryptIfNeeded(encodedMeta) else {
             return

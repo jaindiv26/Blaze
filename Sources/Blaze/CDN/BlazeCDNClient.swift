@@ -181,8 +181,6 @@ public final class BlazeCDNClient: @unchecked Sendable {
     internal let diskCacheDirectory: URL
     private let fileManager = FileManager.default
     private let ioQueue: DispatchQueue
-    private let jsonEncoder = JSONEncoder()
-    private let jsonDecoder = JSONDecoder()
     private let binaryCoalescer = BlazeInFlightCoalescer()
     private let purgeCountLock = BlazeLock(0)
     private let http3CooldownUntilByHost = BlazeLock<[String: ContinuousClock.Instant]>([:])
@@ -299,6 +297,7 @@ public final class BlazeCDNClient: @unchecked Sendable {
         if let protocolClasses = configuration.protocolClasses {
             sessionConfig.protocolClasses = protocolClasses
         }
+        configuration.urlSessionConfigurationModifier?(sessionConfig)
 
         let delegate = BlazeDefaultTrustDelegate(
             redirectPolicy: configuration.redirectPolicy,
@@ -354,9 +353,9 @@ public final class BlazeCDNClient: @unchecked Sendable {
         let cdnCacheRoot = cacheRoot.appendingPathComponent("BlazeCDNAssets", isDirectory: true)
         let dir = cdnCacheRoot.appendingPathComponent(namespace, isDirectory: true)
         self.diskCacheDirectory = dir
-        let fm = self.fileManager
         let initialGeneration = binaryIndexLock.value.generation
         cdnIOQueue.async {
+            let fm = FileManager.default
             try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
             Self.excludeDirectoryFromBackup(dir)
             Self.cleanupOrphanedEntries(in: dir, parentDirectory: cdnCacheRoot, fileManager: fm)
@@ -953,8 +952,9 @@ public final class BlazeCDNClient: @unchecked Sendable {
         try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
         Self.excludeDirectoryFromBackup(dir)
         DispatchQueue.global(qos: .utility).async {
-            if fm.fileExists(atPath: trashURL.path) {
-                try? fm.removeItem(at: trashURL)
+            let backgroundFM = FileManager.default
+            if backgroundFM.fileExists(atPath: trashURL.path) {
+                try? backgroundFM.removeItem(at: trashURL)
             }
         }
     }
@@ -1077,11 +1077,11 @@ public final class BlazeCDNClient: @unchecked Sendable {
 
     private func readMetadata(for assetURL: URL) -> CacheMetadata? {
         guard let data = try? Data(contentsOf: metadataFileURL(for: assetURL)) else { return nil }
-        return try? jsonDecoder.decode(CacheMetadata.self, from: data)
+        return try? JSONDecoder().decode(CacheMetadata.self, from: data)
     }
 
     private func writeMetadata(_ metadata: CacheMetadata, for assetURL: URL) {
-        if let data = try? jsonEncoder.encode(metadata) {
+        if let data = try? JSONEncoder().encode(metadata) {
             try? data.write(to: metadataFileURL(for: assetURL), options: [.atomic])
         }
     }
@@ -1212,11 +1212,15 @@ public final class BlazeCDNClient: @unchecked Sendable {
                         return nil
                     }
                     let touchDate = Date()
-                    self.binaryIndexLock.withLock { state in
+                    let shouldTouchDisk = self.binaryIndexLock.withLock { state -> Bool in
+                        let previous = state.entries[key]?.modifiedAt
                         state.entries[key]?.modifiedAt = touchDate
+                        return previous.map { touchDate.timeIntervalSince($0) >= 60 } ?? true
                     }
-                    self.ioQueue.async {
-                        self.touchFile(targetFile)
+                    if shouldTouchDisk {
+                        self.ioQueue.async {
+                            self.touchFile(targetFile)
+                        }
                     }
                     return meta
                 }
@@ -1524,7 +1528,7 @@ public final class BlazeCDNClient: @unchecked Sendable {
         }
     }
 
-    private static func isHTTP3Allowed(
+    internal static func isHTTP3Allowed(
         forHost host: String?,
         cooldownLock: BlazeLock<[String: ContinuousClock.Instant]>
     ) -> Bool {
@@ -1540,7 +1544,7 @@ public final class BlazeCDNClient: @unchecked Sendable {
         }
     }
 
-    private static func recordHTTP3FallbackCooldown(
+    internal static func recordHTTP3FallbackCooldown(
         forHost host: String?,
         cooldownLock: BlazeLock<[String: ContinuousClock.Instant]>,
         cooldownDuration: TimeInterval
@@ -1556,7 +1560,7 @@ public final class BlazeCDNClient: @unchecked Sendable {
         }
     }
 
-    private static func shouldTriggerHTTP3Fallback(_ error: Error) -> Bool {
+    internal static func shouldTriggerHTTP3Fallback(_ error: Error) -> Bool {
         guard let urlError = error as? URLError else { return false }
         switch urlError.code {
         case .timedOut,
@@ -1717,7 +1721,8 @@ private final class BlazeAVAssetResourceLoaderDelegate: NSObject, AVAssetResourc
 
         var urlRequest = URLRequest(url: originalURL)
         urlRequest.httpMethod = BlazeHTTPMethod.get.rawValue
-        let wantsHTTP3 = BlazeRuntimeSupport.resolvesHTTP3Capable(
+        let h3Allowed = BlazeCDNClient.isHTTP3Allowed(forHost: originalURL.host, cooldownLock: cooldownLock)
+        let wantsHTTP3 = h3Allowed && BlazeRuntimeSupport.resolvesHTTP3Capable(
             enableHTTP3: enableHTTP3,
             disableHTTP3OnSimulator: disableHTTP3OnSimulator,
             protocolClasses: protocolClasses
@@ -1769,47 +1774,121 @@ private final class BlazeAVAssetResourceLoaderDelegate: NSObject, AVAssetResourc
                 self.activeTasksLock.withLock { _ = $0.removeValue(forKey: key) }
             }
             do {
-                let result = try await self.executor.execute(
+                try await self.executor.executeStream(
                     requestID: UUID(),
                     method: .get,
                     baseRequest: requestSnapshot,
                     allowsRetry: true,
-                    allow304: false,
-                    captureBackendErrorBody: false
-                ) { adapted in
-                    let (data, response, rawMetrics) = try await BlazeCDNClient.performWithHTTP3Fallback(
-                        adapted,
-                        cooldownLock: self.cooldownLock,
-                        cooldownDuration: self.http3CooldownDuration
-                    ) { wireRequest in
-                        try await BlazeCDNClient.executeSingleDataTask(
-                            wireRequest,
-                            priority: priority,
-                            session: self.session,
-                            delegate: self.trustDelegate
-                        )
-                    }
-                    let headers = BlazeHeaderExtractor.extract(from: response)
-                    if (200..<300).contains(response.statusCode) {
-                        return .success((data, response), statusCode: response.statusCode, headers: headers, metrics: rawMetrics)
-                    }
-                    return .httpStatus(statusCode: response.statusCode, headers: headers, bodyData: data, metrics: rawMetrics)
-                }
+                    initMs: 0
+                ) { adapted, ctx, effectiveInterceptors, markYielded in
+                    let attemptYielded = BlazeLock(false)
+                    @Sendable
+                    func runSingleStream(_ wireRequest: URLRequest) async throws -> (statusCode: Int, transport: BlazeTransportMetrics?) {
+                        let taskHolder = BlazeTaskHolder<URLSessionDataTask>()
+                        let responseLock = BlazeLock<HTTPURLResponse?>(nil)
+                        let metricsLock = BlazeLock<BlazeTransportMetrics?>(nil)
+                        let responseHookLock = BlazeLock<Task<Void, Never>?>(nil)
+                        let infoPopulatedLock = BlazeLock(false)
+                        let delegate = self.trustDelegate
+                        let cdnSession = self.session
 
-                let (data, response) = try result.unwrappedSuccess()
-                if let infoRequest = box.value.contentInformationRequest {
-                    let acceptRanges = response.value(forHTTPHeaderField: "Accept-Ranges")?.lowercased()
-                    infoRequest.isByteRangeAccessSupported = (response.statusCode == 206) || (acceptRanges?.contains("bytes") == true)
-                    infoRequest.contentLength = Self.parseContentLength(response: response, fallbackByteCount: Int64(data.count))
-                    let mimeType = response.mimeType ?? "video/mp4"
-                    infoRequest.contentType = UTType(mimeType: mimeType)?.identifier ?? "public.mpeg-4"
-                }
-                if let dataRequest = box.value.dataRequest, !data.isEmpty {
-                    dataRequest.respond(with: data)
+                        let stream = AsyncThrowingStream<Data, Error> { innerContinuation in
+                            let dataTask = cdnSession.dataTask(with: wireRequest)
+                            dataTask.priority = priority.urlSessionTaskPriority
+                            delegate.registerStream(
+                                forTaskIdentifier: dataTask.taskIdentifier,
+                                requiredContentTypePrefix: nil,
+                                acceptableStatusCodes: 200...299,
+                                captureBackendErrorBody: false,
+                                onResponse: { httpResponse in
+                                    responseLock.setValue(httpResponse)
+                                    if !effectiveInterceptors.isEmpty {
+                                        let responseHeaders = BlazeHeaderExtractor.extract(from: httpResponse)
+                                        let responseContext = BlazeInterceptorResponseContext(
+                                            requestContext: ctx,
+                                            statusCode: httpResponse.statusCode,
+                                            headers: responseHeaders
+                                        )
+                                        let hookTask = Task {
+                                            for interceptor in effectiveInterceptors {
+                                                await interceptor.didReceiveResponse(context: responseContext)
+                                            }
+                                        }
+                                        responseHookLock.setValue(hookTask)
+                                    }
+                                    if (200..<300).contains(httpResponse.statusCode),
+                                       let infoRequest = box.value.contentInformationRequest {
+                                        let knownLength = Self.parseContentLength(response: httpResponse, fallbackByteCount: 0)
+                                        if knownLength > 0,
+                                           !infoPopulatedLock.withLock({ let was = $0; $0 = true; return was }) {
+                                            let acceptRanges = httpResponse.value(forHTTPHeaderField: "Accept-Ranges")?.lowercased()
+                                            infoRequest.isByteRangeAccessSupported = (httpResponse.statusCode == 206) || (acceptRanges?.contains("bytes") == true)
+                                            infoRequest.contentLength = knownLength
+                                            let mimeType = httpResponse.mimeType ?? "video/mp4"
+                                            infoRequest.contentType = UTType(mimeType: mimeType)?.identifier ?? "public.mpeg-4"
+                                        }
+                                    }
+                                },
+                                onMetrics: { transportMetrics in
+                                    metricsLock.setValue(transportMetrics)
+                                },
+                                continuation: innerContinuation
+                            )
+                            taskHolder.register(dataTask)
+                            dataTask.resume()
+                        }
+
+                        return try await withTaskCancellationHandler {
+                            var streamedBytes: Int64 = 0
+                            for try await chunk in stream {
+                                if !chunk.isEmpty {
+                                    attemptYielded.setValue(true)
+                                    markYielded()
+                                    streamedBytes += Int64(chunk.count)
+                                    box.value.dataRequest?.respond(with: chunk)
+                                }
+                            }
+                            await responseHookLock.value?.value
+                            if let infoRequest = box.value.contentInformationRequest,
+                               let httpResponse = responseLock.value,
+                               !infoPopulatedLock.withLock({ let was = $0; $0 = true; return was }) {
+                                let acceptRanges = httpResponse.value(forHTTPHeaderField: "Accept-Ranges")?.lowercased()
+                                infoRequest.isByteRangeAccessSupported = (httpResponse.statusCode == 206) || (acceptRanges?.contains("bytes") == true)
+                                infoRequest.contentLength = Self.parseContentLength(response: httpResponse, fallbackByteCount: streamedBytes)
+                                let mimeType = httpResponse.mimeType ?? "video/mp4"
+                                infoRequest.contentType = UTType(mimeType: mimeType)?.identifier ?? "public.mpeg-4"
+                            }
+                            return (responseLock.value?.statusCode ?? 200, metricsLock.value)
+                        } onCancel: {
+                            if let dataTask = taskHolder.cancel() {
+                                let reg = delegate.removeStream(forTaskIdentifier: dataTask.taskIdentifier)
+                                _ = delegate.consumeMetrics(forTaskIdentifier: dataTask.taskIdentifier)
+                                reg?.continuation.finish(throwing: BlazeError.cancelled)
+                            }
+                        }
+                    }
+
+                    do {
+                        return try await runSingleStream(adapted)
+                    } catch {
+                        guard !attemptYielded.value,
+                              adapted.assumesHTTP3Capable,
+                              BlazeCDNClient.shouldTriggerHTTP3Fallback(error) else {
+                            throw error
+                        }
+                        BlazeCDNClient.recordHTTP3FallbackCooldown(
+                            forHost: adapted.url?.host,
+                            cooldownLock: self.cooldownLock,
+                            cooldownDuration: self.http3CooldownDuration
+                        )
+                        var fallbackRequest = adapted
+                        fallbackRequest.assumesHTTP3Capable = false
+                        return try await runSingleStream(fallbackRequest)
+                    }
                 }
                 box.value.finishLoading()
             } catch {
-                box.value.finishLoading(with: error)
+                box.value.finishLoading(with: BlazeError.classify(error))
             }
         }
         activeTasksLock.withLock { $0[key] = task }

@@ -34,17 +34,43 @@ public enum BlazeDateDecodingStrategy: Sendable {
     case custom(@Sendable (any Decoder) throws -> Date)
 }
 
+/// Sendable `Data` decoding strategy bridged cleanly to both `ZippyJSONDecoder` and `Foundation.JSONDecoder`.
+public enum BlazeDataDecodingStrategy: Sendable {
+    case deferredToData
+    case base64
+    case custom(@Sendable (any Decoder) throws -> Data)
+}
+
+/// Sendable non-conforming floating-point decoding strategy bridged cleanly to both `ZippyJSONDecoder` and `Foundation.JSONDecoder`.
+public enum BlazeNonConformingFloatDecodingStrategy: Sendable, Hashable {
+    case `throw`
+    case convertFromString(positiveInfinity: String, negativeInfinity: String, nan: String)
+}
+
 /// Strategy configuration for JSON decoding in Blaze.
 public struct BlazeJSONDecodingOptions: Sendable {
     public var keyDecodingStrategy: BlazeKeyDecodingStrategy
     public var dateDecodingStrategy: BlazeDateDecodingStrategy
+    public var dataDecodingStrategy: BlazeDataDecodingStrategy
+    public var nonConformingFloatDecodingStrategy: BlazeNonConformingFloatDecodingStrategy
+    public var userInfo: [CodingUserInfoKey: any Sendable]
+    /// Uses `Foundation.JSONDecoder.allowsJSON5` when `true` (automatically bypassing `ZippyJSONDecoder`).
+    public var allowsJSON5: Bool
 
     public init(
         keyDecodingStrategy: BlazeKeyDecodingStrategy = .useDefaultKeys,
-        dateDecodingStrategy: BlazeDateDecodingStrategy = .iso8601
+        dateDecodingStrategy: BlazeDateDecodingStrategy = .iso8601,
+        dataDecodingStrategy: BlazeDataDecodingStrategy = .base64,
+        nonConformingFloatDecodingStrategy: BlazeNonConformingFloatDecodingStrategy = .throw,
+        userInfo: [CodingUserInfoKey: any Sendable] = [:],
+        allowsJSON5: Bool = false
     ) {
         self.keyDecodingStrategy = keyDecodingStrategy
         self.dateDecodingStrategy = dateDecodingStrategy
+        self.dataDecodingStrategy = dataDecodingStrategy
+        self.nonConformingFloatDecodingStrategy = nonConformingFloatDecodingStrategy
+        self.userInfo = userInfo
+        self.allowsJSON5 = allowsJSON5
     }
 
     public static let `default` = BlazeJSONDecodingOptions()
@@ -76,7 +102,37 @@ public struct BlazeJSONDecodingOptions: Sendable {
             datePart = "dcustom"
         }
 
-        return "\(keyPart):\(datePart)"
+        let dataPart: String
+        switch dataDecodingStrategy {
+        case .deferredToData:
+            dataPart = "datadef"
+        case .base64:
+            dataPart = "datab64"
+        case .custom:
+            dataPart = "datacustom"
+        }
+
+        let floatPart: String
+        switch nonConformingFloatDecodingStrategy {
+        case .throw:
+            floatPart = "fthrow"
+        case .convertFromString(let posInf, let negInf, let nan):
+            floatPart = "fstr:\(posInf),\(negInf),\(nan)"
+        }
+
+        let json5Part = allowsJSON5 ? "j5" : "jstd"
+        let userInfoPart: String
+        if userInfo.isEmpty {
+            userInfoPart = "u0"
+        } else {
+            let sorted = userInfo
+                .sorted { $0.key.rawValue < $1.key.rawValue }
+                .map { "\($0.key.rawValue)=\(String(describing: $0.value))" }
+                .joined(separator: ",")
+            userInfoPart = "u:\(sorted)"
+        }
+
+        return "\(keyPart):\(datePart):\(dataPart):\(floatPart):\(json5Part):\(userInfoPart)"
     }
 }
 
@@ -95,10 +151,12 @@ public struct BlazeJSONParser: BlazeJSONDecoding, Sendable {
             case iso8601
             case formatted(ObjectIdentifier)
         }
+        enum DataMode: Hashable, Sendable { case deferredToData, base64 }
 
-        case config(KeyMode, DateMode)
+        case config(KeyMode, DateMode, DataMode, BlazeNonConformingFloatDecodingStrategy, Bool)
 
         init?(_ options: BlazeJSONDecodingOptions) {
+            guard options.userInfo.isEmpty else { return nil }
             let keyMode: KeyMode
             switch options.keyDecodingStrategy {
             case .useDefaultKeys: keyMode = .useDefaultKeys
@@ -114,7 +172,13 @@ public struct BlazeJSONParser: BlazeJSONDecoding, Sendable {
             case .formatted(let box): dateMode = .formatted(ObjectIdentifier(box))
             case .custom: return nil
             }
-            self = .config(keyMode, dateMode)
+            let dataMode: DataMode
+            switch options.dataDecodingStrategy {
+            case .deferredToData: dataMode = .deferredToData
+            case .base64: dataMode = .base64
+            case .custom: return nil
+            }
+            self = .config(keyMode, dateMode, dataMode, options.nonConformingFloatDecodingStrategy, options.allowsJSON5)
         }
     }
 
@@ -159,17 +223,14 @@ public struct BlazeJSONParser: BlazeJSONDecoding, Sendable {
         }
 
         do {
-            if useZippyJSON {
+            if useZippyJSON && !options.allowsJSON5 {
                 if let poolKey = StandardPoolKey(options) {
                     let decoder: ZippyJSONDecoder = Self.zippyDecoderPool.withLock { pool in
                         if var list = pool.buckets[poolKey], let popped = list.popLast() {
                             pool.buckets[poolKey] = list
                             return popped
                         }
-                        let created = ZippyJSONDecoder()
-                        created.keyDecodingStrategy = Self.zippyKeyStrategy(options.keyDecodingStrategy)
-                        created.dateDecodingStrategy = Self.zippyDateStrategy(options.dateDecodingStrategy)
-                        return created
+                        return Self.makeZippyDecoder(options: options)
                     }
                     defer {
                         Self.zippyDecoderPool.withLock { pool in
@@ -189,9 +250,7 @@ public struct BlazeJSONParser: BlazeJSONDecoding, Sendable {
                     }
                     return try decoder.decode(type, from: data)
                 } else {
-                    let decoder = ZippyJSONDecoder()
-                    decoder.keyDecodingStrategy = Self.zippyKeyStrategy(options.keyDecodingStrategy)
-                    decoder.dateDecodingStrategy = Self.zippyDateStrategy(options.dateDecodingStrategy)
+                    let decoder = Self.makeZippyDecoder(options: options)
                     return try decoder.decode(type, from: data)
                 }
             } else if let poolKey = StandardPoolKey(options) {
@@ -200,10 +259,7 @@ public struct BlazeJSONParser: BlazeJSONDecoding, Sendable {
                         pool.buckets[poolKey] = list
                         return popped
                     }
-                    let created = JSONDecoder()
-                    created.keyDecodingStrategy = Self.standardKeyStrategy(options.keyDecodingStrategy)
-                    created.dateDecodingStrategy = Self.standardDateStrategy(options.dateDecodingStrategy)
-                    return created
+                    return Self.makeStandardDecoder(options: options)
                 }
                 defer {
                     Self.standardDecoderPool.withLock { pool in
@@ -223,15 +279,95 @@ public struct BlazeJSONParser: BlazeJSONDecoding, Sendable {
                 }
                 return try decoder.decode(type, from: data)
             } else {
-                let decoder = JSONDecoder()
-                decoder.keyDecodingStrategy = Self.standardKeyStrategy(options.keyDecodingStrategy)
-                decoder.dateDecodingStrategy = Self.standardDateStrategy(options.dateDecodingStrategy)
+                let decoder = Self.makeStandardDecoder(options: options)
                 return try decoder.decode(type, from: data)
             }
         } catch let decodingError as DecodingError {
             throw BlazeError.decodingFailed(BlazeError.describeDecodingError(decodingError))
         } catch {
             throw BlazeError.decodingFailed(error.localizedDescription)
+        }
+    }
+
+    private static func makeZippyDecoder(options: BlazeJSONDecodingOptions) -> ZippyJSONDecoder {
+        let decoder = ZippyJSONDecoder()
+        decoder.keyDecodingStrategy = zippyKeyStrategy(options.keyDecodingStrategy)
+        decoder.dateDecodingStrategy = zippyDateStrategy(options.dateDecodingStrategy)
+        decoder.dataDecodingStrategy = zippyDataStrategy(options.dataDecodingStrategy)
+        decoder.nonConformingFloatDecodingStrategy = zippyFloatStrategy(options.nonConformingFloatDecodingStrategy)
+        if !options.userInfo.isEmpty {
+            decoder.userInfo = foundationUserInfo(options.userInfo)
+        }
+        return decoder
+    }
+
+    private static func makeStandardDecoder(options: BlazeJSONDecodingOptions) -> JSONDecoder {
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = standardKeyStrategy(options.keyDecodingStrategy)
+        decoder.dateDecodingStrategy = standardDateStrategy(options.dateDecodingStrategy)
+        decoder.dataDecodingStrategy = standardDataStrategy(options.dataDecodingStrategy)
+        decoder.nonConformingFloatDecodingStrategy = standardFloatStrategy(options.nonConformingFloatDecodingStrategy)
+        decoder.allowsJSON5 = options.allowsJSON5
+        if !options.userInfo.isEmpty {
+            decoder.userInfo = options.userInfo
+        }
+        return decoder
+    }
+
+    private static func foundationUserInfo(_ userInfo: [CodingUserInfoKey: any Sendable]) -> [CodingUserInfoKey: Any] {
+        var result: [CodingUserInfoKey: Any] = [:]
+        result.reserveCapacity(userInfo.count)
+        for (key, value) in userInfo {
+            result[key] = value
+        }
+        return result
+    }
+
+    private static func zippyDataStrategy(
+        _ strategy: BlazeDataDecodingStrategy
+    ) -> ZippyJSONDecoder.DataDecodingStrategy {
+        switch strategy {
+        case .deferredToData:
+            return .deferredToData
+        case .base64:
+            return .base64
+        case .custom(let block):
+            return .custom(block)
+        }
+    }
+
+    private static func zippyFloatStrategy(
+        _ strategy: BlazeNonConformingFloatDecodingStrategy
+    ) -> ZippyJSONDecoder.NonConformingFloatDecodingStrategy {
+        switch strategy {
+        case .throw:
+            return .throw
+        case .convertFromString(let posInf, let negInf, let nan):
+            return .convertFromString(positiveInfinity: posInf, negativeInfinity: negInf, nan: nan)
+        }
+    }
+
+    private static func standardDataStrategy(
+        _ strategy: BlazeDataDecodingStrategy
+    ) -> JSONDecoder.DataDecodingStrategy {
+        switch strategy {
+        case .deferredToData:
+            return .deferredToData
+        case .base64:
+            return .base64
+        case .custom(let block):
+            return .custom(block)
+        }
+    }
+
+    private static func standardFloatStrategy(
+        _ strategy: BlazeNonConformingFloatDecodingStrategy
+    ) -> JSONDecoder.NonConformingFloatDecodingStrategy {
+        switch strategy {
+        case .throw:
+            return .throw
+        case .convertFromString(let posInf, let negInf, let nan):
+            return .convertFromString(positiveInfinity: posInf, negativeInfinity: negInf, nan: nan)
         }
     }
 

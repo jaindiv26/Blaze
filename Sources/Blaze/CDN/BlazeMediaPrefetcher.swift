@@ -85,6 +85,7 @@ public actor BlazeMediaPrefetchManager {
     private let isLowPowerModeProvider: @Sendable () -> Bool
     private var actionRegistry: [BlazePrefetchAction: [BlazePrefetchAsset]] = [:]
     private var didRunLaunchPrefetch = false
+    private var isLaunchPrefetchInFlight = false
     private var activeTasks: [UUID: Task<BlazePrefetchReport, Never>] = [:]
 
     public init(
@@ -154,14 +155,24 @@ public actor BlazeMediaPrefetchManager {
                 failed: assets.isEmpty ? 0 : assets.count
             )
         }
-        if didRunLaunchPrefetch && !force {
+        if (didRunLaunchPrefetch || isLaunchPrefetchInFlight) && !force {
             return BlazePrefetchReport(totalRequested: assets.count, succeeded: 0, failed: 0)
         }
         if shouldSkipDueToPolicy() {
             return BlazePrefetchReport(totalRequested: assets.count, succeeded: 0, failed: 0, skipped: assets.count)
         }
-        didRunLaunchPrefetch = true
-        return await executePrefetch(assets, using: client, destination: destination, priority: priority)
+        isLaunchPrefetchInFlight = true
+        defer { isLaunchPrefetchInFlight = false }
+        let (report, wasCancelled) = await executePrefetchWithCancellation(
+            assets,
+            using: client,
+            destination: destination,
+            priority: priority
+        )
+        if !wasCancelled && !Task.isCancelled {
+            didRunLaunchPrefetch = true
+        }
+        return report
     }
 
     /// Triggers prefetching for all assets registered under `action`.
@@ -215,6 +226,15 @@ public actor BlazeMediaPrefetchManager {
         destination: BlazePrefetchDestination,
         priority: BlazeExecutionPriority
     ) async -> BlazePrefetchReport {
+        await executePrefetchWithCancellation(assets, using: client, destination: destination, priority: priority).report
+    }
+
+    private func executePrefetchWithCancellation(
+        _ assets: [BlazePrefetchAsset],
+        using client: BlazeCDNClient,
+        destination: BlazePrefetchDestination,
+        priority: BlazeExecutionPriority
+    ) async -> (report: BlazePrefetchReport, wasCancelled: Bool) {
         let maxConcurrent = max(1, client.configuration.maxConcurrentPrefetches)
         let taskID = UUID()
         let task = Self.launchPrefetchTask(
@@ -228,11 +248,12 @@ public actor BlazeMediaPrefetchManager {
         activeTasks[taskID] = task
         defer { activeTasks.removeValue(forKey: taskID) }
 
-        return await withTaskCancellationHandler {
+        let report = await withTaskCancellationHandler {
             await task.value
         } onCancel: {
             task.cancel()
         }
+        return (report, task.isCancelled || Task.isCancelled)
     }
 
     nonisolated private static func launchPrefetchTask(
@@ -376,6 +397,7 @@ public actor BlazeMediaPrefetchManager {
         cancelAllPrefetches()
         actionRegistry.removeAll()
         didRunLaunchPrefetch = false
+        isLaunchPrefetchInFlight = false
         policy = .default
     }
 

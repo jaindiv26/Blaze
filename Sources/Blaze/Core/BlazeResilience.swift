@@ -502,8 +502,14 @@ public final class BlazeConnectivityMonitor: @unchecked Sendable {
         case stopped
     }
 
-    private let stateLock = BlazeLock<(lifecycle: LifecycleState, status: BlazeConnectivityStatus, listenerID: UUID?)>((.idle, .unknown, nil))
-    private let continuationsLock = BlazeLock<[UUID: AsyncStream<BlazeConnectivityStatus>.Continuation]>([:])
+    private struct MonitorState {
+        var lifecycle: LifecycleState = .idle
+        var status: BlazeConnectivityStatus = .unknown
+        var listenerID: UUID?
+        var continuations: [UUID: AsyncStream<BlazeConnectivityStatus>.Continuation] = [:]
+    }
+
+    private let stateLock = BlazeLock(MonitorState())
 
     public init(startImmediately: Bool = true) {
         if startImmediately {
@@ -516,7 +522,7 @@ public final class BlazeConnectivityMonitor: @unchecked Sendable {
     }
 
     public var currentStatus: BlazeConnectivityStatus {
-        stateLock.value.status
+        stateLock.withLock { $0.status }
     }
 
     public func start() {
@@ -541,34 +547,28 @@ public final class BlazeConnectivityMonitor: @unchecked Sendable {
     }
 
     internal func applyStatus(_ next: BlazeConnectivityStatus) {
-        let changed = stateLock.withLock { state -> Bool in
-            guard state.lifecycle != .stopped, state.status != next else { return false }
+        let continuations = stateLock.withLock { state -> [AsyncStream<BlazeConnectivityStatus>.Continuation] in
+            guard state.lifecycle != .stopped, state.status != next else { return [] }
             state.status = next
-            return true
+            return Array(state.continuations.values)
         }
-        if changed {
-            let continuations = Array(continuationsLock.value.values)
-            for continuation in continuations {
-                continuation.yield(next)
-            }
+        for continuation in continuations {
+            continuation.yield(next)
         }
     }
 
     public func stop() {
-        let listenerToRemove = stateLock.withLock { state -> UUID? in
-            guard state.lifecycle != .stopped else { return nil }
+        let (listenerToRemove, active) = stateLock.withLock { state -> (UUID?, [AsyncStream<BlazeConnectivityStatus>.Continuation]) in
+            guard state.lifecycle != .stopped else { return (nil, []) }
             state.lifecycle = .stopped
             let id = state.listenerID
             state.listenerID = nil
-            return id
+            let copy = Array(state.continuations.values)
+            state.continuations.removeAll()
+            return (id, copy)
         }
         if let listenerToRemove {
             BlazeSharedPathMonitor.shared.removeListener(id: listenerToRemove)
-        }
-        let active = continuationsLock.withLock { map -> [AsyncStream<BlazeConnectivityStatus>.Continuation] in
-            let copy = Array(map.values)
-            map.removeAll()
-            return copy
         }
         for continuation in active {
             continuation.finish()
@@ -579,15 +579,20 @@ public final class BlazeConnectivityMonitor: @unchecked Sendable {
     public func updates() -> AsyncStream<BlazeConnectivityStatus> {
         let id = UUID()
         return AsyncStream(bufferingPolicy: .bufferingNewest(16)) { continuation in
-            let snapshot = self.stateLock.value
-            continuation.yield(snapshot.status)
-            if snapshot.lifecycle == .stopped {
+            let decision = self.stateLock.withLock { state -> (status: BlazeConnectivityStatus, isStopped: Bool) in
+                if state.lifecycle == .stopped {
+                    return (state.status, true)
+                }
+                state.continuations[id] = continuation
+                return (state.status, false)
+            }
+            continuation.yield(decision.status)
+            if decision.isStopped {
                 continuation.finish()
                 return
             }
-            self.continuationsLock.withLock { $0[id] = continuation }
             continuation.onTermination = { [weak self] _ in
-                self?.continuationsLock.withLock { _ = $0.removeValue(forKey: id) }
+                self?.stateLock.withLock { _ = $0.continuations.removeValue(forKey: id) }
             }
         }
     }

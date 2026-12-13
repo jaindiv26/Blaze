@@ -1163,5 +1163,10 @@ public final class BlazeBackgroundTransferManager: @unchecked Sendable {
         func urlSessionDidFinishEvents(forBackgroundURLSession session: URLSession) {
             manager?.handleSessionFinishedEvents()
         }
+
+        func urlSession(_ session: URLSession, didBecomeInvalidWithError error: (any Error)?) {
+            taintedCrossOriginTaskIDs.withLock { $0.removeAll() }
+            manager?.handleSessionFinishedEvents()
+        }
     }
 }

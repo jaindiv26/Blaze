@@ -1,5 +1,6 @@
 import Compression
 import Foundation
+import zlib
 
 /// Supported wire content encodings for streaming and buffered decompression.
 public enum BlazeCompressionAlgorithm: Sendable {
@@ -399,20 +400,22 @@ public enum BlazeBrotliCodec: Sendable {
         return decompressed
     }
 
-    private static let crc32Table: [UInt32] = (0..<256).map { entry in
-        var c = UInt32(entry)
-        for _ in 0..<8 {
-            c = (c & 1) != 0 ? (0xEDB8_8320 ^ (c >> 1)) : (c >> 1)
-        }
-        return c
-    }
-
     internal static func crc32(_ data: Data, seed: UInt32 = 0) -> UInt32 {
-        var crc = ~seed
-        for byte in data {
-            crc = crc32Table[Int((crc ^ UInt32(byte)) & 0xFF)] ^ (crc >> 8)
+        guard !data.isEmpty else { return seed }
+        return data.withUnsafeBytes { rawBuffer in
+            guard let base = rawBuffer.bindMemory(to: Bytef.self).baseAddress else {
+                return seed
+            }
+            var crc = uLong(seed)
+            var offset = 0
+            let total = rawBuffer.count
+            while offset < total {
+                let chunkLength = min(total - offset, Int(uInt.max))
+                crc = zlib.crc32(crc, base.advanced(by: offset), uInt(chunkLength))
+                offset += chunkLength
+            }
+            return UInt32(truncatingIfNeeded: crc)
         }
-        return ~crc
     }
 
     /// Decompresses RFC 1950 zlib-wrapped or RFC 1951 raw `deflate` data using Apple's native `Algorithm.zlib`.
@@ -467,7 +470,24 @@ public enum BlazeBrotliCodec: Sendable {
                     current = try decompressGzip(current, maxDecompressedSize: maxDecompressedSize)
                 }
             case "deflate":
-                current = try decompressDeflate(current, maxDecompressedSize: maxDecompressedSize)
+                if stripZlibWrapperIfValid(current) != nil {
+                    current = try decompressDeflate(current, maxDecompressedSize: maxDecompressedSize)
+                } else {
+                    do {
+                        current = try decompressDeflate(current, maxDecompressedSize: maxDecompressedSize)
+                    } catch {
+                        if case .compressionFailed(let message) = error as? BlazeError,
+                           message.contains("exceeded limit") {
+                            throw error
+                        }
+                        // URLSession/CFNetwork can occasionally deliver decoded UTF-8/JSON bodies with a stale
+                        // `Content-Encoding: deflate` header (e.g. equal compressed/decoded byte counts or custom
+                        // transports) — pass valid printable UTF-8 text/JSON through, while still rejecting binary corruption.
+                        guard Self.looksLikeAlreadyDecodedUTF8Payload(current) else {
+                            throw error
+                        }
+                    }
+                }
             case "identity":
                 continue
             default:
@@ -519,6 +539,16 @@ public enum BlazeBrotliCodec: Sendable {
             | (UInt32(bytes[trailerOffset + 6]) << 16)
             | (UInt32(bytes[trailerOffset + 7]) << 24)
         return (Data(bytes[idx..<trailerOffset]), expectedCRC32, expectedISize)
+    }
+
+    private static func looksLikeAlreadyDecodedUTF8Payload(_ data: Data) -> Bool {
+        guard !data.isEmpty, let decoded = String(data: data, encoding: .utf8) else {
+            return false
+        }
+        return !decoded.unicodeScalars.contains { scalar in
+            let v = scalar.value
+            return (v < 0x20 && v != 0x09 && v != 0x0A && v != 0x0D) || v == 0x7F
+        }
     }
 
     private static func stripZlibWrapperIfValid(_ data: Data) -> Data? {

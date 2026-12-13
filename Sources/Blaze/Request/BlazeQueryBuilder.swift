@@ -148,6 +148,36 @@ public struct BlazeQueryBuilder: Sendable, Equatable {
         return copy
     }
 
+    /// Appends multiple `(key, value)` query pairs cleanly in order.
+    @discardableResult
+    public func adding(contentsOf pairs: [(String, String?)]) -> BlazeQueryBuilder {
+        var copy = self
+        for (key, value) in pairs {
+            copy = copy.adding(key, value)
+        }
+        return copy
+    }
+
+    /// Appends repeated query entries (`key=v1&key=v2`) for an array of string values.
+    @discardableResult
+    public func addingArray(_ key: String, _ values: [String]) -> BlazeQueryBuilder {
+        var copy = self
+        for value in values {
+            copy = copy.adding(key, value)
+        }
+        return copy
+    }
+
+    /// Appends repeated query entries for an array of `LosslessStringConvertible` values.
+    @discardableResult
+    public func addingArray<T: LosslessStringConvertible>(_ key: String, _ values: [T]) -> BlazeQueryBuilder {
+        var copy = self
+        for value in values {
+            copy = copy.adding(key, String(value))
+        }
+        return copy
+    }
+
     /// Merges another `BlazeQueryBuilder` into this builder.
     @discardableResult
     public func merging(_ other: BlazeQueryBuilder) -> BlazeQueryBuilder {

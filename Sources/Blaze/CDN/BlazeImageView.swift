@@ -8,6 +8,7 @@ private struct BlazeImageIdentity: Equatable, Sendable {
     let pixelHeight: Int
     let formatOverride: BlazeImageFormat?
     let qualityOverride: Int?
+    let downsampleToTargetSize: Bool
     let query: BlazeQueryBuilder
     let headers: BlazeHeaders
     let hostOverride: String?
@@ -17,6 +18,7 @@ private struct BlazeImageIdentity: Equatable, Sendable {
         path == other.path &&
         formatOverride == other.formatOverride &&
         qualityOverride == other.qualityOverride &&
+        downsampleToTargetSize == other.downsampleToTargetSize &&
         query == other.query &&
         headers == other.headers &&
         hostOverride == other.hostOverride &&
@@ -73,6 +75,7 @@ public struct BlazeImage<Placeholder: View>: View {
     private let path: String
     private let formatOverride: BlazeImageFormat?
     private let qualityOverride: Int?
+    internal let downsampleToTargetSize: Bool
     private let query: BlazeQueryBuilder
     private let headers: BlazeHeaders
     private let hostOverride: String?
@@ -96,6 +99,7 @@ public struct BlazeImage<Placeholder: View>: View {
         path: String,
         formatOverride: BlazeImageFormat? = nil,
         qualityOverride: Int? = nil,
+        downsampleToTargetSize: Bool = true,
         query: BlazeQueryBuilder = BlazeQueryBuilder(),
         headers: BlazeHeaders = BlazeHeaders(),
         hostOverride: String? = nil,
@@ -108,6 +112,7 @@ public struct BlazeImage<Placeholder: View>: View {
         self.path = path
         self.formatOverride = formatOverride
         self.qualityOverride = qualityOverride
+        self.downsampleToTargetSize = downsampleToTargetSize
         self.query = query
         self.headers = headers
         self.hostOverride = hostOverride
@@ -131,6 +136,7 @@ public struct BlazeImage<Placeholder: View>: View {
             pixelHeight: bucketPolicy.bucketedDimension(for: pixelSize.height) ?? rawPixelHeight,
             formatOverride: formatOverride,
             qualityOverride: qualityOverride,
+            downsampleToTargetSize: downsampleToTargetSize,
             query: query,
             headers: headers,
             hostOverride: hostOverride,
@@ -180,6 +186,7 @@ public struct BlazeImage<Placeholder: View>: View {
             let request = BlazeCDNImageRequest(
                 path: path,
                 targetPixelSize: pixelSize,
+                downsampleToTargetSize: downsampleToTargetSize,
                 formatOverride: formatOverride,
                 qualityOverride: qualityOverride,
                 query: query,
@@ -216,6 +223,7 @@ public extension BlazeImage where Placeholder == Color {
         path: String,
         formatOverride: BlazeImageFormat? = nil,
         qualityOverride: Int? = nil,
+        downsampleToTargetSize: Bool = true,
         query: BlazeQueryBuilder = BlazeQueryBuilder(),
         headers: BlazeHeaders = BlazeHeaders(),
         hostOverride: String? = nil,
@@ -228,6 +236,7 @@ public extension BlazeImage where Placeholder == Color {
             path: path,
             formatOverride: formatOverride,
             qualityOverride: qualityOverride,
+            downsampleToTargetSize: downsampleToTargetSize,
             query: query,
             headers: headers,
             hostOverride: hostOverride,

@@ -21,6 +21,7 @@ public protocol BlazeBaseConfiguring: Sendable {
     var additionalSensitiveRedirectHeaders: Set<String> { get }
     var authenticationChallengeHandler: BlazeAuthenticationChallengeHandler? { get }
     var protocolClasses: [AnyClass]? { get }
+    var urlSessionConfigurationModifier: (@Sendable (URLSessionConfiguration) -> Void)? { get }
     var sslPinningEnabled: Bool { get }
     var acceptableStatusCodes: ClosedRange<Int> { get }
     var acceptableContentTypes: Set<String>? { get }
@@ -42,6 +43,7 @@ public extension BlazeBaseConfiguring {
     var additionalSensitiveRedirectHeaders: Set<String> { [] }
     var authenticationChallengeHandler: BlazeAuthenticationChallengeHandler? { nil }
     var protocolClasses: [AnyClass]? { nil }
+    var urlSessionConfigurationModifier: (@Sendable (URLSessionConfiguration) -> Void)? { nil }
     var sslPinningEnabled: Bool { false }
     var acceptableStatusCodes: ClosedRange<Int> { 200...299 }
     var acceptableContentTypes: Set<String>? { nil }

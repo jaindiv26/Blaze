@@ -897,7 +897,9 @@ extension BlazeClient {
 
         defer {
             if let tempFileToDelete {
-                try? FileManager.default.removeItem(at: tempFileToDelete)
+                DispatchQueue.global(qos: .utility).async {
+                    try? FileManager.default.removeItem(at: tempFileToDelete)
+                }
             }
         }
 
