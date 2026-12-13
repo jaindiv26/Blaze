@@ -378,4 +378,114 @@ struct BlazeCDNAndPrefetchTests {
         #expect(decodedCGImage.bitsPerPixel == 32)
         #expect(result.assetType == AssetType("public.avif"))
     }
+
+    @Test("Downloads Base64 10-bit AVIF via BlazeCDNClient, decodes as 8-bit via libavif, and renders valid RGBA pixels")
+    func downloadsAndRenders10BitBase64AVIFAs8Bit() async throws {
+        // 4x4 10-bit Display P3 AVIF (R=0x2000, G=0xE000, B=0x4000, A=0xFFFF) encoded as Base64.
+        let tenBitAVIFBase64 =
+            "AAAAIGZ0eXBhdmlmAAAAAE1pUHJhdmlmbWlhZm1pZjEAAAMybWV0YQAAAAAAAAAhaGRscgAAAAAAAAAA" +
+            "cGljdAAAAAAAAAAAAAAAAAAAAAAkZGluZgAAABxkcmVmAAAAAAAAAAEAAAAMdXJsIAAAAAEAAAAOcGl0" +
+            "bQAAAAAAAQAAACNpaW5mAAAAAAABAAAAFWluZmUCAAAAAAEAAGF2MDEAAAACkmlwcnAAAAJxaXBjbwAA" +
+            "AiRjb2xycHJvZgAAAhhhcHBsBAAAAG1udHJSR0IgWFlaIAfmAAEAAQAAAAAAAGFjc3BBUFBMAAAAAEFQ" +
+            "UEwAAAAAAAAAAAAAAAAAAAAAAAD21gABAAAAANMtYXBwbAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" +
+            "AAAAAAAAAAAAAAAAAAAAAAAAAAAACmRlc2MAAAD8AAAAMGNwcnQAAAEsAAAAUHd0cHQAAAF8AAAAFHJY" +
+            "WVoAAAGQAAAAFGdYWVoAAAGkAAAAFGJYWVoAAAG4AAAAFHJUUkMAAAHMAAAAIGNoYWQAAAHsAAAALGJ" +
+            "UUkMAAAHMAAAAIGdUUkMAAAHMAAAAIG1sdWMAAAAAAAAAAQAAAAxlblVTAAAAFAAAABwARABpAHMAcABs" +
+            "AGEAeQAgAFAAM21sdWMAAAAAAAAAAQAAAAxlblVTAAAANAAAABwAQwBvAHAAeQByAGkAZwBoAHQAIABB" +
+            "AHAAcABsAGUAIABJAG4AYwAuACwAIAAyADAAMgAyWFlaIAAAAAAAAPbVAAEAAAAA0yxYWVogAAAAAAAA" +
+            "g98AAD2/////u1hZWiAAAAAAAABKvwAAsTcAAAq5WFlaIAAAAAAAACg4AAARCwAAyLlwYXJhAAAAAAAD" +
+            "AAAAAmZmAADypwAADVkAABPQAAAKW3NmMzIAAAAAAAEMQgAABd7///MmAAAHkwAA/ZD///ui///9owAA" +
+            "A9wAAMBuAAAADGNsbGkAywBAAAAAFGlzcGUAAAAAAAAABAAAAAQAAAAJaXJvdAAAAAAQcGl4aQAAAAAD" +
+            "CgoKAAAADGF2MUOBAEwAAAAAGWlwbWEAAAAAAAAAAQABBoECAwWGhAAAAB5pbG9jAAAAAEQAAAEAAQAA" +
+            "AAEAAANiAAAAJgAAAAFtZGF0AAAAAAAAADYSAAoMAAAAAI+f/woEBA0IMhQQAZIAGGGGIABo0iD9QeLw" +
+            "YpV5YA=="
+
+        let avifData = try #require(Data(base64Encoded: tenBitAVIFBase64))
+        #expect(BlazeAVIFImageDecoder.isAVIFData(avifData) == true)
+
+        let metadata = try #require(BlazeAVIFImageDecoder.inspectMetadata(avifData))
+        #expect(metadata.width == 4)
+        #expect(metadata.height == 4)
+        #expect(metadata.depth == 10)
+
+        let cdnHost = "cdn-avif10-\(UUID().uuidString).blaze.test"
+        defer { MockURLProtocol.unregister(host: cdnHost) }
+
+        MockURLProtocol.register(host: cdnHost) { req in
+            let res = HTTPURLResponse(
+                url: req.url!,
+                statusCode: 200,
+                httpVersion: nil,
+                headerFields: ["Content-Type": "image/avif"]
+            )!
+            return (res, avifData)
+        }
+
+        let cdnClient = BlazeCDNClient(
+            configuration: BlazeCDNConfiguration(
+                baseURL: URL(string: "https://\(cdnHost)")!,
+                diskCacheNamespace: "avif10-\(UUID().uuidString)",
+                protocolClasses: [MockURLProtocol.self]
+            ),
+            startNetworkMonitor: false
+        )
+        defer { cdnClient.clearCaches() }
+
+        let result = try await cdnClient.loadImage(
+            BlazeCDNImageRequest(path: "/images/tenbit.avif", formatOverride: .avif)
+        )
+        let decodedCGImage = try #require(result.image.cgImage)
+        #expect(result.image.size == CGSize(width: 4, height: 4))
+        #expect(decodedCGImage.width == 4)
+        #expect(decodedCGImage.height == 4)
+        #expect(decodedCGImage.bitsPerComponent == 8)
+        #expect(decodedCGImage.bitsPerPixel == 32)
+        #expect(result.assetType == AssetType("public.avif"))
+
+        // Render the decoded UIImage via UIKit graphics renderer and verify rendered output size/depth.
+        let uiFormat = UIGraphicsImageRendererFormat()
+        uiFormat.scale = 1.0
+        uiFormat.opaque = true
+        uiFormat.preferredRange = .standard
+        let uiRenderer = UIGraphicsImageRenderer(size: result.image.size, format: uiFormat)
+        let renderedUIImage = uiRenderer.image { _ in
+            result.image.draw(in: CGRect(origin: .zero, size: result.image.size))
+        }
+        let renderedUICGImage = try #require(renderedUIImage.cgImage)
+        #expect(renderedUICGImage.width == 4)
+        #expect(renderedUICGImage.height == 4)
+        #expect(renderedUICGImage.bitsPerComponent == 8)
+
+        // Render the decoded CGImage into an 8-bit sRGB bitmap context and verify pixel color accuracy.
+        let width = 4
+        let height = 4
+        var renderedPixels = [UInt8](repeating: 0, count: width * height * 4)
+        let srgb = try #require(CGColorSpace(name: CGColorSpace.sRGB))
+        let renderContext = try #require(
+            CGContext(
+                data: &renderedPixels,
+                width: width,
+                height: height,
+                bitsPerComponent: 8,
+                bytesPerRow: width * 4,
+                space: srgb,
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+            )
+        )
+        renderContext.draw(decodedCGImage, in: CGRect(x: 0, y: 0, width: width, height: height))
+
+        // Every pixel should be opaque and strongly green-dominant (matching R=0x2000, G=0xE000, B=0x4000).
+        for pixelIndex in 0..<(width * height) {
+            let offset = pixelIndex * 4
+            let r = renderedPixels[offset]
+            let g = renderedPixels[offset + 1]
+            let b = renderedPixels[offset + 2]
+            let a = renderedPixels[offset + 3]
+            #expect(a == 255)
+            #expect(g > 180)
+            #expect(g > r)
+            #expect(g > b)
+            #expect(r < 120)
+        }
+    }
 }

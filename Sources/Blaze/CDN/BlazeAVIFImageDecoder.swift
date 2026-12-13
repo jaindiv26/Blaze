@@ -1,11 +1,10 @@
-import Accelerate
 import CoreGraphics
 import Foundation
 import libavif
 import Nuke
 import UIKit
 
-/// Decodes AVIF image payloads via `libavif` (`dav1d`) directly into 8-bit `CGImage` bitmaps
+/// Decodes AVIF image payloads via `libavif` (`aom`) directly into 8-bit `CGImage` bitmaps
 /// (`rgb.depth = 8`), ensuring 8/10/12-bit AVIF assets render as standard 8-bit images.
 internal struct BlazeAVIFImageDecoder: ImageDecoding, Sendable {
     private let scale: CGFloat
@@ -32,6 +31,25 @@ internal struct BlazeAVIFImageDecoder: ImageDecoding, Sendable {
         }
     }
 
+    static func inspectMetadata(_ data: Data) -> (width: UInt32, height: UInt32, depth: UInt32)? {
+        guard !data.isEmpty, let decoder = avifDecoderCreate() else { return nil }
+        defer { avifDecoderDestroy(decoder) }
+
+        return data.withUnsafeBytes { rawBuffer in
+            guard let baseAddress = rawBuffer.bindMemory(to: UInt8.self).baseAddress else {
+                return nil
+            }
+            guard avifDecoderSetIOMemory(decoder, baseAddress, data.count) == AVIF_RESULT_OK,
+                  avifDecoderParse(decoder) == AVIF_RESULT_OK,
+                  avifDecoderNextImage(decoder) == AVIF_RESULT_OK,
+                  let avifImagePtr = decoder.pointee.image else {
+                return nil
+            }
+            let img = avifImagePtr.pointee
+            return (img.width, img.height, img.depth)
+        }
+    }
+
     func decode(_ data: Data) throws -> ImageContainer {
         guard !data.isEmpty else {
             throw ImageDecodingError.unknown
@@ -52,88 +70,74 @@ internal struct BlazeAVIFImageDecoder: ImageDecoding, Sendable {
         }
         defer { avifDecoderDestroy(decoder) }
 
-        let parseResult: avifResult = data.withUnsafeBytes { rawBuffer in
+        return try data.withUnsafeBytes { rawBuffer in
             guard let baseAddress = rawBuffer.bindMemory(to: UInt8.self).baseAddress else {
-                return AVIF_RESULT_INVALID_FTYP
+                throw ImageDecodingError.unknown
             }
-            var roData = avifROData(data: baseAddress, size: data.count)
-            return avifDecoderParse(decoder, &roData)
-        }
-        guard parseResult == AVIF_RESULT_OK else {
-            throw ImageDecodingError.unknown
-        }
-
-        guard avifDecoderNextImage(decoder) == AVIF_RESULT_OK,
-              let avifImagePtr = decoder.pointee.image else {
-            throw ImageDecodingError.unknown
-        }
-
-        let decodedImage = avifImagePtr.pointee
-        guard decodedImage.width > 0, decodedImage.height > 0 else {
-            throw ImageDecodingError.unknown
-        }
-
-        var rgb = avifRGBImage()
-        avifRGBImageSetDefaults(&rgb, avifImagePtr)
-        // Always convert 8/10/12-bit YUV planes down to 8-bit per component RGBA.
-        rgb.depth = 8
-        rgb.format = AVIF_RGB_FORMAT_RGBA
-        avifRGBImageAllocatePixels(&rgb)
-        defer { avifRGBImageFreePixels(&rgb) }
-
-        guard avifImageYUVToRGB(avifImagePtr, &rgb) == AVIF_RESULT_OK,
-              let pixels = rgb.pixels else {
-            throw ImageDecodingError.unknown
-        }
-
-        let width = Int(rgb.width)
-        let height = Int(rgb.height)
-        let rowBytes = Int(rgb.rowBytes)
-        let byteCount = rowBytes * height
-        guard byteCount > 0 else {
-            throw ImageDecodingError.unknown
-        }
-
-        let hasAlpha = decodedImage.alphaPlane != nil
-        var pixelData = Data(bytes: pixels, count: byteCount)
-        if hasAlpha {
-            pixelData.withUnsafeMutableBytes { rawBuffer in
-                guard let base = rawBuffer.baseAddress else { return }
-                var buffer = vImage_Buffer(
-                    data: base,
-                    height: vImagePixelCount(height),
-                    width: vImagePixelCount(width),
-                    rowBytes: rowBytes
-                )
-                vImagePremultiplyData_RGBA8888(&buffer, &buffer, vImage_Flags(kvImageNoFlags))
+            guard avifDecoderSetIOMemory(decoder, baseAddress, data.count) == AVIF_RESULT_OK,
+                  avifDecoderParse(decoder) == AVIF_RESULT_OK,
+                  avifDecoderNextImage(decoder) == AVIF_RESULT_OK,
+                  let avifImagePtr = decoder.pointee.image else {
+                throw ImageDecodingError.unknown
             }
+
+            let decodedImage = avifImagePtr.pointee
+            guard decodedImage.width > 0, decodedImage.height > 0 else {
+                throw ImageDecodingError.unknown
+            }
+
+            let hasAlpha = decodedImage.alphaPlane != nil
+            var rgb = avifRGBImage()
+            avifRGBImageSetDefaults(&rgb, avifImagePtr)
+            // Always convert 8/10/12-bit YUV planes down to 8-bit per component RGBA.
+            rgb.depth = 8
+            rgb.format = AVIF_RGB_FORMAT_RGBA
+            rgb.alphaPremultiplied = hasAlpha ? AVIF_TRUE : AVIF_FALSE
+            guard avifRGBImageAllocatePixels(&rgb) == AVIF_RESULT_OK else {
+                throw ImageDecodingError.unknown
+            }
+            defer { avifRGBImageFreePixels(&rgb) }
+
+            guard avifImageYUVToRGB(avifImagePtr, &rgb) == AVIF_RESULT_OK,
+                  let pixels = rgb.pixels else {
+                throw ImageDecodingError.unknown
+            }
+
+            let width = Int(rgb.width)
+            let height = Int(rgb.height)
+            let rowBytes = Int(rgb.rowBytes)
+            let byteCount = rowBytes * height
+            guard byteCount > 0 else {
+                throw ImageDecodingError.unknown
+            }
+
+            let pixelData = Data(bytes: pixels, count: byteCount)
+            guard let provider = CGDataProvider(data: pixelData as CFData) else {
+                throw ImageDecodingError.unknown
+            }
+
+            let colorSpace = resolveColorSpace(for: decodedImage)
+            let alphaInfo: CGImageAlphaInfo = hasAlpha ? .premultipliedLast : .noneSkipLast
+            let bitmapInfo = CGBitmapInfo(rawValue: alphaInfo.rawValue)
+
+            guard let cgImage = CGImage(
+                width: width,
+                height: height,
+                bitsPerComponent: 8,
+                bitsPerPixel: 32,
+                bytesPerRow: rowBytes,
+                space: colorSpace,
+                bitmapInfo: bitmapInfo,
+                provider: provider,
+                decode: nil,
+                shouldInterpolate: true,
+                intent: .defaultIntent
+            ) else {
+                throw ImageDecodingError.unknown
+            }
+
+            return (cgImage, resolveOrientation(for: decodedImage))
         }
-
-        guard let provider = CGDataProvider(data: pixelData as CFData) else {
-            throw ImageDecodingError.unknown
-        }
-
-        let colorSpace = resolveColorSpace(for: decodedImage)
-        let alphaInfo: CGImageAlphaInfo = hasAlpha ? .premultipliedLast : .noneSkipLast
-        let bitmapInfo = CGBitmapInfo(rawValue: alphaInfo.rawValue)
-
-        guard let cgImage = CGImage(
-            width: width,
-            height: height,
-            bitsPerComponent: 8,
-            bitsPerPixel: 32,
-            bytesPerRow: rowBytes,
-            space: colorSpace,
-            bitmapInfo: bitmapInfo,
-            provider: provider,
-            decode: nil,
-            shouldInterpolate: true,
-            intent: .defaultIntent
-        ) else {
-            throw ImageDecodingError.unknown
-        }
-
-        return (cgImage, resolveOrientation(for: decodedImage))
     }
 
     private static func resolveColorSpace(for image: avifImage) -> CGColorSpace {
@@ -144,9 +148,11 @@ internal struct BlazeAVIFImageDecoder: ImageDecoding, Sendable {
             }
         }
 
-        switch (image.colorPrimaries, image.transferCharacteristics) {
+        switch (Int(image.colorPrimaries), Int(image.transferCharacteristics)) {
         case (AVIF_COLOR_PRIMARIES_SMPTE432, _):
             return CGColorSpace(name: CGColorSpace.displayP3) ?? CGColorSpaceCreateDeviceRGB()
+        case (AVIF_COLOR_PRIMARIES_BT2020, _):
+            return CGColorSpace(name: CGColorSpace.itur_2020) ?? CGColorSpaceCreateDeviceRGB()
         case (AVIF_COLOR_PRIMARIES_BT709, AVIF_TRANSFER_CHARACTERISTICS_BT709):
             return CGColorSpace(name: CGColorSpace.itur_709) ?? CGColorSpaceCreateDeviceRGB()
         default:
@@ -168,7 +174,7 @@ internal struct BlazeAVIFImageDecoder: ImageDecoding, Sendable {
             }
         }
 
-        // ISO/IEC 23008-12: irot (angle * 90 CCW) is applied before imir (axis 0 = vertical axis / left-right flip, axis 1 = horizontal axis / top-bottom flip).
+        // ISO/IEC 23008-12: irot (angle * 90 CCW) is applied before imir (axis 0 = vertical axis / top-bottom flip, axis 1 = horizontal axis / left-right flip).
         let isVerticalAxisMirror = image.imir.axis == 0
         switch (angle, isVerticalAxisMirror) {
         case (0, true): return .upMirrored
