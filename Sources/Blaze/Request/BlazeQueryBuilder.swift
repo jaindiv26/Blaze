@@ -303,7 +303,14 @@ public struct BlazeQueryBuilder: Sendable, Equatable {
     }
 
     private static func parseRelativeComponents(_ relativePath: String) throws -> URLComponents {
+        let trimmed = relativePath.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.hasPrefix("//") {
+            throw BlazeError.invalidURL(relativePath)
+        }
         if let direct = URLComponents(string: relativePath) {
+            if direct.scheme != nil || direct.host != nil {
+                throw BlazeError.invalidURL(relativePath)
+            }
             return direct
         }
         // Reject malformed percent-encoding (e.g. trailing `%` or `%ZZ`) instead of silently double-encoding.
@@ -311,7 +318,9 @@ public struct BlazeQueryBuilder: Sendable, Equatable {
             throw BlazeError.invalidURL(relativePath)
         }
         let sanitized = encodeUnescapedSpacesAndNonASCII(relativePath)
-        guard let recovered = URLComponents(string: sanitized) else {
+        guard let recovered = URLComponents(string: sanitized),
+              recovered.scheme == nil,
+              recovered.host == nil else {
             throw BlazeError.invalidURL(relativePath)
         }
         return recovered

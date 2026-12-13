@@ -33,6 +33,19 @@ public protocol BlazeBodyEncoder: Sendable {
     func encode(_ body: BlazeRequestBody) throws -> Data
 }
 
+/// Protocol for multipart body encoders capable of streaming directly to temporary files
+/// to avoid loading large attachments into memory.
+public protocol BlazeMultipartBodyEncoding: BlazeBodyEncoder {
+    func encodeToTemporaryFile(_ body: BlazeRequestBody) throws -> URL
+    func encodeToTemporaryFile(_ body: BlazeRequestBody, filenamePrefix: String) throws -> URL
+}
+
+public extension BlazeMultipartBodyEncoding {
+    func encodeToTemporaryFile(_ body: BlazeRequestBody, filenamePrefix: String) throws -> URL {
+        try encodeToTemporaryFile(body)
+    }
+}
+
 /// Type-safe container of request body payloads supported across standard and custom encoders.
 public enum BlazeRequestBody: Sendable {
     case encodable(any Encodable & Sendable)
@@ -42,6 +55,32 @@ public enum BlazeRequestBody: Sendable {
     case text(String)
     case data(Data)
     case fileURL(URL)
+
+    internal func estimatedDiskPayloadSize() -> Int? {
+        switch self {
+        case .fileURL(let url):
+            return (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize)
+        case .multipartParts(let parts):
+            var total = 0
+            for part in parts {
+                switch part.source {
+                case .data(let d):
+                    total += d.count
+                case .fileURL(let url):
+                    if let sz = try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize {
+                        total += sz
+                    }
+                }
+            }
+            return total
+        case .data(let raw):
+            return raw.count
+        case .text(let s):
+            return s.utf8.count
+        case .encodable, .jsonObject, .formFields:
+            return nil
+        }
+    }
 }
 
 /// Sendable JSON value tree for untyped dictionary payloads.
@@ -249,17 +288,31 @@ public struct BlazeFormURLEncodedBodyEncoder: BlazeBodyEncoder {
                 return true
             }
         case .jsonObject(let obj):
-            pairs = obj.compactMap { key, val -> (String, String)? in
+            let nestedEncoder = JSONEncoder()
+            nestedEncoder.outputFormatting = [.sortedKeys]
+            pairs = try obj.compactMap { key, val -> (String, String)? in
                 guard !key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+                let resolved: String?
                 switch val {
                 case .string(let s):
-                    if dropEmptyValues && s.isEmpty { return nil }
-                    return (key, s)
-                case .int(let i): return (key, String(i))
-                case .double(let d): return (key, String(d))
-                case .bool(let b): return (key, b ? "true" : "false")
-                default: return nil
+                    resolved = s
+                case .int(let i):
+                    resolved = String(i)
+                case .double(let d):
+                    resolved = String(d)
+                case .bool(let b):
+                    resolved = b ? "true" : "false"
+                case .array, .object:
+                    let json = try nestedEncoder.encode(val)
+                    resolved = String(decoding: json, as: UTF8.self)
+                case .null:
+                    resolved = nil
                 }
+                guard let valueString = resolved else { return nil }
+                if dropEmptyValues && valueString.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    return nil
+                }
+                return (key, valueString)
             }
         case .encodable(let value):
             let jsonEncoder = JSONEncoder()
@@ -331,7 +384,7 @@ public struct BlazeFormURLEncodedBodyEncoder: BlazeBodyEncoder {
     }
 }
 
-public struct BlazeMultipartBodyEncoder: BlazeBodyEncoder {
+public struct BlazeMultipartBodyEncoder: BlazeMultipartBodyEncoding {
     public let boundary: String
     public var contentTypeHeader: String { "multipart/form-data; boundary=\(boundary)" }
 
@@ -364,9 +417,13 @@ public struct BlazeMultipartBodyEncoder: BlazeBodyEncoder {
     /// Streams multipart sections and `.fileURL` contents in 64 KB chunks directly to a temporary file
     /// for memory-safe `URLSession.uploadTask(with:fromFile:)` uploads.
     public func encodeToTemporaryFile(_ body: BlazeRequestBody) throws -> URL {
+        try encodeToTemporaryFile(body, filenamePrefix: "blaze-upload-")
+    }
+
+    public func encodeToTemporaryFile(_ body: BlazeRequestBody, filenamePrefix: String) throws -> URL {
         let parts = try extractParts(from: body)
         let tempURL = FileManager.default.temporaryDirectory
-            .appendingPathComponent("blaze-upload-\(UUID().uuidString).multipart")
+            .appendingPathComponent("\(filenamePrefix)\(UUID().uuidString).multipart")
         FileManager.default.createFile(atPath: tempURL.path, contents: nil)
         let handle = try FileHandle(forWritingTo: tempURL)
         var completed = false
@@ -378,6 +435,7 @@ public struct BlazeMultipartBodyEncoder: BlazeBodyEncoder {
         }
 
         let lineBreakData = Data("\r\n".utf8)
+        let chunkSize = 64 * 1024
         for part in parts {
             try Task.checkCancellation()
             try handle.write(contentsOf: headerData(for: part))
@@ -385,32 +443,25 @@ public struct BlazeMultipartBodyEncoder: BlazeBodyEncoder {
             case .data(let raw):
                 try handle.write(contentsOf: raw)
             case .fileURL(let url):
-                guard let stream = InputStream(url: url) else {
-                    throw BlazeError.encodingFailed("Unable to open stream for multipart file '\(url.lastPathComponent)'.")
+                let sourceHandle: FileHandle
+                do {
+                    sourceHandle = try FileHandle(forReadingFrom: url)
+                } catch {
+                    throw BlazeError.encodingFailed("Unable to open multipart file '\(url.lastPathComponent)': \(error.localizedDescription)")
                 }
-                stream.open()
-                defer { stream.close() }
-                if stream.streamStatus == .error || stream.streamError != nil {
-                    throw BlazeError.encodingFailed("Unable to open stream for multipart file '\(url.lastPathComponent)'.")
-                }
-                let chunkSize = 64 * 1024
-                var buffer = [UInt8](repeating: 0, count: chunkSize)
-                try buffer.withUnsafeMutableBytes { rawBuffer in
-                    guard let baseAddress = rawBuffer.baseAddress else { return }
-                    let bytePointer = baseAddress.assumingMemoryBound(to: UInt8.self)
-                    while stream.hasBytesAvailable {
-                        try Task.checkCancellation()
-                        let readCount = stream.read(bytePointer, maxLength: chunkSize)
-                        if readCount < 0 {
-                            let reason = stream.streamError?.localizedDescription ?? "stream read failure"
-                            throw BlazeError.encodingFailed("Error streaming multipart file '\(url.lastPathComponent)': \(reason)")
-                        }
-                        if readCount == 0 {
-                            break
-                        }
-                        let chunkSlice = Data(bytesNoCopy: baseAddress, count: readCount, deallocator: .none)
-                        try handle.write(contentsOf: chunkSlice)
+                defer { try? sourceHandle.close() }
+                while true {
+                    try Task.checkCancellation()
+                    let chunk: Data?
+                    do {
+                        chunk = try sourceHandle.read(upToCount: chunkSize)
+                    } catch {
+                        throw BlazeError.encodingFailed("Error streaming multipart file '\(url.lastPathComponent)': \(error.localizedDescription)")
                     }
+                    guard let chunk, !chunk.isEmpty else {
+                        break
+                    }
+                    try handle.write(contentsOf: chunk)
                 }
             }
             try handle.write(contentsOf: lineBreakData)

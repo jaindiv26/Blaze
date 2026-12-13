@@ -137,6 +137,18 @@ public struct BlazeCDNConfiguration: BlazeCDNClientConfiguring, Sendable {
     public var protocolClasses: [AnyClass]?
     /// Optional escape hatch invoked on the configured `URLSessionConfiguration` immediately before `URLSession` creation.
     public var urlSessionConfigurationModifier: (@Sendable (URLSessionConfiguration) -> Void)?
+    /// Cooldown duration (in seconds) applied per host after HTTP/3 QUIC transport fallback.
+    public var http3FallbackCooldown: TimeInterval
+    /// Structured event monitors notified of CDN request creation, task resume/cancel, metrics, and completion.
+    public var eventMonitors: [any BlazeEventMonitor]
+    /// Accepted HTTP status code range for CDN asset responses (defaults to `200...299`).
+    public var acceptableStatusCodes: ClosedRange<Int>
+    /// Immediately fails requests with `.notConnectedToInternet` when path monitor indicates offline state.
+    public var offlineFastFail: Bool
+    /// Automatically lowers image quality to `constrainedNetworkQuality` under Low Data Mode (`isConstrained`).
+    public var adaptQualityForConstrainedNetwork: Bool
+    /// Image quality (`1...100`) used when `adaptQualityForConstrainedNetwork` triggers under Low Data Mode.
+    public var constrainedNetworkQuality: Int
 
     /// Guarantees no SSL pinning is enforced by Blaze CDN layer by default.
     public let sslPinningEnabled: Bool = false
@@ -194,7 +206,13 @@ public struct BlazeCDNConfiguration: BlazeCDNClientConfiguring, Sendable {
         mp4CodecQueryKey: String = "codec",
         mp4CodecQueryValue: String = "h264",
         protocolClasses: [AnyClass]? = nil,
-        urlSessionConfigurationModifier: (@Sendable (URLSessionConfiguration) -> Void)? = nil
+        urlSessionConfigurationModifier: (@Sendable (URLSessionConfiguration) -> Void)? = nil,
+        http3FallbackCooldown: TimeInterval = 300,
+        eventMonitors: [any BlazeEventMonitor] = [],
+        acceptableStatusCodes: ClosedRange<Int> = 200...299,
+        offlineFastFail: Bool = false,
+        adaptQualityForConstrainedNetwork: Bool = false,
+        constrainedNetworkQuality: Int = 60
     ) {
         self.baseURL = baseURL
         self.headers = headers
@@ -237,5 +255,11 @@ public struct BlazeCDNConfiguration: BlazeCDNClientConfiguring, Sendable {
         self.mp4CodecQueryValue = mp4CodecQueryValue
         self.protocolClasses = protocolClasses
         self.urlSessionConfigurationModifier = urlSessionConfigurationModifier
+        self.http3FallbackCooldown = max(0, http3FallbackCooldown)
+        self.eventMonitors = eventMonitors
+        self.acceptableStatusCodes = acceptableStatusCodes
+        self.offlineFastFail = offlineFastFail
+        self.adaptQualityForConstrainedNetwork = adaptQualityForConstrainedNetwork
+        self.constrainedNetworkQuality = min(max(1, constrainedNetworkQuality), 100)
     }
 }

@@ -50,18 +50,24 @@ public final class BlazeRequestHandle<Response: Sendable>: Sendable {
     private let task: Task<BlazeResponse<Response>, Error>
     private let onCancel: @Sendable () -> Void
     public let progress: AsyncStream<BlazeTransferProgress>
+    public let uploadProgress: AsyncStream<BlazeTransferProgress>
+    public let downloadProgress: AsyncStream<BlazeTransferProgress>
 
     internal init(
         requestID: UUID,
         cancellationKey: String?,
         task: Task<BlazeResponse<Response>, Error>,
         progress: AsyncStream<BlazeTransferProgress>,
+        uploadProgress: AsyncStream<BlazeTransferProgress>? = nil,
+        downloadProgress: AsyncStream<BlazeTransferProgress>? = nil,
         onCancel: @escaping @Sendable () -> Void
     ) {
         self.requestID = requestID
         self.cancellationKey = cancellationKey
         self.task = task
         self.progress = progress
+        self.uploadProgress = uploadProgress ?? AsyncStream { $0.finish() }
+        self.downloadProgress = downloadProgress ?? progress
         self.onCancel = onCancel
     }
 
@@ -118,6 +124,7 @@ public final class BlazeDownloadHandle: Sendable {
     public let requestID: UUID
     public let cancellationKey: String?
     public let progress: AsyncStream<BlazeTransferProgress>
+    public var downloadProgress: AsyncStream<BlazeTransferProgress> { progress }
     private let task: Task<BlazeDownloadResult, Error>
     private let onCancel: @Sendable () -> Void
     private let onCancelProducingResumeData: @Sendable () async -> Data?
@@ -198,6 +205,7 @@ public protocol BlazeRequest: Sendable {
     var acceptableStatusCodes: ClosedRange<Int>? { get }
     var acceptableContentTypes: Set<String>? { get }
     var streamDecompressionEnabled: Bool? { get }
+    var responseValidator: BlazeResponseValidator? { get }
 }
 
 public extension BlazeRequest {
@@ -227,6 +235,7 @@ public extension BlazeRequest {
     var acceptableStatusCodes: ClosedRange<Int>? { nil }
     var acceptableContentTypes: Set<String>? { nil }
     var streamDecompressionEnabled: Bool? { nil }
+    var responseValidator: BlazeResponseValidator? { nil }
 }
 
 /// Concrete convenience implementation of `BlazeRequest` for ad-hoc or builder-style calls.
@@ -255,6 +264,7 @@ public struct AnyBlazeRequest<Response: Decodable & Sendable>: BlazeRequest {
     public let acceptableStatusCodes: ClosedRange<Int>?
     public let acceptableContentTypes: Set<String>?
     public let streamDecompressionEnabled: Bool?
+    public let responseValidator: BlazeResponseValidator?
 
     public init(
         method: BlazeHTTPMethod = .get,
@@ -280,7 +290,8 @@ public struct AnyBlazeRequest<Response: Decodable & Sendable>: BlazeRequest {
         redirectPolicy: BlazeRedirectPolicy? = nil,
         acceptableStatusCodes: ClosedRange<Int>? = nil,
         acceptableContentTypes: Set<String>? = nil,
-        streamDecompressionEnabled: Bool? = nil
+        streamDecompressionEnabled: Bool? = nil,
+        responseValidator: BlazeResponseValidator? = nil
     ) {
         self.method = method
         self.path = path
@@ -306,5 +317,6 @@ public struct AnyBlazeRequest<Response: Decodable & Sendable>: BlazeRequest {
         self.acceptableStatusCodes = acceptableStatusCodes
         self.acceptableContentTypes = acceptableContentTypes
         self.streamDecompressionEnabled = streamDecompressionEnabled
+        self.responseValidator = responseValidator
     }
 }

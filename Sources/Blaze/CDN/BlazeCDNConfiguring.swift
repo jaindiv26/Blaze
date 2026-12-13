@@ -22,6 +22,8 @@ public protocol BlazeCDNBaseConfiguring: Sendable {
     var protocolClasses: [AnyClass]? { get }
     var urlSessionConfigurationModifier: (@Sendable (URLSessionConfiguration) -> Void)? { get }
     var sslPinningEnabled: Bool { get }
+    var acceptableStatusCodes: ClosedRange<Int> { get }
+    var offlineFastFail: Bool { get }
 }
 
 public extension BlazeCDNBaseConfiguring {
@@ -42,15 +44,21 @@ public extension BlazeCDNBaseConfiguring {
     var protocolClasses: [AnyClass]? { nil }
     var urlSessionConfigurationModifier: (@Sendable (URLSessionConfiguration) -> Void)? { nil }
     var sslPinningEnabled: Bool { false }
+    var acceptableStatusCodes: ClosedRange<Int> { 200...299 }
+    var offlineFastFail: Bool { false }
 }
 
 /// Opt-in CDN image dimension bucketing (disabled by default).
 public protocol BlazeCDNImageBucketConfiguring: Sendable {
     var bucketPolicy: BlazeImageBucketPolicy { get }
+    var adaptQualityForConstrainedNetwork: Bool { get }
+    var constrainedNetworkQuality: Int { get }
 }
 
 public extension BlazeCDNImageBucketConfiguring {
     var bucketPolicy: BlazeImageBucketPolicy { .disabled }
+    var adaptQualityForConstrainedNetwork: Bool { false }
+    var constrainedNetworkQuality: Int { 60 }
 }
 
 /// Opt-in CDN memory and disk caching (`0` bytes and `.reloadIgnoringCache` by default).
