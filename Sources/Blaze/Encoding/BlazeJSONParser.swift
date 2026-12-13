@@ -136,10 +136,10 @@ public struct BlazeJSONDecodingOptions: Sendable {
     }
 }
 
-/// Toggleable JSON decoder choosing between native iOS 17+ `Foundation.JSONDecoder` (default)
-/// and optional `ZippyJSONDecoder`.
+/// Toggleable JSON decoder defaulting to `ZippyJSONDecoder` (`defaultUseZippyJSON == true`),
+/// with optional fallback to `Foundation.JSONDecoder` (or automatically when `allowsJSON5 == true`).
 public struct BlazeJSONParser: BlazeJSONOptionsConfigurable, Sendable {
-    public static let defaultUseZippyJSON = false
+    public static let defaultUseZippyJSON = true
     private static let maxPooledKeys = 16
 
     private enum StandardPoolKey: Hashable, Sendable {

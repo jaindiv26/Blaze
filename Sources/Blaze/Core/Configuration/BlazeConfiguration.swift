@@ -6,7 +6,7 @@ import Foundation
 /// Only basic transport settings are active by default; advanced capabilities
 /// (Brotli, retries, caching, OOM purging, metrics, interceptor logging, User-Agent,
 /// HTTP/3, circuit breaker, rate limiting, coalescing) are toggled OFF unless explicitly enabled.
-/// JSON decoding defaults to native iOS 17+ `Foundation.JSONDecoder` unless `enableZippyJSON` is enabled.
+/// JSON decoding defaults to `ZippyJSONDecoder` unless `enableZippyJSON` is set to `false`.
 public struct BlazeConfiguration: BlazeClientConfiguring, Sendable {
     /// Default base URL for API requests. Can be updated dynamically at runtime via `BlazeClient.updateHost` / `updateBaseURL`.
     public var baseURL: URL
@@ -16,7 +16,7 @@ public struct BlazeConfiguration: BlazeClientConfiguring, Sendable {
     public var enableBrotliCompression: Bool
     /// Toggles Brotli compression on outbound request payloads (`Content-Encoding: br`).
     public var enableRequestBodyCompression: Bool
-    /// Toggles optional `ZippyJSONDecoder` vs native iOS 17+ `Foundation.JSONDecoder`.
+    /// Toggles `ZippyJSONDecoder` (enabled by default) vs `Foundation.JSONDecoder`.
     public var enableZippyJSON: Bool
     /// JSON key & date decoding options.
     public var jsonDecodingOptions: BlazeJSONDecodingOptions

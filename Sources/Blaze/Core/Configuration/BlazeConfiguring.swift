@@ -80,7 +80,7 @@ public extension BlazeCompressionConfiguring {
 }
 
 /// JSON decoding, response-size protection & error body capture configuration.
-/// Uses native iOS 17+ `Foundation.JSONDecoder` (`useZippyJSON == false`) by default.
+/// Uses `ZippyJSONDecoder` (`useZippyJSON == true`) by default.
 public protocol BlazeDecodingConfiguring: Sendable {
     var useZippyJSON: Bool { get }
     var jsonDecodingOptions: BlazeJSONDecodingOptions { get }
@@ -89,7 +89,7 @@ public protocol BlazeDecodingConfiguring: Sendable {
 }
 
 public extension BlazeDecodingConfiguring {
-    var useZippyJSON: Bool { false }
+    var useZippyJSON: Bool { BlazeJSONParser.defaultUseZippyJSON }
     var jsonDecodingOptions: BlazeJSONDecodingOptions { .default }
     var captureBackendErrorBody: Bool { false }
     var maxResponseBodyBytes: Int? { nil }
@@ -217,7 +217,7 @@ public extension BlazeBackgroundSessionConfiguring {
 /// Composed configuration protocol for `BlazeClient`.
 ///
 /// Minimal adopters only need to provide `baseURL`; every advanced capability defaults to OFF,
-/// while JSON decoding defaults to native iOS 17+ `Foundation.JSONDecoder`.
+/// while JSON decoding defaults to `ZippyJSONDecoder`.
 public protocol BlazeClientConfiguring:
     BlazeBaseConfiguring,
     BlazeTransportProtocolConfiguring,

@@ -1,5 +1,7 @@
 import AVFoundation
 import Foundation
+import ImageIO
+import Nuke
 import Testing
 import UIKit
 @testable import Blaze
@@ -303,5 +305,77 @@ struct BlazeCDNAndPrefetchTests {
         #expect(paths.contains("/launch/hero.png"))
         #expect(paths.contains("/launch/terms.pdf"))
         #expect(paths.contains("/action/avatar.png"))
+    }
+
+    @Test("BlazeAVIFImageDecoder sniffs AVIF containers and rejects invalid payloads")
+    func avifDecoderSniffingAndErrorHandling() throws {
+        let pngData = Self.makeSamplePNGData()
+        #expect(BlazeAVIFImageDecoder.isAVIFData(pngData) == false)
+        #expect(BlazeAVIFImageDecoder.isAVIFData(Self.minimalGIFData) == false)
+        #expect(BlazeAVIFImageDecoder.isAVIFData(Data()) == false)
+
+        let fakeFtypAVIF = Data([0x00, 0x00, 0x00, 0x18]) + Data("ftypavif".utf8) + Data(repeating: 0x00, count: 12)
+        #expect(BlazeAVIFImageDecoder.isAVIFData(fakeFtypAVIF) == true)
+        #expect(BlazeAVIFImageDecoder(context: ImageDecodingContext(request: ImageRequest(url: URL(string: "https://example.com/a.avif")!), data: fakeFtypAVIF, isCompleted: true)) != nil)
+        #expect(BlazeAVIFImageDecoder(context: ImageDecodingContext(request: ImageRequest(url: URL(string: "https://example.com/a.avif")!), data: fakeFtypAVIF, isCompleted: false)) == nil)
+        #expect(throws: ImageDecodingError.self) {
+            try BlazeAVIFImageDecoder().decode(fakeFtypAVIF)
+        }
+    }
+
+    @Test("BlazeCDNClient decodes AVIF via libavif as 8-bit CGImage while keeping iOS 17 strictly WebP")
+    func cdnDecodesAVIFAs8Bit() async throws {
+        #expect(BlazeImageFormat.preferred(forMajorOSVersion: 17) == .webp)
+        #expect(BlazeImageFormat.preferred(forMajorOSVersion: 18) == .avif)
+
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1.0
+        let renderer = UIGraphicsImageRenderer(size: CGSize(width: 4, height: 4), format: format)
+        let sourceImage = renderer.image { ctx in
+            UIColor.systemBlue.withAlphaComponent(0.5).setFill()
+            ctx.fill(CGRect(x: 0, y: 0, width: 4, height: 4))
+        }
+        let cgSource = try #require(sourceImage.cgImage)
+        let mutableData = CFDataCreateMutable(nil, 0)!
+        let destination = try #require(
+            CGImageDestinationCreateWithData(mutableData, "public.avif" as CFString, 1, nil)
+        )
+        CGImageDestinationAddImage(destination, cgSource, nil)
+        #expect(CGImageDestinationFinalize(destination) == true)
+        let avifBytes = mutableData as Data
+        #expect(BlazeAVIFImageDecoder.isAVIFData(avifBytes) == true)
+
+        let cdnHost = "cdn-avif-\(UUID().uuidString).blaze.test"
+        defer { MockURLProtocol.unregister(host: cdnHost) }
+
+        MockURLProtocol.register(host: cdnHost) { req in
+            let res = HTTPURLResponse(
+                url: req.url!,
+                statusCode: 200,
+                httpVersion: nil,
+                headerFields: ["Content-Type": "image/avif"]
+            )!
+            return (res, avifBytes)
+        }
+
+        let cdnClient = BlazeCDNClient(
+            configuration: BlazeCDNConfiguration(
+                baseURL: URL(string: "https://\(cdnHost)")!,
+                diskCacheNamespace: "avif-\(UUID().uuidString)",
+                protocolClasses: [MockURLProtocol.self]
+            ),
+            startNetworkMonitor: false
+        )
+        defer { cdnClient.clearCaches() }
+
+        let result = try await cdnClient.loadImage(
+            BlazeCDNImageRequest(path: "/images/sample.avif", formatOverride: .avif)
+        )
+        let decodedCGImage = try #require(result.image.cgImage)
+        #expect(decodedCGImage.width == cgSource.width)
+        #expect(decodedCGImage.height == cgSource.height)
+        #expect(decodedCGImage.bitsPerComponent == 8)
+        #expect(decodedCGImage.bitsPerPixel == 32)
+        #expect(result.assetType == AssetType("public.avif"))
     }
 }

@@ -309,6 +309,12 @@ public final class BlazeCDNClient: @unchecked Sendable {
             executor: nukeExecutor
         )
         var pipelineConfig = ImagePipeline.Configuration(dataLoader: dataLoader)
+        pipelineConfig.makeImageDecoder = { context in
+            if let avifDecoder = BlazeAVIFImageDecoder(context: context) {
+                return avifDecoder
+            }
+            return ImageDecoderRegistry.shared.decoder(for: context)
+        }
         pipelineConfig.imageCache = configuration.memoryCacheSizeLimitBytes > 0 ? imgCache : nil
         pipelineConfig.dataCachePolicy = .storeOriginalData
         // Cap concurrent image decoding operations to prevent RAM spikes on multi-core devices
