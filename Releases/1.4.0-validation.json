@@ -88,5 +88,7 @@
     "runtime_source_changes": false,
     "runtime_suite_rerun": false,
     "note": "Documentation-only follow-up; existing runtime validation remains applicable."
-  }
+  },
+  "record_kind": "pre_publication_validation_snapshot",
+  "note": "Publication/consumer-adoption fields are historical staging facts; the release was subsequently authorized on 2026-12-22."
 }

@@ -19,13 +19,13 @@ Blaze separates your **REST / Streaming / WebSocket traffic** ([`BlazeClient`](S
 
 ---
 
-## v1.4.0 (unreleased)
+## v1.4.0
 
 - Add absolute-URL requests that bypass query rebuilding, opt-in `rawData` retention across cache, 304, and coalesced responses, and streamed response metadata with byte caps.
 - Add optional, cancellable HTTP 429 cooldowns scoped by origin and fix WebSocket lifetime handling.
-- Earlier unreleased mainline commits already enable AVIF (8-bit/libavif) and ZippyJSON by default; these are not newly authored in this patch.
+- This release also includes libavif-backed 8-bit AVIF decoding and ZippyJSON default enablement from the earlier mainline work.
 
-See [CHANGELOG.md](CHANGELOG.md), [the 1.4.0 release notes](Releases/1.4.0.md), and [the 1.4.0 validation JSON](Releases/1.4.0-validation.json). **Publication is on hold.** The installation example below targets published tag `1.3.0`. Use a local checkout of the `1.4.0` candidate for the new APIs until its tag is published.
+See [CHANGELOG.md](CHANGELOG.md), [the 1.4.0 release notes](Releases/1.4.0.md), and [the 1.4.0 validation JSON](Releases/1.4.0-validation.json). Released as Git tag `1.4.0` through Swift Package Manager. The installation and API examples below target this version.
 
 ---
 
@@ -59,7 +59,7 @@ Add **Blaze** in Xcode (**File → Add Package Dependencies…**) or in `Package
 
 ```swift
 dependencies: [
-    .package(url: "https://github.com/jaindiv26/Blaze.git", from: "1.3.0")
+    .package(url: "https://github.com/jaindiv26/Blaze.git", from: "1.4.0")
 ],
 targets: [
     .target(
@@ -418,7 +418,7 @@ Task {
 
 ---
 
-## Transport Compatibility (staged for 1.4.0)
+## Transport Compatibility (v1.4.0)
 
 Import `Foundation` and `Blaze`. For typed requests, configure a client and send an absolute URL as shown below:
 

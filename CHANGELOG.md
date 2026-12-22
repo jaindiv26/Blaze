@@ -1,8 +1,8 @@
 # Changelog
 
-## [1.4.0] — Unreleased
+## [1.4.0] — 2026-12-22
 
-This version is staged locally. No `1.4.0` tag or GitHub release has been published. Distribution is planned through the [Blaze repository](https://github.com/jaindiv26/Blaze) and Swift Package Manager; there is no separate registry upload.
+Released through the [Blaze repository](https://github.com/jaindiv26/Blaze) as Git tag `1.4.0` and a GitHub release, distributed by Swift Package Manager. There is no separate registry upload.
 
 ### Added
 
@@ -38,7 +38,7 @@ These are pre-existing unreleased changes, not additions authored solely by the 
 - Use separate clients for unrelated backends. Absolute URLs still run client-level authentication adapters, refresh handlers, and policies.
 - Shared cooldowns do not enable retries, change retry budgets, or cancel requests already in flight.
 - Pagination, callable envelopes, method/path validation, vendor Accept headers, signing, and account-scoped cache isolation remain application responsibilities.
-- Until the tag is published, use a local candidate checkout for the new APIs. The README's remote installation example remains at the published `1.3.0` baseline.
+- Pin version `1.4.0` to reproduce this validated release. Swift 6 and iOS 17+ remain required.
 
 ### Validation
 
@@ -47,6 +47,6 @@ These are pre-existing unreleased changes, not additions authored solely by the 
 - Generic iOS Release build passed with code signing disabled; source/test warning and whitespace checks passed.
 - An isolated negative control using the original, unfixed WebSocket source reproduced the recursive-lock process crash on repetition 3 with the identical concurrent regression body. This was not a timeout or an artificial assertion failure.
 
-See the [release preparation notes][1.4.0] and [validation record](Releases/1.4.0-validation.json). Publication remains on hold; preparing these documents does not update any consuming project's dependency.
+See the [release preparation notes][1.4.0] and [validation record](Releases/1.4.0-validation.json). Consumer adoption requires updating the package requirement and resolved version; application-specific transport layers can remain in place.
 
 [1.4.0]: Releases/1.4.0.md
