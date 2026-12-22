@@ -408,6 +408,16 @@ Task {
 
 ---
 
+## Transport Compatibility (staged for 1.4.0)
+
+Use `AnyBlazeRequest(path: "", absoluteURL: url)` for pre-signed URLs or opaque cursor links that must bypass query reconstruction. Do not combine `absoluteURL` with path/query/host/base-URL overrides. It does not disable client-level authentication or policies; use separate clients for unrelated services.
+
+Set `captureResponseBody: true` to keep the decoded-source bytes in `BlazeResponse.rawData` alongside the typed value, including cached and coalesced responses. This is opt-in and reflects enabled response decompression, rather than compressed wire bytes.
+
+`client.streamBytes(request, maximumBytes: limit, onResponse: callback)` exposes the actual HTTP response before chunks, even for empty/error responses, and enforces the tighter of the per-call and client byte caps while receiving and decompressing. The synchronous callback receives unsanitized headers on the session delegate queue; keep it brief. To preserve a compressed payload, use `streamDecompressionEnabled: false` and request `Accept-Encoding: identity`; URLSession's own decoding remains outside Blaze's control.
+
+Inject a `BlazeRetryAfterCoordinator` through `BlazeClient(configuration:retryAfterCoordinator:)` to make HTTP 429 `Retry-After` delay later requests to the same origin. Share one instance across clients only when those clients should share cooldowns. Other origins remain independent; already in-flight requests continue; retries remain separately configured. See [the staged release notes](Releases/1.4.0.md) for the full change scope and publication hold.
+
 ## Streaming, Downloads, SSE & WebSockets
 
 Stream large uploads straight from disk, pause/resume downloads with opaque `resumeData`, consume `text/event-stream` (`Last-Event-ID` auto-reconnect), or connect with the actor-isolated [`BlazeWebSocketClient`](Sources/Blaze/Core/BlazeStreamingAndWebSocket.swift):

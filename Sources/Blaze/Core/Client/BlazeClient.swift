@@ -46,7 +46,8 @@ public final class BlazeClient: @unchecked Sendable {
         metricsTracker: (any BlazeMetricsTracking)? = nil,
         transport: (any BlazeNetworkTransport)? = nil,
         userAgentProvider: BlazeUserAgentProvider? = nil,
-        startNetworkMonitor: Bool = false
+        startNetworkMonitor: Bool = false,
+        retryAfterCoordinator: BlazeRetryAfterCoordinator? = nil
     ) {
         self.configuration = configuration
         self.hostManager = BlazeHostManager(baseURL: configuration.baseURL)
@@ -122,7 +123,8 @@ public final class BlazeClient: @unchecked Sendable {
             eventMonitor: resolvedEventMonitor,
             offlineFastFail: configuration.offlineFastFail,
             redactedQueryParameters: configuration.redactedQueryParameters,
-            metricsTracker: resolvedMetrics
+            metricsTracker: resolvedMetrics,
+            retryAfterCoordinator: retryAfterCoordinator
         )
 
         self.http3CooldownStore = BlazeHTTP3CooldownStore(cooldownDuration: configuration.http3FallbackCooldown)

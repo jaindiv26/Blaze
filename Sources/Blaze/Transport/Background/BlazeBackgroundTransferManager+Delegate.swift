@@ -217,7 +217,7 @@ internal extension BlazeBackgroundTransferManager {
 
     // MARK: - URLSessionDelegate Bridge
 
-    internal final class DelegateBridge: NSObject,
+    final class DelegateBridge: NSObject,
                                          URLSessionDelegate,
                                          URLSessionTaskDelegate,
                                          URLSessionDataDelegate,

@@ -24,6 +24,7 @@ internal struct BlazeResilientExecutor: Sendable {
     let isOfflineCheck: @Sendable () -> Bool
     let redactedQueryParameters: Set<String>
     let metricsTracker: any BlazeMetricsTracking
+    let retryAfterCoordinator: BlazeRetryAfterCoordinator?
 
     init(
         baseURL: URL,
@@ -41,7 +42,8 @@ internal struct BlazeResilientExecutor: Sendable {
         offlineFastFail: Bool = false,
         isOfflineCheck: @escaping @Sendable () -> Bool = { BlazeSharedPathMonitor.shared.isDefinitelyOffline },
         redactedQueryParameters: Set<String>,
-        metricsTracker: any BlazeMetricsTracking
+        metricsTracker: any BlazeMetricsTracking,
+        retryAfterCoordinator: BlazeRetryAfterCoordinator? = nil
     ) {
         self.baseURL = baseURL
         self.exponentialBackoffPolicy = exponentialBackoffPolicy
@@ -59,6 +61,7 @@ internal struct BlazeResilientExecutor: Sendable {
         self.isOfflineCheck = isOfflineCheck
         self.redactedQueryParameters = redactedQueryParameters
         self.metricsTracker = metricsTracker
+        self.retryAfterCoordinator = retryAfterCoordinator
     }
 
     func adaptRequest(
@@ -77,6 +80,25 @@ internal struct BlazeResilientExecutor: Sendable {
             adapted = try await adapter.adapt(adapted, context: context)
         }
         return adapted
+    }
+
+    /// Wait without occupying concurrency permits, then recheck after FIFO handoff
+    /// because a 429 may have arrived while this request was queued at the limiter.
+    func waitForDispatch(host: String, url: URL?, deadline: ContinuousClock.Instant? = nil) async throws {
+        while true {
+            if let retryAfterCoordinator {
+                try await BlazeDeadlineExecutor.run(deadline: deadline) {
+                    try await retryAfterCoordinator.wait(for: url)
+                }
+            }
+            guard let rateLimiter, !host.isEmpty else { return }
+            try await rateLimiter.acquire(host: host)
+            if let retryAfterCoordinator, await retryAfterCoordinator.hasPendingCooldown(for: url) {
+                await rateLimiter.release(host: host)
+                continue
+            }
+            return
+        }
     }
 
     func canScheduleRetry(
@@ -271,14 +293,19 @@ internal struct BlazeResilientExecutor: Sendable {
                     try await breaker.checkAvailability(for: host)
                     passedBreakerCheck = true
                 }
-                if let limiter = rateLimiter, !host.isEmpty {
-                    try await limiter.acquire(host: host)
-                }
+                try await waitForDispatch(host: host, url: adaptedRequest.url, deadline: deadline)
 
                 let attemptOutcome: BlazeAttemptOutcome<Output>
                 do {
                     attemptOutcome = try await BlazeDeadlineExecutor.run(deadline: deadline) {
                         try await performAttempt(adaptedRequest)
+                    }
+                    switch attemptOutcome {
+                    case .success(_, let status, let headers, _, let url),
+                         .httpStatus(let status, let headers, _, _, let url):
+                        if status == 429 {
+                            await retryAfterCoordinator?.record(headers["Retry-After"], for: url ?? adaptedRequest.url)
+                        }
                     }
                     if let limiter = rateLimiter, !host.isEmpty {
                         await limiter.release(host: host)

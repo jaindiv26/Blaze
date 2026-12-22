@@ -72,7 +72,8 @@ internal extension BlazeClient {
             statusCode: sharedResponse.statusCode,
             headers: sharedResponse.headers,
             url: sharedResponse.url,
-            metric: followerMetric
+            metric: followerMetric,
+            rawData: sharedResponse.rawData
         )
     }
 
@@ -112,7 +113,7 @@ internal extension BlazeClient {
             .joined(separator: ",") ?? "*"
         let redirect = String(describing: request.redirectPolicy ?? configuration.redirectPolicy)
 
-        let coalescingKey = "\(baseKey)|cp:\(effectiveCachePolicy)|to:\(effectiveTimeout)|dec:\(decodingToken)|st:\(statusRange.lowerBound)...\(statusRange.upperBound)|ct:\(contentTypes)|rp:\(redirect)"
+        let coalescingKey = "\(baseKey)|cp:\(effectiveCachePolicy)|to:\(effectiveTimeout)|dec:\(decodingToken)|st:\(statusRange.lowerBound)...\(statusRange.upperBound)|ct:\(contentTypes)|rp:\(redirect)|raw:\(request.captureResponseBody)"
         return (coalescingKey, baseURLRequest, adaptedRequest)
     }
 }

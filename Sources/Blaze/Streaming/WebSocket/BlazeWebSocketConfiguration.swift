@@ -146,6 +146,9 @@ internal final class BlazeWebSocketSessionDelegate: NSObject, URLSessionWebSocke
     var onClose: (@Sendable (Int, URLSessionWebSocketTask.CloseCode, Data?) -> Void)?
     var onComplete: (@Sendable (Int, (any Error)?) -> Void)?
     var authenticationChallengeHandler: BlazeAuthenticationChallengeHandler?
+    #if DEBUG
+    var onEventChainLockAcquiredForTesting: (@Sendable () -> Void)?
+    #endif
 
     func urlSession(
         _ session: URLSession,

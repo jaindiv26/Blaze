@@ -120,7 +120,8 @@ internal extension BlazeClient {
                 statusCode: cached.statusCode,
                 headers: cached.headers,
                 url: cached.url,
-                metric: recordedMetric
+                metric: recordedMetric,
+                rawData: request.captureResponseBody ? cached.data : nil
             )
         } catch {
             // Corrupt or schema-mismatched cached payload: evict and fall through to live network fetch.

@@ -4,6 +4,9 @@ import Foundation
 public struct BlazeResponse<Value: Sendable>: Sendable {
     public let requestID: UUID
     public let value: Value
+    /// Bytes passed to the decoder (after enabled decompression), retained only when
+    /// the request opts into captureResponseBody. Not compressed wire bytes.
+    public let rawData: Data?
     public let statusCode: Int
     public let headers: BlazeHeaders
     public let url: URL?
@@ -16,10 +19,12 @@ public struct BlazeResponse<Value: Sendable>: Sendable {
         statusCode: Int,
         headers: BlazeHeaders,
         url: URL?,
-        metric: BlazeAPIMetric?
+        metric: BlazeAPIMetric?,
+        rawData: Data? = nil
     ) {
         self.requestID = requestID
         self.value = value
+        self.rawData = rawData
         self.statusCode = statusCode
         self.headers = headers
         self.url = url

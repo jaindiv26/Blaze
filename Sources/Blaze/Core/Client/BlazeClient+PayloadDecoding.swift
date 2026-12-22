@@ -1,5 +1,16 @@
 import Foundation
 
+// Value-based seam for testing transport decoding without constructing deprecated
+// URLSession metrics fixtures. Production metrics satisfy the same read-only contract.
+internal protocol BlazeTransportDecodingObservation {
+    var networkProtocolName: String? { get }
+    var countOfResponseBodyBytesReceived: Int64 { get }
+    var countOfResponseBodyBytesAfterDecoding: Int64 { get }
+    var resourceFetchType: URLSessionTaskMetrics.ResourceFetchType { get }
+}
+
+extension URLSessionTaskTransactionMetrics: BlazeTransportDecodingObservation {}
+
 internal extension BlazeClient {
     func performWithHTTP3Fallback<T: Sendable>(
         _ adapted: URLRequest,
@@ -466,7 +477,8 @@ internal extension BlazeClient {
                     statusCode: cached.statusCode,
                     headers: mergedHeaders,
                     url: cached.url,
-                    metric: metric
+                    metric: metric,
+                    rawData: request.captureResponseBody ? cached.data : nil
                 )
 
             case .success(let (rawData, responseURL, alreadyDecompressed)):
@@ -546,7 +558,8 @@ internal extension BlazeClient {
                     statusCode: result.statusCode,
                     headers: result.headers,
                     url: responseURL,
-                    metric: metric
+                    metric: metric,
+                    rawData: request.captureResponseBody ? decompressedData : nil
                 )
             }
         } catch {
@@ -674,8 +687,14 @@ internal extension BlazeClient {
         deliveredByteCount: Int
     ) -> Bool {
         guard let metrics else { return false }
-        let lastTx = metrics.transactionMetrics.last { $0.resourceFetchType == .networkLoad }
-            ?? metrics.transactionMetrics.last
+        return wasResponseDecodedByTransport(transactions: metrics.transactionMetrics, deliveredByteCount: deliveredByteCount)
+    }
+
+    static func wasResponseDecodedByTransport<T: BlazeTransportDecodingObservation>(
+        transactions: [T], deliveredByteCount: Int
+    ) -> Bool {
+        let lastTx = transactions.last { $0.resourceFetchType == .networkLoad }
+            ?? transactions.last
         guard let tx = lastTx else { return false }
         guard tx.networkProtocolName != nil,
               tx.countOfResponseBodyBytesReceived > 0 else {

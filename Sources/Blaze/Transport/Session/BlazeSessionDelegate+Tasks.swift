@@ -327,7 +327,7 @@ internal extension BlazeDefaultTrustDelegate {
         }
     }
 
-    internal static func moveDownloadedFile(from location: URL, to destinationURL: URL) throws {
+    static func moveDownloadedFile(from location: URL, to destinationURL: URL) throws {
         try BlazeFileOperations.moveReplacingItem(
             from: location,
             to: destinationURL,

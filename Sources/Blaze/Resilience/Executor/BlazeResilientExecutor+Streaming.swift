@@ -88,10 +88,8 @@ internal extension BlazeResilientExecutor {
                         try await breaker.checkAvailability(for: host)
                         passedBreakerCheck = true
                     }
-                    if let limiter = rateLimiter, !host.isEmpty {
-                        try await limiter.acquire(host: host)
-                        acquiredRateLimit = true
-                    }
+                    try await waitForDispatch(host: host, url: adapted.url)
+                    acquiredRateLimit = rateLimiter != nil && !host.isEmpty
 
                     try Task.checkCancellation()
                     if attempt == 0 {
@@ -129,12 +127,11 @@ internal extension BlazeResilientExecutor {
                     )
                     return
                 } catch {
+                    let classified = BlazeError.classify(error)
                     if acquiredRateLimit, let limiter = rateLimiter, !host.isEmpty {
                         await limiter.release(host: host)
                         acquiredRateLimit = false
                     }
-
-                    let classified = BlazeError.classify(error)
 
                     if !hasYieldedLock.value {
                         if case .backendFailure(let statusCode, let responseHeaders, let bodyData) = classified {
