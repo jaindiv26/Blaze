@@ -15,7 +15,17 @@
 
 ---
 
-Blaze separates your **REST / Streaming / WebSocket traffic** ([`BlazeClient`](Sources/Blaze/Core/BlazeClient.swift), [`BlazeWebSocketClient`](Sources/Blaze/Core/BlazeStreamingAndWebSocket.swift)) from your **Nuke-backed CDN media pipeline** ([`BlazeCDNClient`](Sources/Blaze/CDN/BlazeCDNClient.swift), [`BlazeImage`](Sources/Blaze/CDN/BlazeImageView.swift), [`BlazeMediaPrefetchManager`](Sources/Blaze/CDN/BlazeMediaPrefetcher.swift)). Every optional capability—caching, encryption at rest, retries, Brotli, HTTP/3, circuit breaking, rate limiting, metrics, and OOM purging—is **off by default** and configurable through SOLID/ISP protocols.
+Blaze separates your **REST / Streaming / WebSocket traffic** ([`BlazeClient`](Sources/Blaze/Core/Client/BlazeClient.swift), [`BlazeWebSocketClient`](Sources/Blaze/Streaming/WebSocket/BlazeWebSocketClient.swift)) from your **Nuke-backed CDN media pipeline** ([`BlazeCDNClient`](Sources/Blaze/CDN/BlazeCDNClient.swift), [`BlazeImage`](Sources/Blaze/CDN/UI/BlazeImageView.swift), [`BlazeMediaPrefetchManager`](Sources/Blaze/CDN/BlazeMediaPrefetcher.swift)). Caching, encryption at rest, retries, Brotli, HTTP/3, circuit breaking, rate limiting, metrics, and OOM purging are opt-in and configurable through segregated protocols. ZippyJSON decoding is enabled by default; the CDN pipeline includes the AVIF decoder and prefers AVIF on iOS 18+ and WebP on earlier supported iOS versions.
+
+---
+
+## v1.4.0 (unreleased)
+
+- Add absolute-URL requests that bypass query rebuilding, opt-in `rawData` retention across cache, 304, and coalesced responses, and streamed response metadata with byte caps.
+- Add optional, cancellable HTTP 429 cooldowns scoped by origin and fix WebSocket lifetime handling.
+- Earlier unreleased mainline commits already enable AVIF (8-bit/libavif) and ZippyJSON by default; these are not newly authored in this patch.
+
+See [CHANGELOG.md](CHANGELOG.md), [the 1.4.0 release notes](Releases/1.4.0.md), and [the 1.4.0 validation JSON](Releases/1.4.0-validation.json). **Publication is on hold.** The installation example below targets published tag `1.3.0`. Use a local checkout of the `1.4.0` candidate for the new APIs until its tag is published.
 
 ---
 
@@ -32,7 +42,7 @@ Blaze makes two intentional architectural choices by design:
 
 | Pillar | What Blaze Gives You | Jump To |
 | :--- | :--- | :--- |
-| **Strict Isolation** | Zero header/cookie bleed across requests or between API and CDN sessions | [Headers & Builders](#requests-headers-queries--compression) |
+| **Strict Isolation** | Per-request headers and separate API/CDN sessions; isolate backend authentication with separate clients | [Headers & Builders](#requests-headers-queries--compression) |
 | **SOLID & Default-Off** | Protocol-segregated `BlazeClientConfiguring` / `BlazeCDNClientConfiguring` + DIP testability | [Configuration](#configuration--architecture) |
 | **Auth & Coalescing** | Single-flight `401` token refresh, request adaptation, and identical `GET` flight sharing | [Auth & Cancellation](#auth-coalescing-cancellation--debouncing) |
 | **Encrypted Caching** | RAM + Disk LRU API cache with `ETag` (`304`), `cacheScope`, and optional AES-GCM encryption | [Caching & Errors](#two-tier-encrypted-caching--error-decoding) |
@@ -142,7 +152,7 @@ flowchart LR
 
 ### Configuration & Architecture
 
-Only transport essentials (`baseURL`, headers, timeouts, priority, redirect policy) are active by default. Enable production features cleanly via `BlazeConfiguration` or compose your own config with `BlazeClientConfiguring`:
+Configure transport essentials (`baseURL`, headers, timeouts, priority, redirect policy) with `BlazeConfiguration`, or compose a custom configuration with `BlazeClientConfiguring`. ZippyJSON decoding is enabled by default in Debug and Release; caching, retries, compression, and the other resilience/telemetry options shown below remain opt-in:
 
 ```swift
 import Blaze
@@ -152,7 +162,7 @@ let prodConfig = BlazeConfiguration(
     baseURL: URL(string: "https://api.example.com")!,
     commonHeaders: ["X-App-Platform": "iOS"],
     enableBrotliCompression: true,                 // Accept-Encoding & response br decoding
-    enableZippyJSON: true,                         // Defaults: Foundation in DEBUG, ZippyJSON in Release
+    enableZippyJSON: true,                         // Enabled by default in Debug and Release; false selects Foundation
     jsonDecodingOptions: BlazeJSONDecodingOptions(
         keyDecodingStrategy: .convertFromSnakeCase,
         dateDecodingStrategy: .iso8601
@@ -410,17 +420,72 @@ Task {
 
 ## Transport Compatibility (staged for 1.4.0)
 
-Use `AnyBlazeRequest(path: "", absoluteURL: url)` for pre-signed URLs or opaque cursor links that must bypass query reconstruction. Do not combine `absoluteURL` with path/query/host/base-URL overrides. It does not disable client-level authentication or policies; use separate clients for unrelated services.
+Import `Foundation` and `Blaze`. For typed requests, configure a client and send an absolute URL as shown below:
 
-Set `captureResponseBody: true` to keep the decoded-source bytes in `BlazeResponse.rawData` alongside the typed value, including cached and coalesced responses. This is opt-in and reflects enabled response decompression, rather than compressed wire bytes.
+```swift
+import Foundation
+import Blaze
 
-`client.streamBytes(request, maximumBytes: limit, onResponse: callback)` exposes the actual HTTP response before chunks, even for empty/error responses, and enforces the tighter of the per-call and client byte caps while receiving and decompressing. The synchronous callback receives unsanitized headers on the session delegate queue; keep it brief. To preserve a compressed payload, use `streamDecompressionEnabled: false` and request `Accept-Encoding: identity`; URLSession's own decoding remains outside Blaze's control.
+struct Report: Decodable, Sendable {
+    let id: String
+}
 
-Inject a `BlazeRetryAfterCoordinator` through `BlazeClient(configuration:retryAfterCoordinator:)` to make HTTP 429 `Retry-After` delay later requests to the same origin. Share one instance across clients only when those clients should share cooldowns. Other origins remain independent; already in-flight requests continue; retries remain separately configured. See [the staged release notes](Releases/1.4.0.md) for the full change scope and publication hold.
+let configuration = BlazeConfiguration(
+    baseURL: URL(string: "https://reports.example.com")!,
+    enableZippyJSON: false,
+    redirectPolicy: .deny
+)
+let client = BlazeClient(
+    configuration: configuration,
+    retryAfterCoordinator: BlazeRetryAfterCoordinator()
+)
+let opaqueURL = URL(string: "https://reports.example.com/report?z=%2F&empty=&z=2")!
+let request = AnyBlazeRequest<Report>(
+    path: "",
+    allowsRetry: false,
+    absoluteURL: opaqueURL,
+    captureResponseBody: true
+)
+let response = try await client.send(request)
+let report = response.value
+let sourceBytes = response.rawData
+```
+
+An `absoluteURL` bypasses query rebuilding; do not combine it with path, query, host, or base-URL overrides. Client authentication adapters and policies still apply. Use separate clients for unrelated backends. `captureResponseBody` is opt-in and `rawData` contains decoded-source bytes, not necessarily compressed wire bytes; retention also applies to cached, 304, and coalesced responses.
+
+For a separate binary-download backend, deny redirects and request identity encoding if preserving compressed bytes matters:
+
+```swift
+let downloadConfiguration = BlazeConfiguration(
+    baseURL: URL(string: "https://downloads.example.com")!,
+    redirectPolicy: .deny
+)
+let downloadClient = BlazeClient(configuration: downloadConfiguration)
+let downloadURL = URL(string: "https://downloads.example.com/archive.bin")!
+let download = AnyBlazeRequest<Data>(
+    path: "",
+    headers: ["Accept-Encoding": "identity"],
+    allowsRetry: false,
+    streamDecompressionEnabled: false,
+    absoluteURL: downloadURL
+)
+var downloadedByteCount = 0
+for try await chunk in downloadClient.streamBytes(
+    download,
+    maximumBytes: 50_000_000
+) {
+    downloadedByteCount += chunk.count
+    // A real download can forward each chunk to a file or application-owned sink.
+}
+```
+
+`streamBytes` can deliver response metadata through its optional `onResponse` callback before chunks, including for empty or rejected responses and each retry. The synchronous callback runs on the session delegate queue and receives unsanitized headers; keep it brief and avoid logging sensitive headers. Capture only `Sendable`-safe values and synchronize any shared state. The successful-body cap is the tighter of the per-call and client caps and applies while receiving and decompressing; the error-body cap is separate. A zero cap allows an empty body; negative caps are invalid. Disabling Blaze decompression does not guarantee compressed wire bytes because URLSession may decompress independently; the server must honor `Accept-Encoding: identity` for that request.
+
+Inject a `BlazeRetryAfterCoordinator` with `BlazeClient(configuration:retryAfterCoordinator:)` to let HTTP 429 `Retry-After` responses delay later requests to the same origin (scheme, normalized host, and effective port). Share an instance only across clients that should share cooldowns. Cooldown deadlines use monotonic time, are cancellable, and are never shortened. They do not cancel in-flight requests, enable retries, or reserve idle permits. Requests recheck the cooldown after acquiring a rate-limiter permit so a 429 received during queueing is honored. Pagination, callable envelopes, schema validation, signing, and cache-account scoping remain application responsibilities.
 
 ## Streaming, Downloads, SSE & WebSockets
 
-Stream large uploads straight from disk, pause/resume downloads with opaque `resumeData`, consume `text/event-stream` (`Last-Event-ID` auto-reconnect), or connect with the actor-isolated [`BlazeWebSocketClient`](Sources/Blaze/Core/BlazeStreamingAndWebSocket.swift):
+Stream large uploads straight from disk, pause/resume downloads with opaque `resumeData`, consume `text/event-stream` (`Last-Event-ID` auto-reconnect), or connect with the actor-isolated [`BlazeWebSocketClient`](Sources/Blaze/Streaming/WebSocket/BlazeWebSocketClient.swift):
 
 ```swift
 // 1. Disk-streamed multipart upload (zero whole-file RAM buffering)
@@ -567,7 +632,7 @@ cdnClient.purgeInMemoryAssets(reason: .manual)
 
 ## Testing & Mocking
 
-Use pure-Swift [`BlazeNetworkTransport`](Sources/Blaze/Core/BlazeAbstractions.swift) injection for parallel, zero-global-state unit tests—or `protocolClasses` (`[MockURLProtocol.self]`) when exercising the full `URLSession` stack:
+Use pure-Swift [`BlazeNetworkTransport`](Sources/Blaze/Core/Configuration/BlazeAbstractions.swift) injection for parallel, zero-global-state unit tests—or `protocolClasses` (`[MockURLProtocol.self]`) when exercising the full `URLSession` stack:
 
 ```swift
 // Option 1: Pure-Swift `BlazeNetworkTransport` mock (concurrency-safe, no global URLProtocol)

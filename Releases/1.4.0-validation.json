@@ -9,6 +9,7 @@
   "base_commit": "5874a5faab24d3316638039ca0a7b2414169898d",
   "existing_unreleased_commits": 14,
   "changed_files": [
+    "CHANGELOG.md",
     "README.md",
     "Releases/1.4.0-validation.json",
     "Releases/1.4.0.md",
@@ -79,5 +80,13 @@
     "software_installed_or_downloaded": false,
     "gateverge_edited_by_task": false,
     "gateverge_dependency_updated": false
+  },
+  "documentation_validation": {
+    "date": "2026-12-22",
+    "local_markdown_destinations": "passed",
+    "new_readme_examples_swift6_typecheck": "passed against staged iOS Simulator module",
+    "runtime_source_changes": false,
+    "runtime_suite_rerun": false,
+    "note": "Documentation-only follow-up; existing runtime validation remains applicable."
   }
 }
