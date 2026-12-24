@@ -19,13 +19,14 @@ Blaze separates your **REST / Streaming / WebSocket traffic** ([`BlazeClient`](S
 
 ---
 
-## v1.4.0
+## v1.5.0 — In Development
 
-- Add absolute-URL requests that bypass query rebuilding, opt-in `rawData` retention across cache, 304, and coalesced responses, and streamed response metadata with byte caps.
-- Add optional, cancellable HTTP 429 cooldowns scoped by origin and fix WebSocket lifetime handling.
-- This release also includes libavif-backed 8-bit AVIF decoding and ZippyJSON default enablement from the earlier mainline work.
+- Harden absolute-URL validation, including non-empty HTTP(S) hosts and compatibility with custom query-building options.
+- Make debouncing absolute URLs deterministic and isolate streamed-byte accounting, decompression limits, and Retry-After dispatch reservations.
+- Refund unsent rate-limiter and retry-dispatch reservations after cooldown, cancellation, deadlines, or breaker rejection, preventing permit and quota leaks.
+- Preserve response-callback registration around 429 handling and harden streaming overflow and decompression-finalize behavior.
 
-See [CHANGELOG.md](CHANGELOG.md), [the 1.4.0 release notes](Releases/1.4.0.md), and [the 1.4.0 validation JSON](Releases/1.4.0-validation.json). Released as Git tag `1.4.0` through Swift Package Manager. The installation and API examples below target this version.
+See [CHANGELOG.md](CHANGELOG.md) and [the 1.5.0 release notes](Releases/1.5.0.md). Version `1.4.0` remains available as a released baseline; it is documented in [the 1.4.0 release notes](Releases/1.4.0.md) and [validation JSON](Releases/1.4.0-validation.json).
 
 ---
 
@@ -59,7 +60,7 @@ Add **Blaze** in Xcode (**File → Add Package Dependencies…**) or in `Package
 
 ```swift
 dependencies: [
-    .package(url: "https://github.com/jaindiv26/Blaze.git", from: "1.4.0")
+    .package(url: "https://github.com/jaindiv26/Blaze.git", from: "1.5.0")
 ],
 targets: [
     .target(
@@ -297,7 +298,7 @@ let binaryReq = AnyBlazeRequest<BlazeEmptyResponse>(
 
 1. **Adapters & Single-Flight `401` Refresh:** Concurrent `401 Unauthorized` responses coalesce onto a single `refreshCredentials()` task, then replay all queued callers cleanly.
 2. **In-Flight Coalescing (`enableRequestCoalescing: true`):** Concurrent identical `GET` requests share one network task; cancelling one caller leaves other callers alive, and only cancels the upstream task if *all* callers cancel.
-3. **Cancellation Handles & Debouncing:** Cancel by `handle.cancel()`, `cancelRequest(id:)`, `cancelRequests(withKey:)`, or `cancelAllRequests()`, or collapse search keystrokes via `sendDebounced(...)`.
+3. **Cancellation Handles & Debouncing:** Cancel by `handle.cancel()`, `cancelRequest(id:)`, `cancelRequests(withKey:)`, or `cancelAllRequests()`, or collapse search keystrokes via `sendDebounced(...)`. Debounce keys default to `cancellationKey`, then method plus absolute URL for absolute-URL requests, or method plus path for regular requests.
 
 ```swift
 // Search-as-you-type: superseded keystrokes fail cleanly with BlazeError.cancelled
@@ -418,7 +419,7 @@ Task {
 
 ---
 
-## Transport Compatibility (v1.4.0)
+## Transport Compatibility (v1.5.0)
 
 Import `Foundation` and `Blaze`. For typed requests, configure a client and send an absolute URL as shown below:
 
@@ -451,7 +452,7 @@ let report = response.value
 let sourceBytes = response.rawData
 ```
 
-An `absoluteURL` bypasses query rebuilding; do not combine it with path, query, host, or base-URL overrides. Client authentication adapters and policies still apply. Use separate clients for unrelated backends. `captureResponseBody` is opt-in and `rawData` contains decoded-source bytes, not necessarily compressed wire bytes; retention also applies to cached, 304, and coalesced responses.
+An `absoluteURL` bypasses query rebuilding; do not combine it with path, query, host, base-URL, or credential overrides. It must contain a non-empty host and use HTTP or HTTPS. Client authentication adapters and policies still apply. Use separate clients for unrelated backends. `captureResponseBody` is opt-in and `rawData` contains decoded-source bytes, not necessarily compressed wire bytes; retention also applies to cached, 304, and coalesced responses.
 
 For a separate binary-download backend, deny redirects and request identity encoding if preserving compressed bytes matters:
 

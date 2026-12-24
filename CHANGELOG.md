@@ -1,5 +1,32 @@
 # Changelog
 
+## [1.5.0] — In Development
+
+The 1.5.0 updates follow the released 1.4.0 baseline.
+
+### Added
+
+- Absolute-URL debouncing now keys a request by the HTTP method and complete absolute URL when no explicit `cancellationKey` or debounce key is supplied.
+- Streaming dispatch and cooldown tests cover deadline bounds, unsent permit refunds, response-callback cancellation, and isolated debounce behavior.
+
+### Fixed
+
+- Absolute-URL validation now requires a non-empty host and permits compatible custom query-builder options without accepting conflicting path, host, base-URL, credential, or query overrides.
+- Streaming byte totals use overflow-safe arithmetic, decompression size limits reject negative and overflow cases consistently, and unsupported encodings remain pass-through.
+- Response metadata callbacks remain registered without racing 429 hook completion or callback cancellation.
+- Retry-After dispatch waits do not occupy idle permits; a request rechecks the cooldown after limiter handoff.
+- Queued concurrency permits and sliding-window reservations are released when cooldown rechecks, deadlines, cancellation, or circuit-breaker rejection occur before the network attempt starts.
+
+### Upgrade notes
+
+- Pin version `1.5.0` after publication for the 1.5.0 transport and resilience fixes; consumers that require the already published baseline may remain on `1.4.0`.
+- Existing `BlazeRequest` conformers remain source compatible. Absolute URLs must use HTTP(S), omit credentials, and provide a non-empty host.
+- Shared `BlazeRetryAfterCoordinator` behavior remains opt-in and origin-scoped. It does not enable retries or cancel requests already in flight.
+
+### Validation
+
+Validation for the 1.5.0 changes is pending final release-gate testing. Do not report the 1.4.0 validation suite as 1.5.0 validation.
+
 ## [1.4.0] — 2026-12-22
 
 Released through the [Blaze repository](https://github.com/jaindiv26/Blaze) as Git tag `1.4.0` and a GitHub release, distributed by Swift Package Manager. There is no separate registry upload.
