@@ -1,8 +1,8 @@
 # Changelog
 
-## [1.5.0] — In Development
+## [1.5.0] — 2026-12-25
 
-The 1.5.0 updates follow the released 1.4.0 baseline.
+Released as the [`1.5.0` GitHub release](https://github.com/jaindiv26/Blaze/releases/tag/1.5.0), distributed through Swift Package Manager.
 
 ### Added
 
@@ -19,13 +19,13 @@ The 1.5.0 updates follow the released 1.4.0 baseline.
 
 ### Upgrade notes
 
-- Pin version `1.5.0` after publication for the 1.5.0 transport and resilience fixes; consumers that require the already published baseline may remain on `1.4.0`.
+- Pin version `1.5.0` to adopt these transport and resilience fixes; consumers may continue using the released `1.4.0` baseline if they do not need them.
 - Existing `BlazeRequest` conformers remain source compatible. Absolute URLs must use HTTP(S), omit credentials, and provide a non-empty host.
 - Shared `BlazeRetryAfterCoordinator` behavior remains opt-in and origin-scoped. It does not enable retries or cancel requests already in flight.
 
 ### Validation
 
-Validation for the 1.5.0 changes is pending final release-gate testing. Do not report the 1.4.0 validation suite as 1.5.0 validation.
+The GitHub Actions CI run was skipped for this release. No 1.5.0 CI result is claimed; the historical 1.4.0 validation applies only to 1.4.0.
 
 ## [1.4.0] — 2026-12-22
 

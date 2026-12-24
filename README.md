@@ -19,14 +19,14 @@ Blaze separates your **REST / Streaming / WebSocket traffic** ([`BlazeClient`](S
 
 ---
 
-## v1.5.0 — In Development
+## v1.5.0 — Released
 
 - Harden absolute-URL validation, including non-empty HTTP(S) hosts and compatibility with custom query-building options.
 - Make debouncing absolute URLs deterministic and isolate streamed-byte accounting, decompression limits, and Retry-After dispatch reservations.
 - Refund unsent rate-limiter and retry-dispatch reservations after cooldown, cancellation, deadlines, or breaker rejection, preventing permit and quota leaks.
 - Preserve response-callback registration around 429 handling and harden streaming overflow and decompression-finalize behavior.
 
-See [CHANGELOG.md](CHANGELOG.md) and [the 1.5.0 release notes](Releases/1.5.0.md). Version `1.4.0` remains available as a released baseline; it is documented in [the 1.4.0 release notes](Releases/1.4.0.md) and [validation JSON](Releases/1.4.0-validation.json).
+Released as [Git tag 1.5.0](https://github.com/jaindiv26/Blaze/releases/tag/1.5.0) through Swift Package Manager. See [CHANGELOG.md](CHANGELOG.md) and [the 1.5.0 release notes](Releases/1.5.0.md). The earlier 1.4.0 release remains documented in [its release notes](Releases/1.4.0.md) and [validation JSON](Releases/1.4.0-validation.json).
 
 ---
 
