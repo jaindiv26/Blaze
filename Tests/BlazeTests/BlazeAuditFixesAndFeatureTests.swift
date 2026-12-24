@@ -225,42 +225,21 @@ private enum BlazeAuditTestCrypto {
     }
 }
 
-// MARK: - Mock URLSessionTaskMetrics Subclasses for Transport Decode Verification
+// MARK: - Value Metrics Fixtures for Transport Decode Verification
 
-private final class AuditMockTransactionMetrics: URLSessionTaskTransactionMetrics, @unchecked Sendable {
-    private let proto: String?
-    private let rxBytes: Int64
-    private let decodedBytes: Int64
-    private let fetchType: URLSessionTaskMetrics.ResourceFetchType
+private struct AuditMockTransactionMetrics: BlazeTransportDecodingObservation {
+    let networkProtocolName: String?
+    let countOfResponseBodyBytesReceived: Int64
+    let countOfResponseBodyBytesAfterDecoding: Int64
+    let resourceFetchType: URLSessionTaskMetrics.ResourceFetchType
 
-    init(
-        networkProtocolName: String?,
-        received: Int64,
-        afterDecoding: Int64,
-        fetchType: URLSessionTaskMetrics.ResourceFetchType = .networkLoad
-    ) {
-        self.proto = networkProtocolName
-        self.rxBytes = received
-        self.decodedBytes = afterDecoding
-        self.fetchType = fetchType
-        super.init()
+    init(networkProtocolName: String?, received: Int64, afterDecoding: Int64,
+         fetchType: URLSessionTaskMetrics.ResourceFetchType = .networkLoad) {
+        self.networkProtocolName = networkProtocolName
+        countOfResponseBodyBytesReceived = received
+        countOfResponseBodyBytesAfterDecoding = afterDecoding
+        resourceFetchType = fetchType
     }
-
-    override var networkProtocolName: String? { proto }
-    override var countOfResponseBodyBytesReceived: Int64 { rxBytes }
-    override var countOfResponseBodyBytesAfterDecoding: Int64 { decodedBytes }
-    override var resourceFetchType: URLSessionTaskMetrics.ResourceFetchType { fetchType }
-}
-
-private final class AuditMockTaskMetrics: URLSessionTaskMetrics, @unchecked Sendable {
-    private let txs: [URLSessionTaskTransactionMetrics]
-
-    init(transactions: [URLSessionTaskTransactionMetrics]) {
-        self.txs = transactions
-        super.init()
-    }
-
-    override var transactionMetrics: [URLSessionTaskTransactionMetrics] { txs }
 }
 
 // MARK: - Helper Models & Requests
@@ -503,15 +482,15 @@ struct BlazeAuditFixesAndFeatureTests {
             afterDecoding: 50,
             fetchType: .localCache
         )
-        #expect(BlazeClient.wasResponseDecodedByTransport(AuditMockTaskMetrics(transactions: [compressedTx]), deliveredByteCount: 120) == true)
-        #expect(BlazeClient.wasResponseDecodedByTransport(AuditMockTaskMetrics(transactions: [compressedTx]), deliveredByteCount: 80) == false)
-        #expect(BlazeClient.wasResponseDecodedByTransport(AuditMockTaskMetrics(transactions: [equalTx]), deliveredByteCount: 120) == false)
+        #expect(BlazeClient.wasResponseDecodedByTransport(transactions: [compressedTx], deliveredByteCount: 120) == true)
+        #expect(BlazeClient.wasResponseDecodedByTransport(transactions: [compressedTx], deliveredByteCount: 80) == false)
+        #expect(BlazeClient.wasResponseDecodedByTransport(transactions: [equalTx], deliveredByteCount: 120) == false)
         // Redirect hop was compressed, final hop was not -> returns false
-        #expect(BlazeClient.wasResponseDecodedByTransport(AuditMockTaskMetrics(transactions: [compressedTx, equalTx]), deliveredByteCount: 120) == false)
+        #expect(BlazeClient.wasResponseDecodedByTransport(transactions: [compressedTx, equalTx], deliveredByteCount: 120) == false)
         // Fallback to .last when no transaction is .networkLoad
-        #expect(BlazeClient.wasResponseDecodedByTransport(AuditMockTaskMetrics(transactions: [nonNetworkTx]), deliveredByteCount: 50) == true)
+        #expect(BlazeClient.wasResponseDecodedByTransport(transactions: [nonNetworkTx], deliveredByteCount: 50) == true)
         // Empty transactions -> returns false
-        #expect(BlazeClient.wasResponseDecodedByTransport(AuditMockTaskMetrics(transactions: []), deliveredByteCount: 10) == false)
+        #expect(BlazeClient.wasResponseDecodedByTransport(transactions: [AuditMockTransactionMetrics](), deliveredByteCount: 10) == false)
     }
 
     @Test("BlazeExponentialBackoffPolicy supports full, equal, symmetric, and none jitter strategies")

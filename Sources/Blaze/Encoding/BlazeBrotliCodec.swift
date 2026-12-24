@@ -25,24 +25,30 @@ public final class BlazeStreamingDecompressor {
         algorithm: BlazeCompressionAlgorithm,
         maxDecompressedSize: Int = BlazeBrotliCodec.defaultMaxDecompressedSize
     ) throws {
+        guard maxDecompressedSize >= 0 else {
+            throw BlazeError.encodingFailed("maxDecompressedSize must be nonnegative.")
+        }
         self.algorithm = algorithm
         self.maxDecompressedSize = maxDecompressedSize
         let compressionAlgo: Algorithm = (algorithm == .brotli) ? .brotli : .zlib
-        let limit = maxDecompressedSize
+        let limit = UInt64(maxDecompressedSize)
         let trackCRC32 = (algorithm == .gzip)
         self.filter = try OutputFilter(.decompress, using: compressionAlgo, bufferCapacity: 64 * 1024) { [weak self] chunk in
             guard let self, let chunk, !self.exceededLimit else { return }
-            if self.output.count + chunk.count > limit {
+            let (newByteCount, overflow) = self.decompressedByteCount.addingReportingOverflow(UInt64(chunk.count))
+            if overflow || newByteCount > limit {
                 self.exceededLimit = true
                 return
             }
             self.output.append(chunk)
-            self.decompressedByteCount &+= UInt64(chunk.count)
+            self.decompressedByteCount = newByteCount
             if trackCRC32 {
                 self.runningCRC32 = BlazeBrotliCodec.crc32(chunk, seed: self.runningCRC32)
             }
         }
     }
+
+    internal var exceededSizeLimit: Bool { exceededLimit }
 
     public func feed(_ chunk: Data) throws -> Data {
         guard !chunk.isEmpty, let filter else { return Data() }
@@ -56,10 +62,13 @@ public final class BlazeStreamingDecompressor {
         do {
             try filter.write(payloadToFeed)
         } catch {
+            if exceededLimit {
+                throw decompressedSizeLimitError()
+            }
             throw BlazeError.compressionFailed("Streaming \(algorithm) decompression failed: \(error.localizedDescription)")
         }
         if exceededLimit {
-            throw BlazeError.compressionFailed("Decompressed payload exceeded limit of \(maxDecompressedSize) bytes.")
+            throw decompressedSizeLimitError()
         }
         defer { output.removeAll(keepingCapacity: true) }
         return output
@@ -81,16 +90,22 @@ public final class BlazeStreamingDecompressor {
             do {
                 try filter.write(pending)
             } catch {
+                if exceededLimit {
+                    throw decompressedSizeLimitError()
+                }
                 throw BlazeError.compressionFailed("Streaming \(algorithm) finalize failed: \(error.localizedDescription)")
             }
         }
         do {
             try filter.finalize()
         } catch {
+            if exceededLimit {
+                throw decompressedSizeLimitError()
+            }
             throw BlazeError.compressionFailed("Streaming \(algorithm) finalize failed: \(error.localizedDescription)")
         }
         if exceededLimit {
-            throw BlazeError.compressionFailed("Decompressed payload exceeded limit of \(maxDecompressedSize) bytes.")
+            throw decompressedSizeLimitError()
         }
         if algorithm == .gzip && gzipHeaderState.didConsumeAnyInput {
             guard case .body = gzipHeaderState.phase,
@@ -121,6 +136,10 @@ public final class BlazeStreamingDecompressor {
         }
         defer { output.removeAll(keepingCapacity: false) }
         return output
+    }
+
+    private func decompressedSizeLimitError() -> BlazeError {
+        .compressionFailed("Decompressed payload exceeded limit of \(maxDecompressedSize) bytes.")
     }
 
     private struct GzipHeaderParser {

@@ -27,6 +27,19 @@ internal extension BlazeClient {
     }
 
     func resolveURL<R: BlazeRequest>(for request: R) throws -> URL {
+        if let url = request.absoluteURL {
+            let emptyQueryWithSameOptions = BlazeQueryBuilder(
+                dropEmptyValues: request.query.dropEmptyValues,
+                sortKeys: request.query.sortKeys
+            )
+            guard let scheme = url.scheme?.lowercased(), ["http", "https"].contains(scheme),
+                  let host = url.host, !host.isEmpty, url.user == nil, url.password == nil,
+                  request.path.isEmpty, request.baseURLOverride == nil, request.hostOverride == nil,
+                  request.query == emptyQueryWithSameOptions else {
+                throw BlazeError.invalidURL("absoluteURL requires an HTTP(S) URL without credentials and no path, host, base URL or query overrides.")
+            }
+            return url
+        }
         let resolvedBaseURL = try hostManager.resolveBaseURL(
             baseURLOverride: request.baseURLOverride,
             hostOverride: request.hostOverride
@@ -65,7 +78,9 @@ internal extension BlazeClient {
                     return (url, nil, nil, nil)
                 }
 
-            case .multipartParts, .formFields where Self.isMultipartContentType(contentType):
+            case .multipartParts:
+                fallthrough
+            case .formFields where Self.isMultipartContentType(contentType):
                 let encoder = contentType.makeEncoder()
                 let multipartEncoder = (encoder as? any BlazeMultipartBodyEncoding) ?? BlazeMultipartBodyEncoder()
                 let ctHeader = hasExplicitContentType ? nil : encoder.contentTypeHeader

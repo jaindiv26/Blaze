@@ -46,7 +46,8 @@ public final class BlazeClient: @unchecked Sendable {
         metricsTracker: (any BlazeMetricsTracking)? = nil,
         transport: (any BlazeNetworkTransport)? = nil,
         userAgentProvider: BlazeUserAgentProvider? = nil,
-        startNetworkMonitor: Bool = false
+        startNetworkMonitor: Bool = false,
+        retryAfterCoordinator: BlazeRetryAfterCoordinator? = nil
     ) {
         self.configuration = configuration
         self.hostManager = BlazeHostManager(baseURL: configuration.baseURL)
@@ -122,7 +123,8 @@ public final class BlazeClient: @unchecked Sendable {
             eventMonitor: resolvedEventMonitor,
             offlineFastFail: configuration.offlineFastFail,
             redactedQueryParameters: configuration.redactedQueryParameters,
-            metricsTracker: resolvedMetrics
+            metricsTracker: resolvedMetrics,
+            retryAfterCoordinator: retryAfterCoordinator
         )
 
         self.http3CooldownStore = BlazeHTTP3CooldownStore(cooldownDuration: configuration.http3FallbackCooldown)
@@ -480,7 +482,7 @@ public final class BlazeClient: @unchecked Sendable {
         await metrics.record(metric)
     }
 
-    /// Debounces rapid API requests sharing the same `key` (or request `cancellationKey`/`path`).
+    /// Debounces rapid API requests sharing the same `key` (or request `cancellationKey`/URL).
     /// Only the final request after `duration` of inactivity hits the network; superseded calls throw `BlazeError.cancelled`.
     public func sendDebounced<R: BlazeRequest>(
         _ request: R,
@@ -488,7 +490,16 @@ public final class BlazeClient: @unchecked Sendable {
         duration: Duration? = nil,
         cancelInFlight: Bool = true
     ) async throws -> BlazeResponse<R.Response> {
-        let resolvedKey = key ?? request.cancellationKey ?? "\(request.method.rawValue):\(request.path)"
+        let resolvedKey: String
+        if let key {
+            resolvedKey = key
+        } else if let cancellationKey = request.cancellationKey {
+            resolvedKey = cancellationKey
+        } else if let absoluteURL = request.absoluteURL {
+            resolvedKey = "\(request.method.rawValue):absoluteURL:\(absoluteURL.absoluteString)"
+        } else {
+            resolvedKey = "\(request.method.rawValue):\(request.path)"
+        }
         let resolvedDuration = duration ?? request.debounceInterval ?? configuration.defaultDebounceInterval
         return try await debouncer.debounce(
             key: resolvedKey,

@@ -4,12 +4,23 @@ import Foundation
 
 extension BlazeClient {
     /// Streams raw response chunks as they arrive over the socket.
-    public func streamBytes<R: BlazeRequest>(_ request: R) -> AsyncThrowingStream<Data, Error> {
+    /// The optional callback receives the unsanitized HTTP response before body chunks,
+    /// including empty and rejected responses. It runs on the session delegate queue;
+    /// keep it brief and do not log sensitive headers. It can run once per retry attempt.
+    /// maximumBytes limits both received and decompressed successful-body bytes; the client cap remains an upper bound.
+    /// Rejected responses retain the separate bounded backend-error capture policy.
+    public func streamBytes<R: BlazeRequest>(
+        _ request: R,
+        maximumBytes: Int? = nil,
+        onResponse: (@Sendable (HTTPURLResponse) -> Void)? = nil
+    ) -> AsyncThrowingStream<Data, Error> {
         streamBytesInternal(
             request,
             defaultAcceptHeader: "application/json",
             requiredContentTypePrefix: nil,
-            extraHeaders: [:]
+            extraHeaders: [:],
+            maximumBytes: maximumBytes,
+            onResponse: onResponse
         )
     }
 
@@ -134,11 +145,17 @@ extension BlazeClient {
         _ request: R,
         defaultAcceptHeader: String,
         requiredContentTypePrefix: String?,
-        extraHeaders: [String: String]
+        extraHeaders: [String: String],
+        maximumBytes: Int? = nil,
+        onResponse: (@Sendable (HTTPURLResponse) -> Void)? = nil
     ) -> AsyncThrowingStream<Data, Error> {
         let requestID = UUID()
         let priority = request.executionPriority ?? configuration.defaultPriority
         return AsyncThrowingStream { continuation in
+            guard maximumBytes.map({ $0 >= 0 }) ?? true else {
+                continuation.finish(throwing: BlazeError.encodingFailed("maximumBytes must be nonnegative."))
+                return
+            }
             guard !self.isBackgroundSession else {
                 continuation.finish(
                     throwing: BlazeError.encodingFailed("Byte streaming is unsupported on background URLSessions.")
@@ -157,11 +174,13 @@ extension BlazeClient {
                 }
                 let initStart = ContinuousClock.now
                 let shouldDecompressStream = request.streamDecompressionEnabled ?? self.configuration.enableBrotliResponseDecompression
-                let maxDecompressedBytes = self.configuration.maxResponseBodyBytes ?? BlazeBrotliCodec.defaultMaxDecompressedSize
+                let effectiveMaximumBytes = [maximumBytes, self.configuration.maxResponseBodyBytes].compactMap { $0 }.min()
+                let maxDecompressedBytes = effectiveMaximumBytes ?? BlazeBrotliCodec.defaultMaxDecompressedSize
                 let acceptableStatusCodes = request.acceptableStatusCodes ?? self.configuration.acceptableStatusCodes
                 let acceptableContentTypes = request.acceptableContentTypes ?? self.configuration.acceptableContentTypes
                 let captureErrorBody = self.configuration.captureBackendErrorBody
                 let requestRedirectPolicy = request.redirectPolicy
+                let retryAfterCoordinator = self.executor.retryAfterCoordinator
 
                 let baseReq: URLRequest
                 do {
@@ -221,7 +240,7 @@ extension BlazeClient {
                         initMs: initMs,
                         additionalAdapters: request.requestAdapters,
                         additionalInterceptors: request.interceptors
-                    ) { adapted, ctx, effectiveInterceptors, markYielded in
+                    ) { [self] adapted, ctx, effectiveInterceptors, markYielded in
                         if cancelToken.isCancelled {
                             throw BlazeError.cancelled
                         }
@@ -247,23 +266,31 @@ extension BlazeClient {
                                 acceptableStatusCodes: acceptableStatusCodes,
                                 acceptableContentTypes: acceptableContentTypes,
                                 captureBackendErrorBody: captureErrorBody,
-                                maxBodyBytes: self.configuration.maxResponseBodyBytes,
+                                maxBodyBytes: effectiveMaximumBytes,
                                 onResponse: { httpResponse in
-                                    responseLock.setValue(httpResponse)
-                                    if !effectiveInterceptors.isEmpty {
-                                        let responseHeaders = BlazeHeaderExtractor.extract(from: httpResponse)
-                                        let responseContext = BlazeInterceptorResponseContext(
-                                            requestContext: ctx,
-                                            statusCode: httpResponse.statusCode,
-                                            headers: responseHeaders
-                                        )
-                                        let hookTask = Task {
-                                            for interceptor in effectiveInterceptors {
-                                                await interceptor.didReceiveResponse(context: responseContext)
+                                    responseHookTaskLock.withLock { storedHook in
+                                        responseLock.setValue(httpResponse)
+                                        if !effectiveInterceptors.isEmpty || retryAfterCoordinator != nil {
+                                            let responseHeaders = BlazeHeaderExtractor.extract(from: httpResponse)
+                                            let responseContext = BlazeInterceptorResponseContext(
+                                                requestContext: ctx,
+                                                statusCode: httpResponse.statusCode,
+                                                headers: responseHeaders
+                                            )
+                                            let hookTask = Task {
+                                                if httpResponse.statusCode == 429 {
+                                                    await retryAfterCoordinator?.record(
+                                                        responseHeaders["Retry-After"], for: httpResponse.url ?? adapted.url
+                                                    )
+                                                }
+                                                for interceptor in effectiveInterceptors {
+                                                    await interceptor.didReceiveResponse(context: responseContext)
+                                                }
                                             }
+                                            storedHook = hookTask
                                         }
-                                        responseHookTaskLock.setValue(hookTask)
                                     }
+                                    onResponse?(httpResponse)
                                 },
                                 onMetrics: { transportMetrics in
                                     streamTransportLock.setValue(transportMetrics)
@@ -291,134 +318,145 @@ extension BlazeClient {
                         var hasEmittedOutput = false
                         var totalOutputBytes = 0
 
-                        for try await chunk in rawStream {
-                            let payloadToProcess: Data
-                            if !resolvedEncoding {
-                                let detectedContentEncoding = responseLock.value?.value(forHTTPHeaderField: "Content-Encoding")
-                                if shouldDecompressStream, let encoding = detectedContentEncoding {
-                                    let tokens = BlazeBrotliCodec.encodingTokens(from: encoding)
-                                    if tokens.contains("br") || tokens.contains("brotli") {
-                                        resolvedEncoding = true
-                                        activeEncodingAlgorithm = .brotli
-                                        streamDecompressor = try BlazeStreamingDecompressor(
-                                            algorithm: .brotli,
-                                            maxDecompressedSize: maxDecompressedBytes
-                                        )
-                                        payloadToProcess = chunk
-                                    } else if tokens.contains("gzip") || tokens.contains("x-gzip") {
-                                        pendingMagicBuffer.append(chunk)
-                                        guard pendingMagicBuffer.count >= 2 else {
-                                            continue
-                                        }
-                                        resolvedEncoding = true
-                                        payloadToProcess = pendingMagicBuffer
-                                        pendingMagicBuffer.removeAll(keepingCapacity: false)
-                                        if payloadToProcess.starts(with: [0x1F, 0x8B]) {
-                                            activeEncodingAlgorithm = .gzip
+                        do {
+                            for try await chunk in rawStream {
+                                let payloadToProcess: Data
+                                if !resolvedEncoding {
+                                    let detectedContentEncoding = responseLock.value?.value(forHTTPHeaderField: "Content-Encoding")
+                                    if shouldDecompressStream, let encoding = detectedContentEncoding {
+                                        let tokens = BlazeBrotliCodec.encodingTokens(from: encoding)
+                                        if tokens.contains("br") || tokens.contains("brotli") {
+                                            resolvedEncoding = true
+                                            activeEncodingAlgorithm = .brotli
                                             streamDecompressor = try BlazeStreamingDecompressor(
-                                                algorithm: .gzip,
+                                                algorithm: .brotli,
                                                 maxDecompressedSize: maxDecompressedBytes
                                             )
-                                        }
-                                    } else if tokens.contains("deflate") {
-                                        pendingMagicBuffer.append(chunk)
-                                        guard pendingMagicBuffer.count >= 2 else {
-                                            continue
-                                        }
-                                        resolvedEncoding = true
-                                        payloadToProcess = pendingMagicBuffer
-                                        pendingMagicBuffer.removeAll(keepingCapacity: false)
-                                        let b0 = payloadToProcess[payloadToProcess.startIndex]
-                                        let b1 = payloadToProcess[payloadToProcess.startIndex + 1]
-                                        if (b0 & 0x0F) == 8 && (Int(b0) * 256 + Int(b1)) % 31 == 0 {
-                                            activeEncodingAlgorithm = .deflate
-                                            streamDecompressor = try BlazeStreamingDecompressor(
-                                                algorithm: .deflate,
-                                                maxDecompressedSize: maxDecompressedBytes
-                                            )
+                                            payloadToProcess = chunk
+                                        } else if tokens.contains("gzip") || tokens.contains("x-gzip") {
+                                            pendingMagicBuffer.append(chunk)
+                                            guard pendingMagicBuffer.count >= 2 else {
+                                                continue
+                                            }
+                                            resolvedEncoding = true
+                                            payloadToProcess = pendingMagicBuffer
+                                            pendingMagicBuffer.removeAll(keepingCapacity: false)
+                                            if payloadToProcess.starts(with: [0x1F, 0x8B]) {
+                                                activeEncodingAlgorithm = .gzip
+                                                streamDecompressor = try BlazeStreamingDecompressor(
+                                                    algorithm: .gzip,
+                                                    maxDecompressedSize: maxDecompressedBytes
+                                                )
+                                            }
+                                        } else if tokens.contains("deflate") {
+                                            pendingMagicBuffer.append(chunk)
+                                            guard pendingMagicBuffer.count >= 2 else {
+                                                continue
+                                            }
+                                            resolvedEncoding = true
+                                            payloadToProcess = pendingMagicBuffer
+                                            pendingMagicBuffer.removeAll(keepingCapacity: false)
+                                            let b0 = payloadToProcess[payloadToProcess.startIndex]
+                                            let b1 = payloadToProcess[payloadToProcess.startIndex + 1]
+                                            if (b0 & 0x0F) == 8 && (Int(b0) * 256 + Int(b1)) % 31 == 0 {
+                                                activeEncodingAlgorithm = .deflate
+                                                streamDecompressor = try BlazeStreamingDecompressor(
+                                                    algorithm: .deflate,
+                                                    maxDecompressedSize: maxDecompressedBytes
+                                                )
+                                            }
+                                        } else {
+                                            resolvedEncoding = true
+                                            payloadToProcess = chunk
                                         }
                                     } else {
                                         resolvedEncoding = true
                                         payloadToProcess = chunk
                                     }
                                 } else {
-                                    resolvedEncoding = true
                                     payloadToProcess = chunk
                                 }
-                            } else {
-                                payloadToProcess = chunk
-                            }
 
-                            var outputChunk: Data
-                            if let decompressor = streamDecompressor {
-                                do {
-                                    if payloadToProcess.count >= 4096 {
-                                        let box = UncheckedDecompressorBox(decompressor)
-                                        outputChunk = try await BlazeRuntimeSupport.offloadCPU {
-                                            try box.decompressor.feed(payloadToProcess)
+                                var outputChunk: Data
+                                if let decompressor = streamDecompressor {
+                                    do {
+                                        if payloadToProcess.count >= 4096 {
+                                            let box = UncheckedDecompressorBox(decompressor)
+                                            outputChunk = try await BlazeRuntimeSupport.offloadCPU {
+                                                try box.decompressor.feed(payloadToProcess)
+                                            }
+                                        } else {
+                                            outputChunk = try decompressor.feed(payloadToProcess)
                                         }
-                                    } else {
-                                        outputChunk = try decompressor.feed(payloadToProcess)
-                                    }
-                                } catch {
-                                    // CFNetwork can deliver already-decoded UTF-8/JSON/SSE text while preserving
-                                    // `Content-Encoding: br` or `deflate` in `HTTPURLResponse`.
-                                    if !hasEmittedOutput,
-                                       (activeEncodingAlgorithm == .brotli || activeEncodingAlgorithm == .deflate),
-                                       BlazeBrotliCodec.looksLikeAlreadyDecodedUTF8Payload(payloadToProcess) {
-                                        if case .compressionFailed(let msg) = error as? BlazeError,
-                                           msg.contains("exceeded limit") {
+                                    } catch {
+                                        // CFNetwork can deliver already-decoded UTF-8/JSON/SSE text while preserving
+                                        // `Content-Encoding: br` or `deflate` in `HTTPURLResponse`.
+                                        if !hasEmittedOutput,
+                                           (activeEncodingAlgorithm == .brotli || activeEncodingAlgorithm == .deflate),
+                                           BlazeBrotliCodec.looksLikeAlreadyDecodedUTF8Payload(payloadToProcess) {
+                                            if case .compressionFailed(let msg) = error as? BlazeError,
+                                               msg.contains("exceeded limit") {
+                                                throw error
+                                            }
+                                            streamDecompressor = nil
+                                            outputChunk = payloadToProcess
+                                        } else {
                                             throw error
                                         }
-                                        streamDecompressor = nil
-                                        outputChunk = payloadToProcess
-                                    } else {
-                                        throw error
                                     }
+                                } else {
+                                    outputChunk = payloadToProcess
                                 }
-                            } else {
-                                outputChunk = payloadToProcess
-                            }
 
-                            if !outputChunk.isEmpty {
-                                hasEmittedOutput = true
-                                if let maxBytes = self.configuration.maxResponseBodyBytes {
-                                    totalOutputBytes += outputChunk.count
-                                    if totalOutputBytes > maxBytes {
-                                        throw BlazeError.decodingFailed("Response body exceeded limit of \(maxBytes) bytes.")
-                                    }
-                                }
-                                markYielded()
-                                continuation.yield(outputChunk)
-                            }
-                        }
-
-                        if !pendingMagicBuffer.isEmpty {
-                            throw BlazeError.compressionFailed("Truncated compressed stream (incomplete header).")
-                        }
-
-                        if let decompressor = streamDecompressor {
-                            do {
-                                let finalChunk = try decompressor.finalize()
-                                if !finalChunk.isEmpty {
-                                    if let maxBytes = self.configuration.maxResponseBodyBytes {
-                                        totalOutputBytes += finalChunk.count
-                                        if totalOutputBytes > maxBytes {
+                                if !outputChunk.isEmpty {
+                                    hasEmittedOutput = true
+                                    if let maxBytes = effectiveMaximumBytes {
+                                        let (nextCount, overflow) = totalOutputBytes.addingReportingOverflow(outputChunk.count)
+                                        if overflow || nextCount > maxBytes {
                                             throw BlazeError.decodingFailed("Response body exceeded limit of \(maxBytes) bytes.")
                                         }
+                                        totalOutputBytes = nextCount
+                                    }
+                                    markYielded()
+                                    continuation.yield(outputChunk)
+                                }
+                            }
+
+                            if !pendingMagicBuffer.isEmpty {
+                                throw BlazeError.compressionFailed("Truncated compressed stream (incomplete header).")
+                            }
+
+                            if let decompressor = streamDecompressor {
+                                let finalChunk: Data
+                                do {
+                                    finalChunk = try decompressor.finalize()
+                                } catch {
+                                    if decompressor.exceededSizeLimit || hasEmittedOutput ||
+                                        (activeEncodingAlgorithm != .brotli && activeEncodingAlgorithm != .deflate) {
+                                        throw error
+                                    }
+                                    finalChunk = Data()
+                                }
+                                if !finalChunk.isEmpty {
+                                    if let maxBytes = effectiveMaximumBytes {
+                                        let (nextCount, overflow) = totalOutputBytes.addingReportingOverflow(finalChunk.count)
+                                        guard !overflow, nextCount <= maxBytes else {
+                                            throw BlazeError.decodingFailed("Response body exceeded limit of \(maxBytes) bytes.")
+                                        }
+                                        totalOutputBytes = nextCount
                                     }
                                     markYielded()
                                     continuation.yield(finalChunk)
                                 }
-                            } catch {
-                                if hasEmittedOutput || (activeEncodingAlgorithm != .brotli && activeEncodingAlgorithm != .deflate) {
-                                    throw error
-                                }
                             }
-                        }
 
+                        } catch {
+                            await responseHookTaskLock.value?.value
+                            throw error
+                        }
                         await responseHookTaskLock.value?.value
-                        return (responseLock.value?.statusCode ?? 200, streamTransportLock.value)
+                        guard let response = responseLock.value else { throw BlazeError.invalidResponse }
+                        return (response.statusCode, streamTransportLock.value)
                     }
                     continuation.finish()
                 } catch {

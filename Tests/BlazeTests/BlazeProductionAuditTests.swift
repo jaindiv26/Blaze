@@ -543,7 +543,7 @@ struct BlazeProductionAuditTests {
         MockURLProtocol.register(host: host) { req in
             let path = req.url?.path ?? ""
             if path == "/coalesce" {
-                _ = hitCount.withLock { $0 += 1 }
+                hitCount.withLock { $0 += 1 }
                 Thread.sleep(forTimeInterval: 0.04)
                 let res = HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
                 return (res, Data(#"{"value":"shared"}"#.utf8))
@@ -749,7 +749,7 @@ struct BlazeProductionAuditTests {
                 )!
                 return (res, Data("doc-\(n)".utf8))
             }
-            _ = imgHits.withLock { $0 += 1 }
+            imgHits.withLock { $0 += 1 }
             let res = HTTPURLResponse(
                 url: req.url!,
                 statusCode: 200,

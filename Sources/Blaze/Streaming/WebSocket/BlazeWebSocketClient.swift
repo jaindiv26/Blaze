@@ -79,34 +79,58 @@ public actor BlazeWebSocketClient {
         self.session = URLSession(configuration: sessionConfig, delegate: delegate, delegateQueue: delegateQueue)
 
         let eventChain = self.delegateEventChain
-        delegate.onOpen = { [weak self] taskID, negotiatedProtocol in
-            eventChain.withLock { previous in
-                let prev = previous
-                let next = Task { [weak self] in
-                    _ = await prev?.value
-                    await self?.handleDelegateOpen(taskID: taskID, negotiatedProtocol: negotiatedProtocol)
+        delegate.onOpen = { [weak self, weak delegate] taskID, negotiatedProtocol in
+            guard let self else { return }
+            // Building a nested weak capture can release the last strong actor reference.
+            // Keep it alive until the lock is released; deinit also reads eventChain.
+            withExtendedLifetime(self) {
+                eventChain.withLock { previous in
+                    let prev = previous
+                    let next = Task { [weak self] in
+                        _ = await prev?.value
+                        await self?.handleDelegateOpen(taskID: taskID, negotiatedProtocol: negotiatedProtocol)
+                    }
+                    previous = next
+                    #if DEBUG
+                    delegate?.onEventChainLockAcquiredForTesting?()
+                    #endif
                 }
-                previous = next
             }
         }
-        delegate.onClose = { [weak self] taskID, code, _ in
-            eventChain.withLock { previous in
-                let prev = previous
-                let next = Task { [weak self] in
-                    _ = await prev?.value
-                    await self?.handleDelegateClose(taskID: taskID, closeCode: code)
+        delegate.onClose = { [weak self, weak delegate] taskID, code, _ in
+            guard let self else { return }
+            // Building a nested weak capture can release the last strong actor reference.
+            // Keep it alive until the lock is released; deinit also reads eventChain.
+            withExtendedLifetime(self) {
+                eventChain.withLock { previous in
+                    let prev = previous
+                    let next = Task { [weak self] in
+                        _ = await prev?.value
+                        await self?.handleDelegateClose(taskID: taskID, closeCode: code)
+                    }
+                    previous = next
+                    #if DEBUG
+                    delegate?.onEventChainLockAcquiredForTesting?()
+                    #endif
                 }
-                previous = next
             }
         }
-        delegate.onComplete = { [weak self] taskID, error in
-            eventChain.withLock { previous in
-                let prev = previous
-                let next = Task { [weak self] in
-                    _ = await prev?.value
-                    await self?.handleDelegateComplete(taskID: taskID, error: error)
+        delegate.onComplete = { [weak self, weak delegate] taskID, error in
+            guard let self else { return }
+            // Building a nested weak capture can release the last strong actor reference.
+            // Keep it alive until the lock is released; deinit also reads eventChain.
+            withExtendedLifetime(self) {
+                eventChain.withLock { previous in
+                    let prev = previous
+                    let next = Task { [weak self] in
+                        _ = await prev?.value
+                        await self?.handleDelegateComplete(taskID: taskID, error: error)
+                    }
+                    previous = next
+                    #if DEBUG
+                    delegate?.onEventChainLockAcquiredForTesting?()
+                    #endif
                 }
-                previous = next
             }
         }
 

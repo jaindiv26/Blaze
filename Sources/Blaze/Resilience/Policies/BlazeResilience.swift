@@ -229,14 +229,18 @@ public actor BlazeRateLimiter: BlazeRateLimiting {
     }
 
     public func acquire(host: String) async throws {
+        _ = try await acquireForDispatch(host: host)
+    }
+
+    internal func acquireForDispatch(host: String) async throws -> UUID {
         let key = host.lowercased()
         try Task.checkCancellation()
+        let permitID = UUID()
 
         // 1. Deterministic FIFO sliding-window quota gate BEFORE occupying a concurrency slot
         // so sleeping waiters never block concurrency slots or suffer thundering-herd starvation.
         if let rawLimit = policy.maxRequestsPerWindow {
             let maxPerWindow = max(1, rawLimit)
-            let tokenID = UUID()
             let now = ContinuousClock.now
             let cutoff = now - .seconds(policy.windowDuration)
 
@@ -253,20 +257,28 @@ public actor BlazeRateLimiter: BlazeRateLimiting {
                 let tailInstant = state.recentSlots.last?.instant ?? now
                 scheduledInstant = max(now, max(candidate, tailInstant))
             }
-            state.recentSlots.append(WindowSlot(id: tokenID, instant: scheduledInstant))
+            state.recentSlots.append(WindowSlot(id: permitID, instant: scheduledInstant))
             states[key] = state
 
-            if scheduledInstant > now {
-                do {
+            do {
+                if scheduledInstant > now {
                     try await Task.sleep(for: scheduledInstant - now)
-                } catch {
-                    removeWindowSlot(host: key, id: tokenID)
-                    throw BlazeError.classify(error)
                 }
+                try Task.checkCancellation()
+
+                try await acquireConcurrencySlot(host: key)
+            } catch {
+                removeWindowSlot(host: key, id: permitID)
+                throw BlazeError.classify(error)
             }
-            try Task.checkCancellation()
+            return permitID
         }
 
+        try await acquireConcurrencySlot(host: key)
+        return permitID
+    }
+
+    private func acquireConcurrencySlot(host key: String) async throws {
         // 2. Concurrency gate with strict FIFO direct slot handoff (no newly arriving barging)
         if let maxConcurrent = policy.maxConcurrentRequestsPerHost {
             try Task.checkCancellation()
@@ -304,7 +316,16 @@ public actor BlazeRateLimiter: BlazeRateLimiting {
     }
 
     public func release(host: String) {
+        releaseConcurrencySlot(host: host.lowercased())
+    }
+
+    internal func releaseUnsent(host: String, permitID: UUID) {
         let key = host.lowercased()
+        removeWindowSlot(host: key, id: permitID)
+        releaseConcurrencySlot(host: key)
+    }
+
+    private func releaseConcurrencySlot(host key: String) {
         guard var state = states[key] else { return }
 
         // Direct FIFO slot handoff: keep `activeCount` assigned to the resumed waiter.

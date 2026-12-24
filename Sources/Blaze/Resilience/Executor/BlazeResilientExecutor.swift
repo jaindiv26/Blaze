@@ -24,6 +24,7 @@ internal struct BlazeResilientExecutor: Sendable {
     let isOfflineCheck: @Sendable () -> Bool
     let redactedQueryParameters: Set<String>
     let metricsTracker: any BlazeMetricsTracking
+    let retryAfterCoordinator: BlazeRetryAfterCoordinator?
 
     init(
         baseURL: URL,
@@ -41,7 +42,8 @@ internal struct BlazeResilientExecutor: Sendable {
         offlineFastFail: Bool = false,
         isOfflineCheck: @escaping @Sendable () -> Bool = { BlazeSharedPathMonitor.shared.isDefinitelyOffline },
         redactedQueryParameters: Set<String>,
-        metricsTracker: any BlazeMetricsTracking
+        metricsTracker: any BlazeMetricsTracking,
+        retryAfterCoordinator: BlazeRetryAfterCoordinator? = nil
     ) {
         self.baseURL = baseURL
         self.exponentialBackoffPolicy = exponentialBackoffPolicy
@@ -59,6 +61,7 @@ internal struct BlazeResilientExecutor: Sendable {
         self.isOfflineCheck = isOfflineCheck
         self.redactedQueryParameters = redactedQueryParameters
         self.metricsTracker = metricsTracker
+        self.retryAfterCoordinator = retryAfterCoordinator
     }
 
     func adaptRequest(
@@ -77,6 +80,63 @@ internal struct BlazeResilientExecutor: Sendable {
             adapted = try await adapter.adapt(adapted, context: context)
         }
         return adapted
+    }
+
+    /// Wait without occupying concurrency permits, then recheck after FIFO handoff
+    /// because a 429 may have arrived while this request was queued at the limiter.
+    func waitForDispatch(host: String, url: URL?, deadline: ContinuousClock.Instant? = nil) async throws -> UUID? {
+        while true {
+            if let retryAfterCoordinator {
+                try await BlazeDeadlineExecutor.run(deadline: deadline) {
+                    try await retryAfterCoordinator.wait(for: url)
+                }
+            }
+            guard let rateLimiter, !host.isEmpty else {
+                try Task.checkCancellation()
+                return nil
+            }
+            let reservation = BlazeLock<(acquired: Bool, id: UUID?)>((false, nil))
+            let permitID: UUID?
+            do {
+                permitID = try await BlazeDeadlineExecutor.run(deadline: deadline) {
+                    let token: UUID?
+                    if let limiter = rateLimiter as? BlazeRateLimiter {
+                        token = try await limiter.acquireForDispatch(host: host)
+                    } else {
+                        try await rateLimiter.acquire(host: host)
+                        token = nil
+                    }
+                    reservation.setValue((true, token))
+                    return token
+                }
+            } catch {
+                let state = reservation.value
+                if state.acquired {
+                    await releaseUnsentRateLimit(host: host, permitID: state.id)
+                }
+                throw error
+            }
+            if let retryAfterCoordinator, await retryAfterCoordinator.hasPendingCooldown(for: url) {
+                await releaseUnsentRateLimit(host: host, permitID: permitID)
+                continue
+            }
+            do {
+                try Task.checkCancellation()
+            } catch {
+                await releaseUnsentRateLimit(host: host, permitID: permitID)
+                throw error
+            }
+            return permitID
+        }
+    }
+
+    func releaseUnsentRateLimit(host: String, permitID: UUID?) async {
+        guard let rateLimiter else { return }
+        if let permitID, let limiter = rateLimiter as? BlazeRateLimiter {
+            await limiter.releaseUnsent(host: host, permitID: permitID)
+        } else {
+            await rateLimiter.release(host: host)
+        }
     }
 
     func canScheduleRetry(
@@ -266,26 +326,43 @@ internal struct BlazeResilientExecutor: Sendable {
 
             var passedBreakerCheck = false
             var refreshRequested = false
+            let attemptStarted = BlazeLock(false)
             do {
+                let permitID = try await waitForDispatch(host: host, url: adaptedRequest.url, deadline: deadline)
                 if let breaker = circuitBreaker, !host.isEmpty {
-                    try await breaker.checkAvailability(for: host)
-                    passedBreakerCheck = true
-                }
-                if let limiter = rateLimiter, !host.isEmpty {
-                    try await limiter.acquire(host: host)
+                    do {
+                        try await breaker.checkAvailability(for: host)
+                        passedBreakerCheck = true
+                    } catch {
+                        await releaseUnsentRateLimit(host: host, permitID: permitID)
+                        throw error
+                    }
                 }
 
                 let attemptOutcome: BlazeAttemptOutcome<Output>
                 do {
                     attemptOutcome = try await BlazeDeadlineExecutor.run(deadline: deadline) {
-                        try await performAttempt(adaptedRequest)
+                        try Task.checkCancellation()
+                        attemptStarted.setValue(true)
+                        return try await performAttempt(adaptedRequest)
+                    }
+                    switch attemptOutcome {
+                    case .success(_, let status, let headers, _, let url),
+                         .httpStatus(let status, let headers, _, _, let url):
+                        if status == 429 {
+                            await retryAfterCoordinator?.record(headers["Retry-After"], for: url ?? adaptedRequest.url)
+                        }
                     }
                     if let limiter = rateLimiter, !host.isEmpty {
                         await limiter.release(host: host)
                     }
                 } catch {
-                    if let limiter = rateLimiter, !host.isEmpty {
-                        await limiter.release(host: host)
+                    if attemptStarted.value {
+                        if let limiter = rateLimiter, !host.isEmpty {
+                            await limiter.release(host: host)
+                        }
+                    } else {
+                        await releaseUnsentRateLimit(host: host, permitID: permitID)
                     }
                     throw error
                 }
@@ -478,8 +555,10 @@ internal struct BlazeResilientExecutor: Sendable {
                     if let breaker = circuitBreaker, !host.isEmpty, passedBreakerCheck {
                         if isLocalOfflineError {
                             await breaker.releaseProbe(for: host)
-                        } else {
+                        } else if attemptStarted.value {
                             await breaker.recordFailure(for: host, statusCode: nil)
+                        } else {
+                            await breaker.releaseProbe(for: host)
                         }
                     }
                 } else if let breaker = circuitBreaker, !host.isEmpty, passedBreakerCheck {

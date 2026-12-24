@@ -305,7 +305,7 @@ struct BlazeAuditHardeningTests {
         // Different per-request acceptableStatusCodes must produce distinct coalescing/cache keys
         let slowHits = BlazeLock(0)
         MockURLProtocol.register(host: host) { req in
-            _ = slowHits.withLock { $0 += 1 }
+            slowHits.withLock { $0 += 1 }
             Thread.sleep(forTimeInterval: 0.05)
             let res = HTTPURLResponse(
                 url: req.url!,

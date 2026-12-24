@@ -30,7 +30,7 @@ internal extension BlazeDefaultTrustDelegate {
 
     // MARK: - Redirects
 
-    internal static func isSameOrigin(original: URL?, redirected: URL?) -> Bool {
+    static func isSameOrigin(original: URL?, redirected: URL?) -> Bool {
         BlazeRedirectSanitizer.isSameOrigin(original: original, redirected: redirected)
     }
 

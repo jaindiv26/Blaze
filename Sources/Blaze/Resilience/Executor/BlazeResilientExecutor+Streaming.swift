@@ -21,6 +21,7 @@ internal extension BlazeResilientExecutor {
         var path = baseRequest.url?.path ?? ""
         var requestContext: BlazeInterceptorRequestContext?
         var networkStart = ContinuousClock.now
+        let deadline = overallTimeout.map { networkStart + .seconds($0) }
         var backoffWaitTimeMs = 0.0
         var totalRetries = 0
         var networkRetryCount = 0
@@ -29,6 +30,8 @@ internal extension BlazeResilientExecutor {
         var attempt = 0
         var passedBreakerCheck = false
         var acquiredRateLimit = false
+        var dispatchPermitID: UUID?
+        var attemptStarted = false
         var lastTransport: BlazeTransportMetrics?
         var attemptMetrics: [BlazeTransportMetrics] = []
         let hasYieldedLock = BlazeLock(false)
@@ -81,16 +84,28 @@ internal extension BlazeResilientExecutor {
 
                 passedBreakerCheck = false
                 acquiredRateLimit = false
+                dispatchPermitID = nil
+                attemptStarted = false
                 var refreshRequested = false
 
                 do {
+                    dispatchPermitID = try await waitForDispatch(
+                        host: host,
+                        url: adapted.url,
+                        deadline: deadline
+                    )
+                    acquiredRateLimit = rateLimiter != nil && !host.isEmpty
                     if let breaker = circuitBreaker, !host.isEmpty {
-                        try await breaker.checkAvailability(for: host)
-                        passedBreakerCheck = true
-                    }
-                    if let limiter = rateLimiter, !host.isEmpty {
-                        try await limiter.acquire(host: host)
-                        acquiredRateLimit = true
+                        do {
+                            try await breaker.checkAvailability(for: host)
+                            passedBreakerCheck = true
+                        } catch {
+                            if acquiredRateLimit {
+                                await releaseUnsentRateLimit(host: host, permitID: dispatchPermitID)
+                                acquiredRateLimit = false
+                            }
+                            throw error
+                        }
                     }
 
                     try Task.checkCancellation()
@@ -98,6 +113,7 @@ internal extension BlazeResilientExecutor {
                         networkStart = ContinuousClock.now
                     }
 
+                    attemptStarted = true
                     let streamResult = try await runStreamAttempt(adapted, ctx, effectiveInterceptors, markYielded)
                     if let streamTransport = streamResult.transport {
                         attemptMetrics.append(streamTransport)
@@ -129,12 +145,15 @@ internal extension BlazeResilientExecutor {
                     )
                     return
                 } catch {
+                    let classified = BlazeError.classify(error)
                     if acquiredRateLimit, let limiter = rateLimiter, !host.isEmpty {
-                        await limiter.release(host: host)
+                        if attemptStarted {
+                            await limiter.release(host: host)
+                        } else {
+                            await releaseUnsentRateLimit(host: host, permitID: dispatchPermitID)
+                        }
                         acquiredRateLimit = false
                     }
-
-                    let classified = BlazeError.classify(error)
 
                     if !hasYieldedLock.value {
                         if case .backendFailure(let statusCode, let responseHeaders, let bodyData) = classified {
@@ -252,8 +271,10 @@ internal extension BlazeResilientExecutor {
                         urlError.code == .dataNotAllowed
                     if isOffline {
                         await breaker.releaseProbe(for: host)
-                    } else {
+                    } else if attemptStarted {
                         await breaker.recordFailure(for: host, statusCode: nil)
+                    } else {
+                        await breaker.releaseProbe(for: host)
                     }
                 } else {
                     await breaker.releaseProbe(for: host)

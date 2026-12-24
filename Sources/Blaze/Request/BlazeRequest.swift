@@ -185,6 +185,10 @@ public protocol BlazeRequest: Sendable {
     var path: String { get }
     var hostOverride: String? { get }
     var baseURLOverride: URL? { get }
+    /// Complete HTTP(S) URL used verbatim, bypassing host/path/query construction.
+    var absoluteURL: URL? { get }
+    /// Retain the bytes passed to the decoder on BlazeResponse.rawData.
+    var captureResponseBody: Bool { get }
     var headers: BlazeHeaders { get }
     var query: BlazeQueryBuilder { get }
     var contentType: BlazeContentType { get }
@@ -211,6 +215,8 @@ public protocol BlazeRequest: Sendable {
 public extension BlazeRequest {
     var hostOverride: String? { nil }
     var baseURLOverride: URL? { nil }
+    var absoluteURL: URL? { nil }
+    var captureResponseBody: Bool { false }
     var headers: BlazeHeaders { BlazeHeaders() }
     var query: BlazeQueryBuilder { BlazeQueryBuilder() }
     var contentType: BlazeContentType { .json }
@@ -244,6 +250,8 @@ public struct AnyBlazeRequest<Response: Decodable & Sendable>: BlazeRequest {
     public let path: String
     public let hostOverride: String?
     public let baseURLOverride: URL?
+    public let absoluteURL: URL?
+    public let captureResponseBody: Bool
     public let headers: BlazeHeaders
     public let query: BlazeQueryBuilder
     public let contentType: BlazeContentType
@@ -291,12 +299,16 @@ public struct AnyBlazeRequest<Response: Decodable & Sendable>: BlazeRequest {
         acceptableStatusCodes: ClosedRange<Int>? = nil,
         acceptableContentTypes: Set<String>? = nil,
         streamDecompressionEnabled: Bool? = nil,
-        responseValidator: BlazeResponseValidator? = nil
+        responseValidator: BlazeResponseValidator? = nil,
+        absoluteURL: URL? = nil,
+        captureResponseBody: Bool = false
     ) {
         self.method = method
         self.path = path
         self.hostOverride = hostOverride
         self.baseURLOverride = baseURLOverride
+        self.absoluteURL = absoluteURL
+        self.captureResponseBody = captureResponseBody
         self.headers = headers
         self.query = query
         self.contentType = contentType

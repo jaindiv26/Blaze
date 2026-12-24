@@ -398,7 +398,7 @@ struct BlazeProductionFixesRegressionTests {
         zlibFramed.append(rawDeflate)
         zlibFramed.append(contentsOf: [0x12, 0x34, 0x56, 0x78])
 
-        var decompressor = try BlazeStreamingDecompressor(algorithm: .deflate)
+        let decompressor = try BlazeStreamingDecompressor(algorithm: .deflate)
         var output = Data()
         for byte in zlibFramed {
             let chunk = try decompressor.feed(Data([byte]))

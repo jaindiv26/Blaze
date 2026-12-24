@@ -1,0 +1,94 @@
+{
+  "version": "1.4.0",
+  "status": "local candidate; publication held",
+  "destination": {
+    "repository": "https://github.com/jaindiv26/Blaze",
+    "planned_tag": "1.4.0",
+    "distribution": "Swift Package Manager Git tag and GitHub release"
+  },
+  "base_commit": "5874a5faab24d3316638039ca0a7b2414169898d",
+  "existing_unreleased_commits": 14,
+  "changed_files": [
+    "CHANGELOG.md",
+    "README.md",
+    "Releases/1.4.0-validation.json",
+    "Releases/1.4.0.md",
+    "Sources/Blaze/Core/Client/BlazeClient+Caching.swift",
+    "Sources/Blaze/Core/Client/BlazeClient+Coalescing.swift",
+    "Sources/Blaze/Core/Client/BlazeClient+PayloadDecoding.swift",
+    "Sources/Blaze/Core/Client/BlazeClient+RequestBuilding.swift",
+    "Sources/Blaze/Core/Client/BlazeClient+Streaming.swift",
+    "Sources/Blaze/Core/Client/BlazeClient.swift",
+    "Sources/Blaze/Core/Response/BlazeResponse.swift",
+    "Sources/Blaze/Request/BlazeRequest.swift",
+    "Sources/Blaze/Resilience/BlazeRetryAfterCoordinator.swift",
+    "Sources/Blaze/Resilience/Executor/BlazeResilientExecutor+Streaming.swift",
+    "Sources/Blaze/Resilience/Executor/BlazeResilientExecutor.swift",
+    "Sources/Blaze/Streaming/WebSocket/BlazeWebSocketClient.swift",
+    "Sources/Blaze/Streaming/WebSocket/BlazeWebSocketConfiguration.swift",
+    "Sources/Blaze/Transport/Background/BlazeBackgroundTransferManager+Delegate.swift",
+    "Sources/Blaze/Transport/Session/BlazeSessionDelegate+SecurityAndRedirects.swift",
+    "Sources/Blaze/Transport/Session/BlazeSessionDelegate+Tasks.swift",
+    "Tests/BlazeTests/BlazeAuditFixesAndFeatureTests.swift",
+    "Tests/BlazeTests/BlazeAuditHardeningTests.swift",
+    "Tests/BlazeTests/BlazeProductionAuditTests.swift",
+    "Tests/BlazeTests/BlazeProductionFixesRegressionTests.swift",
+    "Tests/BlazeTests/BlazeV14TransportCompatibilityTests.swift",
+    "Tests/BlazeTests/BlazeWebSocketTeardownLifetimeTests.swift"
+  ],
+  "validation_date": "2026-12-22",
+  "negative_control": {
+    "isolated_copy": true,
+    "original_websocket_source_sha256": "88da8ca608922c8f4779df8711173d7d4331ca92d96d3d97779b377aa75b0173",
+    "identical_concurrent_test_body_sha256": "906f8137d1edf1cadb1c8816768c946e430f3a174ee6edc8cda5ea050676be9a",
+    "crashed_on_repetition": 3,
+    "xcodebuild_exit": 65,
+    "faulting_symbols": [
+      "_os_unfair_lock_recursive_abort",
+      "_os_unfair_lock_lock_slow",
+      "closure #1 in OSAllocatedUnfairLock.withLockUncheckedInternal<A>(body:)",
+      "OSAllocatedUnfairLock.withLockUncheckedInternal<A>(body:)",
+      "OSAllocatedUnfairLock.withLockUnchecked<A>(_:)",
+      "BlazeLock.value.getter",
+      "BlazeWebSocketClient.deinit",
+      "BlazeWebSocketClient.__deallocating_deinit",
+      "_swift_release_dealloc"
+    ],
+    "result": "original recursive-lock process crash reproduced; not a timeout"
+  },
+  "fixed_validation": {
+    "full_suite": {
+      "tests": 178,
+      "suites": 24,
+      "result": "passed"
+    },
+    "focused_repeat": {
+      "test_functions": 10,
+      "suites": 2,
+      "repetitions": 20,
+      "controlled_callback_kinds": 3,
+      "result": "passed"
+    },
+    "generic_ios_release_build": "passed; code signing disabled",
+    "ci_source_test_warning_gate": "passed",
+    "git_diff_check": "passed"
+  },
+  "constraints": {
+    "published": false,
+    "tag_created": false,
+    "pushed": false,
+    "software_installed_or_downloaded": false,
+    "gateverge_edited_by_task": false,
+    "gateverge_dependency_updated": false
+  },
+  "documentation_validation": {
+    "date": "2026-12-22",
+    "local_markdown_destinations": "passed",
+    "new_readme_examples_swift6_typecheck": "passed against staged iOS Simulator module",
+    "runtime_source_changes": false,
+    "runtime_suite_rerun": false,
+    "note": "Documentation-only follow-up; existing runtime validation remains applicable."
+  },
+  "record_kind": "pre_publication_validation_snapshot",
+  "note": "Publication/consumer-adoption fields are historical staging facts; the release was subsequently authorized on 2026-12-22."
+}
